@@ -1,3 +1,4 @@
+import { resolveAutomationUser } from '../services/automation-identity.js';
 import { parseAgentAliases } from '../core/agent-template-selector.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isAbsolute } from 'node:path';
@@ -269,7 +270,7 @@ function normalizeErrorBody(error: string): { ok: false; error: string; message?
   return message ? { ok: false, error, message } : { ok: false, error };
 }
 
-function normalizeConnectorInput(
+async function normalizeConnectorInput(
   raw: unknown,
   opts: {
     id?: string;
@@ -278,8 +279,9 @@ function normalizeConnectorInput(
     /** Count a secret written after validation as present for the trust gate,
      *  so a new connector or one with a missing secret can be saved. */
     secretWillBeWritten?: boolean;
+    resolveRunAsUser?: typeof resolveAutomationUser;
   },
-): { ok: true; connector: ConnectorDefinition } | { ok: false; error: string } {
+): Promise<{ ok: true; connector: ConnectorDefinition } | { ok: false; error: string }> {
   const body = record(raw);
   const c = record(body.connector ?? body);
   const prior = opts.prior ?? null;
@@ -312,6 +314,11 @@ function normalizeConnectorInput(
   if (!['turn', 'workflow'].includes(targetKind)) return { ok: false, error: 'bad_target_kind' };
   const botId = typeof target.botId === 'string' && target.botId.trim() ? target.botId.trim() : prior?.target.botId;
   if (!botId) return { ok: false, error: 'target_bot_required' };
+  let runAsUser = prior?.runAsUser;
+  try {
+    if (hasOwn(c, 'runAsOpenId')) runAsUser = await (opts.resolveRunAsUser ?? resolveAutomationUser)(botId, c.runAsOpenId);
+    if (runAsUser && runAsUser.larkAppId !== botId) return { ok: false, error: 'run_as_user_app_mismatch' };
+  } catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) }; }
   let agent = prior?.target.agent;
   if (targetProvided && hasOwn(target, 'agent')) {
     try {
@@ -396,6 +403,7 @@ function normalizeConnectorInput(
 
   const now = new Date().toISOString();
   const next: ConnectorDefinition = {
+    ...(runAsUser ? { runAsUser } : {}),
     id,
     name,
     enabled: bool(c.enabled, prior?.enabled ?? true),
@@ -513,6 +521,7 @@ export async function handleConnectorApi(
   req: IncomingMessage,
   res: ServerResponse,
   url: URL,
+  deps: { resolveRunAsUser?: typeof resolveAutomationUser } = {},
 ): Promise<boolean> {
   if (req.method === 'GET' && url.pathname === '/api/connectors') {
     jsonRes(res, 200, { connectors: listConnectors() });
@@ -579,7 +588,9 @@ export async function handleConnectorApi(
     try {
       const body = await readJsonBody<any>(req);
       const secretRef = newWebhookSecretRef();
-      const normalized = normalizeConnectorInput(body, { secretRef, secretWillBeWritten: true });
+      const normalized = await normalizeConnectorInput(body, {
+        secretRef, secretWillBeWritten: true, resolveRunAsUser: deps.resolveRunAsUser,
+      });
       if (!normalized.ok) {
         jsonRes(res, 400, normalizeErrorBody(normalized.error));
         return true;
@@ -615,11 +626,12 @@ export async function handleConnectorApi(
         // Validate the complete update before rotating the secret. In
         // particular, a rejected legacy-workflow target mutation must not
         // leave behind an otherwise successful credential side effect.
-        const preflight = normalizeConnectorInput({ ...body, id }, {
+        const preflight = await normalizeConnectorInput({ ...body, id }, {
           id,
           prior,
           secretRef: prior.verify.secretRef,
           secretWillBeWritten: (typeof body.secret === 'string' && !!body.secret) || body.rotateSecret === true,
+          resolveRunAsUser: deps.resolveRunAsUser,
         });
         if (!preflight.ok) {
           jsonRes(res, 400, normalizeErrorBody(preflight.error));
@@ -638,11 +650,8 @@ export async function handleConnectorApi(
           setWebhookSecret(secretRef, generatedSecret);
           plaintextForUrl = generatedSecret;
         }
-        const normalized = normalizeConnectorInput({ ...body, id }, { id, prior, secretRef });
-        if (!normalized.ok) {
-          jsonRes(res, 400, normalizeErrorBody(normalized.error));
-          return true;
-        }
+        const normalized = preflight;
+        if (secretRef) normalized.connector.verify.secretRef = secretRef;
         const connector = upsertConnector(normalized.connector);
         jsonRes(res, 200, {
           ok: true,

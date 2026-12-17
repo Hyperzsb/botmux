@@ -49,6 +49,7 @@ import {
   type WorkerSessionInfo,
 } from './contract.js';
 import { workflowSandboxInitFields } from '../shared/sandbox-policy.js';
+import { larkToolBindingEnabled } from '../../services/trigger-user-auth.js';
 import { stripPm2GracefulExitMarker } from '../../pm2-graceful-exit.js';
 import { removeSessionSkillRuntime } from '../../core/skills/snapshot.js';
 import {
@@ -198,7 +199,7 @@ function v3NodeLaunchConfig(
     bot = live;
   }
   if (!bot) return {};
-  const larkIdentity = managedLarkIdentity && bot.larkToolBinding !== false && bot.apiOnly !== true
+  const larkIdentity = managedLarkIdentity && larkToolBindingEnabled(bot) && bot.apiOnly !== true
     ? {
         ...(bot.triggerUserAuth ? { triggerUserAuth: bot.triggerUserAuth } : {}),
         ...(bot.brand ? { brand: bot.brand } : {}),

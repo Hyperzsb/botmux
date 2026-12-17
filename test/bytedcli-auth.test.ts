@@ -23,17 +23,22 @@ import { EventEmitter } from 'node:events';
 
 /** Every `bytedcli` invocation this test file caused: argv plus the HOME it ran under. */
 const statuses = new Map<string, { code: number; stdout?: string; stderr?: string }>();
-const statusCalls: Array<{ home: string | undefined; identity?: string }> = [];
+const statusCalls: Array<{ home: string | undefined; identity?: string; site: string }> = [];
 const calls: Array<{ args: string[]; home: string | undefined }> = [];
+const spawnEnvs: Array<Record<string, string | undefined>> = [];
 /** Queued replies, one per invocation, in order. */
 let replies: Array<{ code: number; stdout?: string; stderr?: string }> = [];
 
 vi.mock('node:child_process', () => ({
   spawn: vi.fn((_cmd: string, args: string[], opts: { env?: Record<string, string> }) => {
-    const status = args[0] === 'auth' && args[1] === 'status';
-    if (status) statusCalls.push({ home: opts?.env?.HOME, identity: opts?.env?.BYTECLOUD_AUTH_AS });
+    spawnEnvs.push({ ...opts?.env });
+    const siteIndex = args.indexOf('--site');
+    const site = siteIndex >= 0 ? args[siteIndex + 1] : 'cn';
+    const authIndex = args.indexOf('auth');
+    const status = authIndex >= 0 && args[authIndex + 1] === 'status';
+    if (status) statusCalls.push({ home: opts?.env?.HOME, identity: opts?.env?.BYTECLOUD_AUTH_AS, site });
     else calls.push({ args, home: opts?.env?.HOME });
-    const reply = status ? (statuses.get(opts?.env?.HOME ?? '') ?? { code: 0, stdout: envelope({ authenticated: false }) })
+    const reply = status ? (statuses.get(`${opts?.env?.HOME ?? ''}\0${site}`) ?? { code: 0, stdout: envelope({ authenticated: false }) })
       : replies.shift() ?? { code: 0, stdout: '' };
     const child = new EventEmitter() as EventEmitter & {
       stdout: EventEmitter; stderr: EventEmitter; kill: () => void;
@@ -59,6 +64,8 @@ vi.mock('node:os', async (importOriginal) => {
 
 const ALICE = 'ou_alice';
 const BOB = 'ou_bob';
+const CN = 'cn' as const;
+const SITES = ['cn', 'i18n-tt', 'i18n-bd', 'eu-ttp', 'us-ttp'] as const;
 
 async function fresh() {
   vi.resetModules();
@@ -71,8 +78,9 @@ beforeEach(() => {
   replies = [];
   statuses.clear();
   statusCalls.length = 0;
+  spawnEnvs.length = 0;
 });
-afterEach(() => { rmSync(home, { recursive: true, force: true }); });
+afterEach(() => { vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); });
 
 /** bytedcli's `--json` envelope. */
 function envelope(data: unknown, status = 'success') {
@@ -102,17 +110,65 @@ function writeBytedData(mod: Awaited<ReturnType<typeof fresh>>, openId: string, 
   writeFileSync(full, '{}');
 }
 
-function authorize(mod: { bytedcliHomeFor: (id: string) => string }, openId: string) {
+function setStatus(
+  mod: { bytedcliHomeFor: (id: string) => string },
+  openId: string,
+  site: string,
+  status: { code: number; stdout?: string; stderr?: string },
+) {
+  statuses.set(`${mod.bytedcliHomeFor(openId)}\0${site}`, status);
+}
+
+function authorize(
+  mod: { bytedcliHomeFor: (id: string) => string },
+  openId: string,
+  sites: readonly string[] = SITES,
+) {
   const dir = mod.bytedcliHomeFor(openId);
   mkdirSync(dir, { recursive: true });
-  statuses.set(dir, { code: 0, stdout: envelope({ authenticated: true, bytecloud_auth: { authType: 'user' } }) });
+  for (const site of sites) {
+    setStatus(mod, openId, site, { code: 0, stdout: envelope({ authenticated: true, bytecloud_auth: { authType: 'user' } }) });
+  }
 }
 
 describe('hasBytedcliHome — provider-owned login state', () => {
+  it('scrubs every inherited ByteCloud credential before invoking the provider', async () => {
+    vi.stubEnv('BYTECLOUD_CLI_API_JWT_TOKEN_CN', 'machine-cn');
+    vi.stubEnv('BYTECLOUD_AUTH_ACCESS_KEY_ID_I18N_BD', 'machine-ak');
+    vi.stubEnv('BYTECLOUD_SECRET_ACCESS_KEY', 'machine-sk');
+    vi.stubEnv('AIPAAS_BYTECLAW', '1');
+    vi.stubEnv('AIME_USER_CLOUD_JWT', 'machine-aime');
+    vi.stubEnv('BYTEDCLI_SERVICE_ACCOUNT_JWT_US_TTP', 'machine-app-jwt');
+    vi.stubEnv('BYTEDCLI_SERVICE_ACCOUNT_US_TTP_ACCESS_KEY_ID', 'machine-app-ak');
+    vi.stubEnv('BYTEDCLI_AI_AUTH_APP_KEY', 'machine-ai-app');
+    vi.stubEnv('BYTEDCLI_AI_AUTH_SUBJECT', 'someone-else');
+    vi.stubEnv('BYTEDCLI_USE_ZTI_JWT', '1');
+    vi.stubEnv('BYTECLOUD_AUTH_AS', 'app');
+    const mod = await fresh();
+    authorize(mod, ALICE);
+
+    expect(await mod.hasBytedcliHome(ALICE, CN)).toBe(true);
+    const env = spawnEnvs.at(-1)!;
+    expect(env.HOME).toBe(mod.bytedcliHomeFor(ALICE));
+    expect(env.BYTECLOUD_AUTH_AS).toBe('user');
+    for (const key of [
+      'BYTECLOUD_CLI_API_JWT_TOKEN_CN',
+      'BYTECLOUD_AUTH_ACCESS_KEY_ID_I18N_BD',
+      'BYTECLOUD_SECRET_ACCESS_KEY',
+      'AIPAAS_BYTECLAW',
+      'AIME_USER_CLOUD_JWT',
+      'BYTEDCLI_SERVICE_ACCOUNT_JWT_US_TTP',
+      'BYTEDCLI_SERVICE_ACCOUNT_US_TTP_ACCESS_KEY_ID',
+      'BYTEDCLI_AI_AUTH_APP_KEY',
+      'BYTEDCLI_AI_AUTH_SUBJECT',
+      'BYTEDCLI_USE_ZTI_JWT',
+    ]) expect(env[key]).toBeUndefined();
+  });
+
   it('accepts an SDK login without any legacy token file and forces personal identity', async () => {
     const mod = await fresh(); authorize(mod, ALICE);
     expect(await mod.hasBytedcliHome(ALICE)).toBe(true);
-    expect(statusCalls).toEqual([{ home: mod.bytedcliHomeFor(ALICE), identity: 'user' }]);
+    expect(statusCalls).toEqual([{ home: mod.bytedcliHomeFor(ALICE), identity: 'user', site: 'cn' }]);
     expect(existsSync(join(mod.bytedcliHomeFor(ALICE), '.local/share/bytedcli/token.json'))).toBe(false);
   });
   it('does not treat a bare HOME or an expired legacy token file as authorization', async () => {
@@ -127,15 +183,22 @@ describe('hasBytedcliHome — provider-owned login state', () => {
     { code: 0, stdout: envelope({ authenticated: true, bytecloud_auth: { authType: 'app' } }) },
   ])('refuses failed, malformed or non-personal status: %j', async status => {
     const mod = await fresh(); authorize(mod, ALICE);
-    statuses.set(mod.bytedcliHomeFor(ALICE), status);
+    setStatus(mod, ALICE, CN,status);
     await expect(mod.hasBytedcliHome(ALICE)).rejects.toThrow('unavailable');
   });
   it('keeps two people isolated and observes revocation on the next check', async () => {
     const mod = await fresh(); authorize(mod, ALICE);
     expect(await mod.hasBytedcliHome(ALICE)).toBe(true);
     expect(await mod.hasBytedcliHome(BOB)).toBe(false);
-    statuses.set(mod.bytedcliHomeFor(ALICE), { code: 0, stdout: envelope({ authenticated: false }) });
+    setStatus(mod, ALICE, CN,{ code: 0, stdout: envelope({ authenticated: false }) });
     expect(await mod.hasBytedcliHome(ALICE)).toBe(false);
+  });
+
+  it('checks the requested site instead of treating CN as global authorization', async () => {
+    const mod = await fresh(); authorize(mod, ALICE, ['i18n-bd']);
+    expect(await mod.hasBytedcliHome(ALICE, CN)).toBe(false);
+    expect(await mod.hasBytedcliHome(ALICE, 'i18n-bd')).toBe(true);
+    expect(statusCalls.map(call => call.site)).toEqual(['cn', 'i18n-bd']);
   });
 });
 
@@ -151,7 +214,7 @@ describe('describeBytedcliAuth — status without credentials', () => {
     const mod = await fresh();
     authorize(mod, ALICE);
     const expiresAt = '2030-01-01T00:00:00.000Z';
-    statuses.set(mod.bytedcliHomeFor(ALICE), {
+    setStatus(mod, ALICE, CN,{
       code: 0,
       stdout: envelope({
         authenticated: true,
@@ -170,7 +233,7 @@ describe('describeBytedcliAuth — status without credentials', () => {
     const mod = await fresh();
     authorize(mod, ALICE);
     const expiresAt = '2030-06-01T00:00:00.000Z';
-    statuses.set(mod.bytedcliHomeFor(ALICE), {
+    setStatus(mod, ALICE, CN,{
       code: 0,
       stdout: envelope({
         authenticated: true,
@@ -183,7 +246,7 @@ describe('describeBytedcliAuth — status without credentials', () => {
   it('ignores an out-of-range expiry and still treats the login as authorized', async () => {
     const mod = await fresh();
     authorize(mod, ALICE);
-    statuses.set(mod.bytedcliHomeFor(ALICE), {
+    setStatus(mod, ALICE, CN,{
       code: 0,
       stdout: envelope({
         authenticated: true,
@@ -202,7 +265,7 @@ describe('describeBytedcliAuth — status without credentials', () => {
   it('maps a provider outage to unknown instead of clearing the login', async () => {
     const mod = await fresh();
     authorize(mod, ALICE);
-    statuses.set(mod.bytedcliHomeFor(ALICE), { code: 1, stderr: 'provider unavailable' });
+    setStatus(mod, ALICE, CN,{ code: 1, stderr: 'provider unavailable' });
     expect(await mod.describeBytedcliAuth(ALICE)).toEqual({ state: 'unknown' });
     await expect(mod.hasBytedcliHome(ALICE)).rejects.toThrow(/unavailable/);
   });
@@ -280,6 +343,18 @@ describe('login — device code, in two steps', () => {
     await mod.beginBytedcliLogin(ALICE);
     expect(mod.pendingBytedcliChallenge(BOB)).toBeNull();
   });
+
+  it('keeps pending challenges partitioned by site', async () => {
+    const mod = await fresh();
+    replies = [
+      { code: 0, stdout: envelope({ verification_uri_complete: 'https://x/cn', complete_token: 'cn-token' }) },
+      { code: 0, stdout: envelope({ verification_uri_complete: 'https://x/bd', complete_token: 'bd-token' }) },
+    ];
+    await mod.beginBytedcliLogin(ALICE, CN);
+    await mod.beginBytedcliLogin(ALICE, 'i18n-bd');
+    expect(mod.pendingBytedcliChallenge(ALICE, CN)).toBe('cn-token');
+    expect(mod.pendingBytedcliChallenge(ALICE, 'i18n-bd')).toBe('bd-token');
+  });
 });
 
 // bytedcli 0.186 started checking for a login before `--begin` creates a
@@ -334,7 +409,7 @@ describe('starting a login that bytedcli already holds (0.186+)', () => {
   ])('is not authorized when the personal status %s', async (_name, status) => {
     const mod = await fresh();
     mkdirSync(mod.bytedcliHomeFor(ALICE), { recursive: true });
-    statuses.set(mod.bytedcliHomeFor(ALICE), status);
+    setStatus(mod, ALICE, CN,status);
     replies = [{ code: 0, stdout: envelope(ALREADY) }];
     expect(await mod.startBytedcliLogin(ALICE)).toMatchObject({ state: 'failed' });
   });
@@ -343,7 +418,7 @@ describe('starting a login that bytedcli already holds (0.186+)', () => {
   it('names an app identity as such, not as a status to retry', async () => {
     const mod = await fresh();
     mkdirSync(mod.bytedcliHomeFor(ALICE), { recursive: true });
-    statuses.set(mod.bytedcliHomeFor(ALICE), { code: 0, stdout: envelope({ authenticated: true, auth_as: 'app' }) });
+    setStatus(mod, ALICE, CN,{ code: 0, stdout: envelope({ authenticated: true, auth_as: 'app' }) });
     replies = [{ code: 0, stdout: envelope(ALREADY) }];
     const started = await mod.startBytedcliLogin(ALICE) as { detail: string };
     expect(started.detail).toMatch(/app identity/);
@@ -573,7 +648,7 @@ describe('mintBytedcliJwts — fresh per turn, never borrowed', () => {
   it('returns nothing once their login has expired', async () => {
     const mod = await fresh();
     authorize(mod, ALICE);
-    statuses.set(mod.bytedcliHomeFor(ALICE), { code: 0, stdout: envelope({ authenticated: false, bytecloud_auth: { status: 'need_login' } }) });
+    setStatus(mod, ALICE, CN,{ code: 0, stdout: envelope({ authenticated: false, bytecloud_auth: { status: 'need_login' } }) });
     expect(await mod.mintBytedcliJwts(ALICE)).toBeNull();
   });
 
@@ -600,6 +675,82 @@ describe('mintBytedcliJwts — fresh per turn, never borrowed', () => {
     ];
     expect((await mod.mintBytedcliJwts(ALICE))?.cloudJwt).toBe('jwt-1');
     expect((await mod.mintBytedcliJwts(ALICE))?.cloudJwt).toBe('jwt-2');
+  });
+});
+
+describe('mintLarkdevByteCloudJwts — per-plane sender identity', () => {
+  it('mints every larkdev site from the same isolated sender HOME', async () => {
+    const mod = await fresh();
+    authorize(mod, ALICE);
+    replies = [
+      { code: 0, stdout: 'cn.jwt\n' },
+      { code: 0, stdout: 'tt.jwt\n' },
+      { code: 0, stdout: 'bd.jwt\n' },
+      { code: 0, stdout: 'eu.jwt\n' },
+      { code: 0, stdout: 'us.jwt\n' },
+    ];
+    expect(await mod.mintLarkdevByteCloudJwts(ALICE)).toEqual({
+      cn: 'cn.jwt',
+      'i18n-tt': 'tt.jwt',
+      'i18n-bd': 'bd.jwt',
+      'eu-ttp': 'eu.jwt',
+      'us-ttp': 'us.jwt',
+    });
+    expect(calls.map(call => call.args)).toEqual([
+      ['--site', 'cn', 'auth', 'get-bytecloud-jwt-token'],
+      ['--site', 'i18n-tt', 'auth', 'get-bytecloud-jwt-token'],
+      ['--site', 'i18n-bd', 'auth', 'get-bytecloud-jwt-token'],
+      ['--site', 'eu-ttp', 'auth', 'get-bytecloud-jwt-token'],
+      ['--site', 'us-ttp', 'auth', 'get-bytecloud-jwt-token'],
+    ]);
+    expect(calls.every(call => call.home === mod.bytedcliHomeFor(ALICE))).toBe(true);
+  });
+
+  it('omits an unavailable region instead of borrowing a machine token', async () => {
+    const mod = await fresh();
+    authorize(mod, ALICE);
+    replies = [
+      { code: 0, stdout: 'cn.jwt\n' },
+      { code: 0, stdout: 'tt.jwt\n' },
+      { code: 1, stderr: 'not authorized for bd' },
+      { code: 0, stdout: 'eu.jwt\n' },
+      { code: 0, stdout: 'us.jwt\n' },
+    ];
+    const jwts = await mod.mintLarkdevByteCloudJwts(ALICE);
+    expect(jwts?.cn).toBe('cn.jwt');
+    expect(jwts?.['i18n-bd']).toBeUndefined();
+  });
+
+  it('does not use CN as a gate for an authorized regional site', async () => {
+    const mod = await fresh();
+    authorize(mod, ALICE, ['i18n-bd']);
+    replies = [{ code: 0, stdout: 'bd.jwt\n' }];
+
+    expect(await mod.mintByteCloudUserJwts(ALICE)).toEqual({ 'i18n-bd': 'bd.jwt' });
+    expect(calls.map(call => call.args)).toEqual([
+      ['--site', 'i18n-bd', 'auth', 'get-bytecloud-jwt-token'],
+    ]);
+  });
+
+  it('single-flights all regional mints for the same sender', async () => {
+    const mod = await fresh();
+    authorize(mod, ALICE);
+    replies = [
+      { code: 0, stdout: 'cn.jwt\n' },
+      { code: 0, stdout: 'tt.jwt\n' },
+      { code: 0, stdout: 'bd.jwt\n' },
+      { code: 0, stdout: 'eu.jwt\n' },
+      { code: 0, stdout: 'us.jwt\n' },
+    ];
+
+    const [first, second] = await Promise.all([
+      mod.mintByteCloudUserJwts(ALICE),
+      mod.mintByteCloudUserJwts(ALICE),
+    ]);
+
+    expect(second).toEqual(first);
+    expect(statusCalls).toHaveLength(5);
+    expect(calls).toHaveLength(5);
   });
 });
 
@@ -873,7 +1024,7 @@ describe('authorization loop regressions', () => {
     { code: 0, stdout: envelope({ authenticated: false, bytecloud_auth: { status: 'error' } }) },
   ])('distinguishes provider failures from missing authorization: %j', async reply => {
     const mod = await fresh(); authorize(mod, ALICE);
-    statuses.set(mod.bytedcliHomeFor(ALICE), reply);
+    setStatus(mod, ALICE, CN,reply);
     await expect(mod.mintBytedcliJwts(ALICE)).rejects.toThrow('service unavailable');
     expect(calls).toEqual([]);
   });
@@ -952,7 +1103,7 @@ describe('mintBytedcliJwts — reuse across turns, never past an authority chang
   function loggedIn(mod: Awaited<ReturnType<typeof fresh>>, openId: string, login: { username?: string; refresh?: string } = {}) {
     const dir = mod.bytedcliHomeFor(openId);
     mkdirSync(dir, { recursive: true });
-    statuses.set(dir, {
+    statuses.set(`${dir}\0cn`, {
       code: 0,
       stdout: envelope({
         authenticated: true, auth_as: 'user',
@@ -990,7 +1141,7 @@ describe('mintBytedcliJwts — reuse across turns, never past an authority chang
     loggedIn(mod, ALICE);
     replies = [{ code: 0, stdout: `${token('cn', 7200, 'c1')}\n` }, { code: 0, stdout: `${token('', 86400, 'k1')}\n` }, ...noRegional()];
     await mod.mintBytedcliJwts(ALICE);
-    statuses.set(mod.bytedcliHomeFor(ALICE), { code: 0, stdout: envelope({ authenticated: false, bytecloud_auth: { status: 'need_login' } }) });
+    setStatus(mod, ALICE, CN,{ code: 0, stdout: envelope({ authenticated: false, bytecloud_auth: { status: 'need_login' } }) });
     expect(await mod.mintBytedcliJwts(ALICE)).toBeNull();
   });
 

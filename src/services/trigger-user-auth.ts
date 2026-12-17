@@ -31,7 +31,7 @@ import type { SandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { parseBytedcliOperationPolicy, type BytedcliOperationPolicy } from '../core/bytedcli-operation-policy-config.js';
 
 /** Tools whose credentials botmux can inject per person. */
-export const TRIGGER_USER_AUTH_TOOLS = ['lark-cli', 'bytedcli'] as const;
+export const TRIGGER_USER_AUTH_TOOLS = ['lark-cli', 'bytedcli', 'larkdev'] as const;
 export type TriggerUserAuthTool = typeof TRIGGER_USER_AUTH_TOOLS[number];
 
 /** Every tool whose wrapper asks the daemon for the turn's identity: the governed
@@ -60,6 +60,18 @@ export type TriggerUserAuthCredentialSourceCapability = 'lark-user' | 'bytecloud
 export type TriggerUserAuthCredentialSourceConfig =
   | TriggerUserAuthCredentialSource
   | Partial<Record<'default' | TriggerUserAuthCredentialSourceCapability, TriggerUserAuthCredentialSource>>;
+
+/**
+ * Compatibility default for configs written before larkdev support existed.
+ * Omitting `tools` historically meant exactly these two tools; silently adding
+ * a third wrapper during an upgrade would change live bot behavior. larkdev is
+ * therefore explicit opt-in while the complete supported set remains exposed
+ * through {@link TRIGGER_USER_AUTH_TOOLS}.
+ */
+export const TRIGGER_USER_AUTH_DEFAULT_TOOLS: readonly TriggerUserAuthTool[] = [
+  'lark-cli',
+  'bytedcli',
+];
 
 export const BYTECLOUD_EXECUTION_MODES = ['trigger-user', 'read-machine-write-actor'] as const;
 export type BytecloudExecutionMode = typeof BYTECLOUD_EXECUTION_MODES[number];
@@ -160,11 +172,13 @@ export interface TriggerUserAuthConfig {
  * credentials; what is missing is any barrier against an agent that goes
  * looking on its own.
  *
- * Only the allowlist sandbox ('oncall') is such a barrier: the whole data dir
- * is deny-by-default and only this session's own identity file is granted.
- * The scratch sandbox isolates WRITES only — it keeps the real disk readable,
- * including other people's tokens and login state (lark-cli homes, tokens
- * created after the session started), so it counts as unprotected.
+ * Only the allowlist sandbox ('oncall') is a complete barrier: the whole data
+ * dir is deny-by-default and only this session's own identity file is granted.
+ * The scratch sandbox isolates WRITES and masks the botmux-managed per-person
+ * credential stores (cli-identity, per-person HOMEs, session-temp snapshots,
+ * larkdev auth, governed host bytedcli stores), but it still mounts the real
+ * disk and does not mask token files created during the session or unrelated
+ * host login state, so it counts as unprotected.
  *
  * Callers surface this so an operator can decide; it deliberately does not gate
  * the feature. Refusing to run without a sandbox would push people away from a
@@ -181,8 +195,8 @@ export function tokenStoreProtection(mode: SandboxMode): {
     return {
       enforced: false,
       advisory:
-        'token 文件按人隔离，但当前的 scratch 一次性沙盒只隔离写入、不隔离凭据：'
-        + 'agent 仍能读到这台机器上其他人的 token 和登录态。'
+        'token 文件按人隔离，scratch 一次性沙盒已遮罩 botmux 管理的按人凭据与会话快照，'
+        + '但会话期间新写入的 token 文件及宿主机其他登录态仍可读，不构成完整凭据边界。'
         + `多人共用的 bot 要隔离凭据，请到 ${where} 改选「白名单隔离」。`,
     };
   }
@@ -192,7 +206,7 @@ export function tokenStoreProtection(mode: SandboxMode): {
       'token 文件按人隔离，但未开启白名单隔离：agent 与 botmux 跑在同一个系统用户下，'
       + '能直接读到 ~/.botmux/data/ 里其他人的 token 和登录态。'
       + `归因与覆盖问题已解决；要让隔离由操作系统强制，请到 ${where} 选「白名单隔离」`
-      + '（scratch 一次性只隔离写入，不算）。',
+      + '（scratch 一次性会遮罩受管凭据目录，但仍不是完整凭据边界）。',
   };
 }
 
@@ -212,11 +226,14 @@ function isCapability(value: unknown): value is TriggerUserAuthCapability {
 }
 
 /** The governed tools that carry the given capabilities: Meego and ByteCloud
- *  both go through bytedcli. */
+ *  both go through bytedcli. larkdev is explicit-tools opt-in only, so a
+ *  capability list never turns it on implicitly. */
 export function toolsForCapabilities(capabilities: readonly TriggerUserAuthCapability[]): TriggerUserAuthTool[] {
   return TRIGGER_USER_AUTH_TOOLS.filter(tool => tool === 'lark-cli'
     ? capabilities.includes('lark-user')
-    : capabilities.includes('bytecloud') || capabilities.includes('meego'));
+    : tool === 'bytedcli'
+      ? capabilities.includes('bytecloud') || capabilities.includes('meego')
+      : false);
 }
 
 /**
@@ -258,9 +275,9 @@ export function parseTriggerUserAuthConfig(raw: unknown): TriggerUserAuthConfig 
     capabilities = [...new Set(rec.capabilities as TriggerUserAuthCapability[])];
     tools = toolsForCapabilities(capabilities);
   } else if (rec.tools === undefined) {
-    // Enabling without naming tools means "all of them" — the operator asked
-    // for the boundary, so apply it everywhere rather than nowhere.
-    tools = [...TRIGGER_USER_AUTH_TOOLS];
+    // Omitting tools keeps the historical lark-cli + bytedcli default;
+    // larkdev stays explicit opt-in so an upgrade cannot silently wrap it.
+    tools = [...TRIGGER_USER_AUTH_DEFAULT_TOOLS];
   } else if (Array.isArray(rec.tools)) {
     const unknownTools = rec.tools.filter(item => !isTool(item));
     if (unknownTools.length) {
@@ -424,7 +441,7 @@ export function capabilitiesOf(
     config.capabilities.forEach(c => caps.add(c));
   } else {
     if (config.tools.includes('lark-cli')) caps.add('lark-user');
-    if (config.tools.includes('bytedcli')) { caps.add('bytecloud'); caps.add('meego'); }
+    if (config.tools.includes('bytedcli') || config.tools.includes('larkdev')) { caps.add('bytecloud'); caps.add('meego'); }
   }
   return caps;
 }
@@ -498,4 +515,13 @@ export function delegatesOnMention(
 ): boolean {
   return !!config?.enabled && (config.tools.length > 0 || !!config.dispatchOnly)
     && config.delegateOnMention !== false;
+}
+
+/** Preserve existing personal-app policies when the new bot-app binding is
+ * unconfigured. An explicit binding setting remains an operator override. */
+export function larkToolBindingEnabled(config: {
+  larkToolBinding?: boolean;
+  triggerUserAuth?: TriggerUserAuthConfig;
+} | undefined): boolean {
+  return config?.larkToolBinding ?? !triggerUserAuthApplies(config?.triggerUserAuth, 'lark-cli');
 }

@@ -32,10 +32,18 @@ import { writeRoleFile, deleteRoleFile } from '../src/core/role-resolver.js';
 
 const policy = parseTriggerUserAuthConfig({ enabled: true })!;
 
+const credentialLine = (key: string, locale: 'zh' | 'en') =>
+  `  ${escapeXmlTagLikeTokens(t(`ai.credentials.${key}`, undefined, locale))}`;
+
 /** The Feishu authorization lines a lark-cli session without the managed
  *  binding needs: it gets no <botmux_lark_tool> to say the same. */
 const larkFlowLines = (locale: 'zh' | 'en') => ['on_auth_failure', 'on_auth_link', 'on_missing_scope']
-  .map(key => `  ${escapeXmlTagLikeTokens(t(`ai.credentials.${key}`, undefined, locale))}`);
+  .map(key => credentialLine(key, locale));
+
+/** The lines only the Feishu flow emits. `on_auth_link` is shared with the
+ *  ByteCloud flow, so a bound session that still governs bytedcli keeps it. */
+const larkOnlyFlowLines = (locale: 'zh' | 'en') => ['on_auth_failure', 'on_missing_scope']
+  .map(key => credentialLine(key, locale));
 
 /** Stub only getBot: the credential block is gated on this bot's config, and
  *  everything else session-manager imports from the registry must stay real. */
@@ -86,21 +94,26 @@ describe('buildCredentialBoundaryBlock', () => {
     expect(several).toContain('botmux auth wait');
     expect(buildCredentialBoundaryBlock(tools, 'en', false, [{ openId: 'ou_a' }])).not.toContain('BOTMUX_AS');
   });
-  it.each(['zh', 'en'] as const)('holds only the two safety rules, whatever the tools, in %s', (locale) => {
-    const block = buildCredentialBoundaryBlock({ ...policy, tools: ['lark-cli', 'bytedcli'], gitHost: 'code.example.com' }, locale);
+  it.each(['zh', 'en'] as const)('holds only the two safety rules when no governed flow applies in %s', (locale) => {
+    const block = buildCredentialBoundaryBlock({ ...policy, tools: ['lark-cli'], gitHost: 'code.example.com' }, locale);
     expect(block.split('\n')).toEqual([
       '<botmux_credentials>',
-      `  ${t('ai.credentials.never_read_others', undefined, locale)}`,
-      `  ${t('ai.credentials.never_forward', undefined, locale)}`,
+      credentialLine('never_read_others', locale),
+      credentialLine('never_forward', locale),
       '</botmux_credentials>',
     ]);
-    for (const tools of [['lark-cli'], ['bytedcli']] as const) {
-      expect(buildCredentialBoundaryBlock({ ...policy, tools: [...tools] }, locale)).toBe(block);
-    }
   });
 
-  it.each(['zh', 'en'] as const)('teaches no authorization flow in %s', (locale) => {
-    const block = buildCredentialBoundaryBlock({ ...policy, tools: ['lark-cli', 'bytedcli'], gitHost: 'code.example.com' }, locale);
+  it.each(['zh', 'en'] as const)('adds the ByteCloud flow, not the Feishu flow, for a bytedcli policy in %s', (locale) => {
+    const block = buildCredentialBoundaryBlock({ ...policy, tools: ['bytedcli'], gitHost: 'code.example.com' }, locale);
+    expect(block).toContain(credentialLine('on_bytedcli_auth_failure', locale));
+    expect(block).toContain(credentialLine('on_auth_link', locale));
+    expect(block).not.toContain(credentialLine('on_auth_failure', locale));
+    expect(block).not.toContain(credentialLine('on_missing_scope', locale));
+  });
+
+  it.each(['zh', 'en'] as const)('teaches no authorization flow when only the safety boundary applies in %s', (locale) => {
+    const block = buildCredentialBoundaryBlock({ ...policy, tools: ['lark-cli'], gitHost: 'code.example.com' }, locale);
     for (const phrase of ['/login', 'botmux send', 'botmux auth', 'missing_scope', 'stderr', 'code.example.com']) {
       expect(block, phrase).not.toContain(phrase);
     }
@@ -118,6 +131,7 @@ describe('buildCredentialBoundaryBlock', () => {
     // the rule checkable by the agent itself.
     expect(zh).toContain('user-token-');
     expect(zh).toContain('~/.botmux/data/');
+    expect(zh).toContain('lark-cli-home/');
   });
 
   it('names every per-person login store, the shared Meego one included', () => {
@@ -159,13 +173,18 @@ describe('Feishu authorization flow without the managed lark-cli binding', () =>
     const block = text.slice(text.indexOf('<botmux_credentials>'), text.indexOf('</botmux_credentials>'));
     for (const line of larkFlowLines(locale)) expect(block).toContain(line);
     expect(block).toContain('botmux auth request --scope');
+    expect(block).toContain('open.feishu.cn/page/cli');
+    expect(block).toContain(locale === 'zh'
+      ? '个人飞书应用首次使用分两步'
+      : 'First-time personal Feishu setup has two steps');
   });
 
-  it.each(['zh', 'en'] as const)('a bound session leaves it to <botmux_lark_tool> (%s)', locale => {
+  it.each(['zh', 'en'] as const)('a bound session leaves the Feishu flow to <botmux_lark_tool> (%s)', locale => {
     const text = buildManagedLarkToolPromptBlocks({ ...policy, tools: ['lark-cli', 'bytedcli'] }, 'cli_bound', locale);
     expect(text).toContain('<botmux_lark_tool>');
     expect(text).toContain(buildCredentialBoundaryBlock(policy, locale));
-    for (const line of larkFlowLines(locale)) expect(text).not.toContain(line);
+    expect(text).toContain(credentialLine('on_bytedcli_auth_failure', locale));
+    for (const line of larkOnlyFlowLines(locale)) expect(text).not.toContain(line);
   });
 
   it.each(['zh', 'en'] as const)('a session without lark-cli gets no Feishu flow (%s)', locale => {
@@ -391,7 +410,8 @@ describe('buildNewTopicPrompt — inline prompt path', () => {
       expect(text).toContain('默认以 bot 身份调用');
       expect(text).toContain('--as user');
       expect(text).toContain('<botmux_credentials>');
-      for (const line of larkFlowLines('zh')) expect(text).not.toContain(line);
+      expect(text).toContain(credentialLine('on_bytedcli_auth_failure', 'zh'));
+      for (const line of larkOnlyFlowLines('zh')) expect(text).not.toContain(line);
     }, ['lark-cli', 'bytedcli']);
   });
 

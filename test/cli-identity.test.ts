@@ -15,7 +15,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, existsSync, writeFileSync, chmodSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, existsSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import {
@@ -277,6 +277,18 @@ describe('renderIdentityEnv', () => {
     const body = renderIdentityEnv({ tool: 'bytedcli', cloudJwt: 'a.b.c' });
     expect(body).toContain("BYTEDCLI_USER_CLOUD_JWT='a.b.c'");
     expect(body).not.toContain('BYTEDCLI_USER_CODE_JWT');
+  });
+
+  it('emits only the sender JWTs available for larkdev control planes', () => {
+    const body = renderIdentityEnv({
+      tool: 'larkdev',
+      cloudJwts: { cn: 'cn.jwt', 'i18n-bd': 'bd.jwt' },
+    });
+    expect(body).toContain("BOTMUX_IDENTITY_MODE='larkdev-user'");
+    expect(body).toContain("BYTECLOUD_CLI_API_JWT_TOKEN_CN='cn.jwt'");
+    expect(body).toContain("BYTECLOUD_CLI_API_JWT_TOKEN_I18N_BD='bd.jwt'");
+    expect(body).not.toContain('BYTECLOUD_CLI_API_JWT_TOKEN_I18N_TT=');
+    expect(body).toContain("BYTECLOUD_AUTH_AS='user'");
   });
 
   it('refuses a value carrying a line break rather than silently truncating it', () => {
@@ -1906,7 +1918,12 @@ describe('renderGitAskpassScript / installGitAskpass', () => {
 
   it('falls back to the exchange endpoint when bytedcli yields nothing', () => {
     const failing = join(dir, 'no-token.sh');
-    writeFileSync(failing, '#!/bin/sh\nexit 1\n');
+    writeFileSync(failing, `#!/bin/sh
+case "$*" in
+  *get-bytecloud-jwt-token*) printf %s a.b.c ;;
+  *) exit 1 ;;
+esac
+`);
     chmodSync(failing, 0o755);
     // Stub `curl` on PATH so the fallback is exercised without a network call.
     const stubBin = join(dir, 'stub-bin');
@@ -1919,7 +1936,7 @@ describe('renderGitAskpassScript / installGitAskpass', () => {
     writeFileSync(p, renderGitAskpassScript(failing, 'https://exchange.example.com/token'));
     const out = execFileSync('/bin/sh', [p, 'Password: '], {
       encoding: 'utf8',
-      env: { PATH: `${stubBin}:/usr/bin:/bin`, BYTEDCLI_USER_CLOUD_JWT: 'a.b.c' },
+      env: { PATH: `${stubBin}:/usr/bin:/bin` },
     });
     expect(out).toBe('from-exchange');
   });
@@ -1976,6 +1993,233 @@ describe('gitIdentityConfigEnv', () => {
 
 
 describe('tool-owning process identity environment', () => {
+  it('runs larkdev with only this turn JWTs and a fresh auth directory', () => {
+    const bin = join(dir, 'larkdev-real');
+    writeFileSync(bin, `#!/bin/sh
+printf '%s|%s|%s|%s|%s|%s|%s|%s' \
+  "$BYTECLOUD_CLI_API_JWT_TOKEN_CN" \
+  "$BYTECLOUD_CLI_API_JWT_TOKEN_I18N_BD" \
+  "$BYTECLOUD_CLI_API_JWT_TOKEN_I18N_TT" \
+  "$BYTECLOUD_CLI_API_JWT_TOKEN" \
+  "$AIME_USER_CLOUD_JWT" \
+  "$AIPAAS_BYTECLAW" \
+  "$BYTECLOUD_AUTH_AS" \
+  "$LARKDEV_AUTH_DIR"
+`, { mode: 0o755 });
+    const wrapper = join(dir, 'larkdev-wrapper');
+    writeFileSync(wrapper, renderIdentityWrapper('larkdev', bin), { mode: 0o755 });
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'larkdev',
+      cloudJwts: { cn: 'alice-cn', 'i18n-bd': 'alice-bd' },
+      turnId: 'turn-a',
+    });
+    publishActiveTurn(dir, SESSION, 'turn-a');
+    const out = execFileSync(wrapper, [], {
+      encoding: 'utf8',
+      env: {
+        PATH: '/usr/bin:/bin', TMPDIR: dir,
+        SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION,
+        BYTECLOUD_CLI_API_JWT_TOKEN_CN: 'machine-cn',
+        BYTECLOUD_CLI_API_JWT_TOKEN_I18N_TT: 'machine-tt',
+        BYTECLOUD_CLI_API_JWT_TOKEN: 'machine-global',
+        AIME_USER_CLOUD_JWT: 'machine-aime',
+        AIPAAS_BYTECLAW: '1',
+        BYTECLOUD_AUTH_ACCESS_KEY_ID: 'machine-ak',
+        BYTECLOUD_AUTH_SECRET_ACCESS_KEY: 'machine-sk',
+        BYTECLOUD_AUTH_AS: 'app',
+        LARKDEV_AUTH_DIR: '/machine/auth',
+      },
+    });
+    const [cn, bd, tt, global, aime, byteclaw, authAs, authDir] = out.split('|');
+    expect({ cn, bd, tt, global, aime, byteclaw, authAs }).toEqual({
+      cn: 'alice-cn', bd: 'alice-bd', tt: '', global: '', aime: '', byteclaw: '', authAs: 'user',
+    });
+    expect(authDir).toMatch(/botmux-larkdev-auth\/invocation\./);
+    expect(authDir).not.toBe('/machine/auth');
+    expect(existsSync(authDir)).toBe(false);
+  });
+
+  it('scrubs future-site and application credentials without a hard-coded suffix list', () => {
+    const bin = join(dir, 'larkdev-real');
+    writeFileSync(bin, `#!/bin/sh
+printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
+  "$BYTECLOUD_CLI_API_JWT_TOKEN_FUTURE_EDGE" \
+  "$BYTECLOUD_AUTH_ACCESS_KEY_ID_FUTURE_EDGE" \
+  "$BYTECLOUD_SECRET_ACCESS_KEY_FUTURE_EDGE" \
+  "$BYTEDCLI_SERVICE_ACCOUNT_JWT_FUTURE_EDGE" \
+  "$BYTEDCLI_SERVICE_ACCOUNT_FUTURE_EDGE_ACCESS_KEY_ID" \
+  "$BYTEDCLI_USE_ZTI_JWT" \
+  "$BYTEDCLI_BYTECLOUD_AUTH_FALLBACK" \
+  "$BYTEDCLI_MEEGO_ACCESS_TOKEN" \
+  "$SAFE_COOKIE" \
+  "$BYTEDCLI_OCEANUS_AUTH" \
+  "$BYTECLOUD_AUTH_AS"
+`, { mode: 0o755 });
+    const wrapper = join(dir, 'larkdev-wrapper');
+    writeFileSync(wrapper, renderIdentityWrapper('larkdev', bin), { mode: 0o755 });
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'larkdev', cloudJwts: { cn: 'alice-cn' }, turnId: 'turn-a',
+    });
+    publishActiveTurn(dir, SESSION, 'turn-a');
+
+    const out = execFileSync(wrapper, [], {
+      encoding: 'utf8',
+      env: {
+        PATH: '/usr/bin:/bin', TMPDIR: dir,
+        SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION,
+        BYTECLOUD_CLI_API_JWT_TOKEN_FUTURE_EDGE: 'machine-user',
+        BYTECLOUD_AUTH_ACCESS_KEY_ID_FUTURE_EDGE: 'machine-ak',
+        BYTECLOUD_SECRET_ACCESS_KEY_FUTURE_EDGE: 'machine-sk',
+        BYTEDCLI_SERVICE_ACCOUNT_JWT_FUTURE_EDGE: 'machine-app-jwt',
+        BYTEDCLI_SERVICE_ACCOUNT_FUTURE_EDGE_ACCESS_KEY_ID: 'machine-app-ak',
+        BYTEDCLI_USE_ZTI_JWT: '1',
+        BYTEDCLI_BYTECLOUD_AUTH_FALLBACK: '1',
+        BYTEDCLI_MEEGO_ACCESS_TOKEN: 'machine-meego-user',
+        SAFE_COOKIE: 'machine-safe-user',
+        BYTEDCLI_OCEANUS_AUTH: 'machine-oceanus-user',
+      },
+    });
+    expect(out).toBe('||||||||||user');
+  });
+
+  it('uses trusted system helpers even when PATH contains hostile lookalikes', () => {
+    const attacker = join(dir, 'attacker-bin');
+    mkdirSync(attacker);
+    const marker = join(dir, 'attacker-ran');
+    for (const name of ['env', 'sed', 'mkdir', 'mktemp', 'rm']) {
+      writeFileSync(join(attacker, name), `#!/bin/sh\nprintf %s "$0" >> "$MARKER"\nexit 91\n`, { mode: 0o755 });
+    }
+    const bin = join(dir, 'bytedcli-real');
+    writeFileSync(bin, '#!/bin/sh\nIFS= read -r line\nprintf "%s|%s" "$BYTEDCLI_USER_CLOUD_JWT" "$line"\n', { mode: 0o755 });
+    const wrapper = join(dir, 'bytedcli-wrapper');
+    writeFileSync(wrapper, renderIdentityWrapper('bytedcli', bin), { mode: 0o755 });
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'bytedcli', cloudJwt: 'alice-cn', turnId: 'turn-a',
+    });
+    publishActiveTurn(dir, SESSION, 'turn-a');
+
+    const out = execFileSync(wrapper, [], {
+      encoding: 'utf8', input: 'from-stdin\n',
+      env: {
+        PATH: `${attacker}:/usr/bin:/bin`, MARKER: marker, TMPDIR: dir,
+        SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION,
+      },
+    });
+    expect(out).toBe('alice-cn|from-stdin');
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('preserves larkdev termination status until its isolated auth directory is cleaned', () => {
+    const ready = join(dir, 'larkdev-child-ready');
+    const terminated = join(dir, 'larkdev-child-terminated');
+    const authPresent = join(dir, 'larkdev-auth-present');
+    const bin = join(dir, 'larkdev-real');
+    writeFileSync(bin, `#!/bin/sh
+trap 'printf terminated > "$TERMINATED"; sleep 0.2; [ -d "$LARKDEV_AUTH_DIR" ] && printf present > "$AUTH_PRESENT"; exit 42' TERM
+printf ready > "$READY"
+while :; do sleep 1; done
+`, { mode: 0o755 });
+    const wrapper = join(dir, 'larkdev-wrapper');
+    writeFileSync(wrapper, renderIdentityWrapper('larkdev', bin), { mode: 0o755 });
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'larkdev', cloudJwts: { cn: 'alice-cn' }, turnId: 'turn-a',
+    });
+    publishActiveTurn(dir, SESSION, 'turn-a');
+
+    const status = execFileSync('/bin/sh', ['-c', `
+"$WRAPPER" & wrapper_pid=$!
+i=0
+while [ ! -f "$READY" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+kill -TERM "$wrapper_pid"
+wait "$wrapper_pid"
+printf %s "$?"
+`], {
+      encoding: 'utf8', timeout: 10_000,
+      env: {
+        PATH: '/usr/bin:/bin', TMPDIR: dir,
+        SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION,
+        WRAPPER: wrapper, READY: ready, TERMINATED: terminated, AUTH_PRESENT: authPresent,
+      },
+    });
+    // 42 is deliberately not the conventional TERM status (143): this proves
+    // the wrapper returns the child's actual status instead of synthesizing one.
+    expect(status).toBe('42');
+    expect(readFileSync(terminated, 'utf8')).toBe('terminated');
+    expect(readFileSync(authPresent, 'utf8')).toBe('present');
+    expect(readdirSync(join(dir, 'botmux-larkdev-auth'))).toEqual([]);
+  });
+
+  it.each([
+    ['--as', 'app'],
+    ['--as=app'],
+    ['--bytecloud-user-jwt-file', '/tmp/other.jwt'],
+    ['--bytecloud-user-jwt-file=/tmp/other.jwt'],
+  ])('refuses bytedcli identity override arguments: %s', (...args) => {
+    const marker = join(dir, 'real-ran');
+    const bin = join(dir, 'bytedcli-real');
+    writeFileSync(bin, `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\n`, { mode: 0o755 });
+    const wrapper = join(dir, 'bytedcli-wrapper');
+    writeFileSync(wrapper, renderIdentityWrapper('bytedcli', bin), { mode: 0o755 });
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'bytedcli', cloudJwt: 'alice-cn', turnId: 'turn-a',
+    });
+    publishActiveTurn(dir, SESSION, 'turn-a');
+
+    expect(() => execFileSync(wrapper, args, {
+      encoding: 'utf8',
+      env: {
+        PATH: '/usr/bin:/bin', TMPDIR: dir,
+        SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION,
+      },
+    })).toThrow(/身份由当前消息发起人固定/);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('applies the same site-specific refusal to larkdev control planes', () => {
+    const marker = join(dir, 'real-ran');
+    const bin = join(dir, 'larkdev-real');
+    writeFileSync(bin, `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\n`, { mode: 0o755 });
+    const wrapper = join(dir, 'larkdev-wrapper');
+    writeFileSync(wrapper, renderIdentityWrapper('larkdev', bin), { mode: 0o755 });
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'larkdev', cloudJwts: { cn: 'alice-cn' }, turnId: 'turn-a',
+    });
+    publishActiveTurn(dir, SESSION, 'turn-a');
+
+    expect(() => execFileSync(wrapper, ['auth', 'status', '--control-plane', 'I18N_BD'], {
+      encoding: 'utf8',
+      env: {
+        PATH: '/usr/bin:/bin', TMPDIR: dir,
+        SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION,
+      },
+    })).toThrow(/\/login bytedcli i18n-bd/);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it.each([
+    ['--control-plane', /control plane 参数缺少值/],
+    ['--plane=UNKNOWN', /不支持为 larkdev control plane UNKNOWN/],
+  ])('refuses an unusable larkdev control-plane selector: %s', (selector, expected) => {
+    const marker = join(dir, 'real-ran');
+    const bin = join(dir, 'larkdev-real');
+    writeFileSync(bin, `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\n`, { mode: 0o755 });
+    const wrapper = join(dir, 'larkdev-wrapper');
+    writeFileSync(wrapper, renderIdentityWrapper('larkdev', bin), { mode: 0o755 });
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'larkdev', cloudJwts: { cn: 'alice-cn' }, turnId: 'turn-a',
+    });
+    publishActiveTurn(dir, SESSION, 'turn-a');
+
+    expect(() => execFileSync(wrapper, [selector], {
+      encoding: 'utf8',
+      env: {
+        PATH: '/usr/bin:/bin', TMPDIR: dir,
+        SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION,
+      },
+    })).toThrow(expected);
+    expect(existsSync(marker)).toBe(false);
+  });
+
   it('intercepts login-shell commands before viewer startup, then follows each turn and revocation', () => {
     const bin = join(dir, 'real-bin');
     mkdirSync(bin);

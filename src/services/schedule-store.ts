@@ -108,6 +108,7 @@ export class IdempotencyConflictError extends Error {
  * whichever of `parsed.runAt`/`parsed.minutes`/`parsed.expr` applies).
  */
 export function canonicalScheduleInput(t: {
+  runAsUser?: ScheduledTask['runAsUser'];
   calendar?: string;
   calendarDayType?: import('./work-calendar.js').CalendarDayType;
   name: string;
@@ -193,6 +194,7 @@ export function canonicalScheduleInput(t: {
     // slot is dropped by computeInputHash and their canonical JSON is
     // byte-for-byte unchanged.
     ownerOpenId: t.ownerOpenId?.trim() || undefined,
+    runAsUser: t.runAsUser ? { larkAppId: t.runAsUser.larkAppId, openId: t.runAsUser.openId, unionId: t.runAsUser.unionId } : undefined,
     ownerAccess: t.ownerAccess === 'talk' ? 'talk' : undefined,
     // Until-done configuration is caller intent; its runtime state (status,
     // attempts, closing-run bookkeeping) is not. Both are absent on every
@@ -429,6 +431,20 @@ export function normalizeDeferredRun(raw: unknown): ScheduledTaskDeferredRun | u
   };
 }
 
+function normalizeRunAsUser(raw: unknown): ScheduledTask['runAsUser'] | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.larkAppId !== 'string' || !r.larkAppId) return undefined;
+  if (typeof r.openId !== 'string' || !/^ou_[A-Za-z0-9_-]+$/.test(r.openId)) return undefined;
+  if (typeof r.unionId !== 'string' || !/^on_[A-Za-z0-9_-]+$/.test(r.unionId)) return undefined;
+  return {
+    larkAppId: r.larkAppId,
+    openId: r.openId,
+    unionId: r.unionId,
+    ...(typeof r.name === 'string' && r.name ? { name: r.name } : {}),
+  };
+}
+
 /** Whitelist the frozen execution inputs. A malformed context is dropped whole
  *  rather than partially applied: a half-restored prompt/identity pair would
  *  make a retry run something nobody accepted. */
@@ -462,6 +478,8 @@ export function normalizeDeferredContext(raw: unknown): ScheduledTaskDeferredCon
   if (str(r.creatorLarkAppId)) context.creatorLarkAppId = r.creatorLarkAppId;
   if (str(r.ownerOpenId)) context.ownerOpenId = r.ownerOpenId;
   if (str(r.ownerUnionId)) context.ownerUnionId = r.ownerUnionId;
+  const runAsUser = normalizeRunAsUser(r.runAsUser);
+  if (runAsUser) context.runAsUser = runAsUser;
   const claim = r.runAsClaim as Record<string, unknown> | undefined;
   if (claim && typeof claim === 'object' && !Array.isArray(claim)
     && str(claim.openId) && str(claim.unionId) && str(claim.larkAppId) && str(claim.claimedAt)) {
@@ -493,12 +511,12 @@ export function applyDeferredRunContext(task: ScheduledTask): ScheduledTask {
     'prompt', 'workingDir', 'chatId', 'chatIds', 'rootMessageId', 'chatType',
     'scope', 'executionPosition', 'topicTitle', 'larkAppId', 'creatorChatId',
     'creatorRootMessageId', 'creatorLarkAppId', 'ownerOpenId', 'ownerUnionId',
-    'runAsClaim', 'model', 'reasoningEffort', 'silent', 'resultDelivery', 'deliver', 'followActive',
+    'runAsClaim', 'runAsUser', 'model', 'reasoningEffort', 'silent', 'resultDelivery', 'deliver', 'followActive',
   ];
   for (const key of keys) {
     const value = (context as any)[key];
     if (value === undefined) delete (next as any)[key];
-    else if (key === 'resultDelivery') {
+    else if (key === 'resultDelivery' || key === 'runAsUser') {
       // Frozen recipient snapshot must not share nested arrays with the live
       // context or the task's current (possibly edited) route.
       (next as any)[key] = structuredClone(value);
@@ -597,6 +615,9 @@ function migrate(raw: any): ScheduledTask | null {
     // Same trap as the creator pair above: a claim that is not rebuilt here is
     // dropped on the next reload and the task falls back to having no identity.
     runAsClaim: parseScheduleRunAsClaim(raw.runAsClaim),
+    // Same trap for the explicit execution identity: rebuild it field-by-field
+    // so a reload cannot silently drop the selected user.
+    runAsUser: normalizeRunAsUser(raw.runAsUser),
     enabled: raw.enabled !== false,
     disabledReason: raw.disabledReason === 'once_completed' || raw.disabledReason === 'manual'
       ? raw.disabledReason
@@ -933,6 +954,8 @@ export function createTask(input: {
   untilDone?: ScheduleUntilDone;
   notify?: ScheduleNotifyEvent[];
   owner: ScheduleOwner;
+  /** Explicit execution identity; creator/control ownership remains unchanged. */
+  runAsUser?: ScheduledTask['runAsUser'];
   /** See ScheduledTask.ownerAccess. Only meaningful with a human owner. */
   ownerAccess?: 'talk';
 }, authoritativeCreate?: (task: ScheduledTask) => ScheduledTask): ScheduledTask {
@@ -1018,6 +1041,7 @@ export function createTask(input: {
       creatorLarkAppId: params.creatorLarkAppId,
       ownerOpenId: params.ownerOpenId,
       ownerUnionId: params.ownerUnionId,
+      runAsUser: normalizeRunAsUser(params.runAsUser),
       ownerAccess: params.ownerAccess,
       enabled: true,
       createdAt: new Date().toISOString(),
@@ -1059,7 +1083,7 @@ export function removeTask(id: string, appId?: string, expectedFingerprint?: str
 export function updateTask(
   id: string,
   updates: Partial<Pick<ScheduledTask,
-    'calendar' | 'calendarDayType' | 'lastCalendarCheck' | 'manualRunRequested' | 'enabled' | 'disabledReason' | 'lastRunAt' | 'nextRunAt' | 'lastStatus' | 'lastRunId' | 'lastError' | 'lastDeliveryError' | 'failureAlertSent' | 'repeat' | 'rootMessageId' | 'scope' | 'executionPosition' | 'topicTitle' | 'chatType' | 'deliver' | 'name' | 'prompt' | 'schedule' | 'parsed' | 'silent' | 'workingDir' | 'followActive' | 'preconditionRef' | 'chatId' | 'model' | 'reasoningEffort'
+    'calendar' | 'calendarDayType' | 'lastCalendarCheck' | 'manualRunRequested' | 'enabled' | 'disabledReason' | 'lastRunAt' | 'nextRunAt' | 'lastStatus' | 'lastRunId' | 'lastError' | 'lastDeliveryError' | 'failureAlertSent' | 'repeat' | 'rootMessageId' | 'scope' | 'executionPosition' | 'topicTitle' | 'chatType' | 'deliver' | 'name' | 'prompt' | 'schedule' | 'parsed' | 'silent' | 'workingDir' | 'followActive' | 'preconditionRef' | 'chatId' | 'model' | 'reasoningEffort' | 'runAsUser'
     | 'runStats' | 'untilDone' | 'notify' | 'deferredRun' | 'messageTrigger' | 'messageTriggerState' | 'resultDelivery'
   >> & { chatIds?: readonly string[] | null },
   appId?: string,

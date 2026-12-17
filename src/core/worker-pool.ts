@@ -1,3 +1,4 @@
+import { larkToolBindingEnabled } from '../services/trigger-user-auth.js';
 import { remoteRunnerForLaunch } from '../adapters/tmates/selection.js';
 import { recordInternalWorkerOutputException } from '../services/internal-task-output-policy.js';
 import { hasInternalTaskWorkerSession } from '../services/internal-task-transport.js';
@@ -3092,7 +3093,8 @@ function provenStructurallyPossible(ds: DaemonSession, botConfig?: BotConfig): b
     adoptMode: !!ds.session.adoptedFrom && ds.session.projectImportSource !== 'resume_import',
     existingAppServerEndpoint: ds.session.existingAppServerEndpoint,
     backendType: ds.session.backendType ?? bot.backendType ?? config.daemon.backendType,
-    larkToolBinding: process.platform === 'darwin' ? bot.larkToolBinding : true,
+    larkToolBinding: process.platform === 'darwin' ? larkToolBindingEnabled(bot) : true,
+    triggerUserAuth: bot.triggerUserAuth,
   });
 }
 
@@ -4633,9 +4635,12 @@ function isOrdinaryRecoveryTurnId(turnId: string | undefined): turnId is string 
 function scheduledContinuationTrustedCaller(
   ds: DaemonSession,
   taskId: string,
+  turnId?: string,
 ): TrustedCaller | undefined {
   const task = callbacks?.loadScheduledTaskForIdentity?.(ds.larkAppId, taskId);
-  return task ? trustedCallerForScheduledTask(task, ds.larkAppId) : undefined;
+  return task
+    ? trustedCallerForScheduledTask(task, ds.larkAppId, turnId ? ds.session.replyTargets?.[turnId]?.automationUser : undefined)
+    : undefined;
 }
 
 /** External-authorization waits can outlive the original terminal and its
@@ -4646,7 +4651,7 @@ export function externalAuthorizationScheduledTurnCaller(
   turnId: string,
 ): TrustedCaller | undefined {
   const taskId = parseScheduledTurnId(turnId);
-  return taskId ? scheduledContinuationTrustedCaller(ds, taskId) : undefined;
+  return taskId ? scheduledContinuationTrustedCaller(ds, taskId, turnId) : undefined;
 }
 
 function ordinaryTurnRecoveryStillOwnsSession(ds: DaemonSession): boolean {
@@ -5503,8 +5508,15 @@ export function ensureOrdinaryTurnRecoveryAttached(
         sessionStore.updateSession(ds.session);
         return callbacks?.prepareRawInputTurn?.(ds, dispatch.turnId);
       }
-      return parseScheduledTurnId(dispatch.logicalTurnId)
-        ? callbacks?.prepareRawInputTurn?.(ds, dispatch.turnId) : undefined;
+      if (!parseScheduledTurnId(dispatch.logicalTurnId)) return undefined;
+      const snapshot = ds.session.replyTargets?.[dispatch.logicalTurnId]?.automationUser;
+      if (snapshot !== undefined) {
+        ds.session.replyTargets ??= {};
+        ds.session.replyTargets[dispatch.turnId] = { ...ds.session.replyTargets[dispatch.turnId],
+          automationUser: snapshot, updatedAt: new Date().toISOString() };
+        sessionStore.updateSession(ds.session);
+      }
+      return callbacks?.prepareRawInputTurn?.(ds, dispatch.turnId);
     },
     enqueue: (dispatch: OrdinaryTurnRecoveryDispatch) => {
       if (!ordinaryTurnRecoveryEligible(ds) || !ordinaryTurnRecoveryStillOwnsSession(ds)) return false;
@@ -5516,7 +5528,7 @@ export function ensureOrdinaryTurnRecoveryAttached(
       const scheduledTaskId = parseScheduledTurnId(dispatch.logicalTurnId);
       const appRecovery = isCodexAppCliId(sessionCliId(ds, botCfg));
       const trustedCaller = scheduledTaskId
-        ? scheduledContinuationTrustedCaller(ds, scheduledTaskId)
+        ? scheduledContinuationTrustedCaller(ds, scheduledTaskId, dispatch.turnId)
         : appRecovery ? codexAppRecoveryCaller(ds.session, ds.larkAppId, dispatch.logicalTurnId) : undefined;
       if (appRecovery && !trustedCaller) return false;
       // Silence comes from the frozen per-turn attribute in the persisted
@@ -12404,13 +12416,15 @@ export function resolveSessionEnvForSession(
     skipBotSet: sessionSkipsBotEnvSet(ds.session),
     // Same session facts the worker's usesLarkToolBinding sees.
     facts: {
-      larkBindingOff: !larkToolBindingEffective({
+      larkBindingOff: !larkToolBindingEnabled(botCfg) || !larkToolBindingEffective({
         chatId: ds.chatId,
         apiOnly: botCfg.apiOnly,
         headless: ds.session?.headless,
         adoptMode: !!ds.session?.adoptedFrom,
         existingAppServerEndpoint: ds.session?.existingAppServerEndpoint,
         backendType,
+        larkToolBinding: botCfg.larkToolBinding,
+        triggerUserAuth: botCfg.triggerUserAuth,
       }),
     },
   });
@@ -12814,10 +12828,6 @@ function latestCodexRpcInputForRespawn(ds: DaemonSession): boolean | undefined {
   }
 }
 
-/**
- * Live-worker /restart 或崩溃恢复携带的最新 larkToolBinding 开关。
- * 三分态返回：true = 开启/默认（未配置视为开启）；null = 明确关闭；undefined = 异常保持快照不动。
- */
 /** 与应用绑定一起随每次 CLI respawn 更新，查不到时保留旧快照。 */
 export function latestTriggerUserAuthForRespawn(ds: DaemonSession): import('../services/trigger-user-auth.js').TriggerUserAuthConfig | null | undefined {
   try { return internalTaskWorkerBotConfig(ds, getBot(ds.larkAppId).config).triggerUserAuth ?? null; }
@@ -13126,10 +13136,13 @@ export function adoptParkedQoderLaunchPatch(ds: DaemonSession, identity?: number
 }
 
 
+/**
+ * Live-worker /restart 或崩溃恢复携带的最新 larkToolBinding 开关。
+ * 三分态返回：true = 显式开启或未受管工具的默认开启；null = 显式关闭或按人授权默认优先；undefined = 异常保持快照不动。
+ */
 export function latestLarkToolBindingForRespawn(ds: DaemonSession): boolean | null | undefined {
   try {
-    const binding = getBot(ds.larkAppId).config.larkToolBinding;
-    return binding === false ? null : true;
+    return larkToolBindingEnabled(getBot(ds.larkAppId).config) ? true : null;
   } catch {
     return undefined;
   }
@@ -24842,7 +24855,9 @@ function rememberScheduledTurnCaller(
   const taskId = parseScheduledTurnId(turnId);
   if (!taskId || caller.taskId !== taskId) return;
   const task = callbacks?.loadScheduledTaskForIdentity?.(ds.larkAppId, taskId);
-  const expected = task ? trustedCallerForScheduledTask(task, ds.larkAppId) : undefined;
+  const expected = task
+    ? trustedCallerForScheduledTask(task, ds.larkAppId, ds.session.replyTargets?.[turnId]?.automationUser)
+    : undefined;
   if (!expected
     || expected.requestLarkAppId !== ds.larkAppId
     || expected.requestUserOpenId !== caller.requestUserOpenId
@@ -24860,6 +24875,12 @@ export function forgetScheduledTurnCaller(ds: DaemonSession, turnId: string | un
   if (ds.scheduledToolActors?.size === 0) ds.scheduledToolActors = undefined;
   ds.scheduledControlActors?.delete(turnId);
   if (ds.scheduledControlActors?.size === 0) ds.scheduledControlActors = undefined;
+}
+
+/** Publish credentials before admitting a host-selected external turn. */
+export async function prepareExternalTurnIdentity(ds: DaemonSession, turnId: string): Promise<void> {
+  if (!callbacks?.prepareRawInputTurn) throw new Error('external_identity_preparation_unavailable');
+  await callbacks.prepareRawInputTurn(ds, turnId);
 }
 
 /** Reuse the daemon's normal per-turn credential publication, including scheduled authority checks. */
@@ -30187,7 +30208,7 @@ function forkWorkerPrepared(
     // wrap at spawn. Absent → the worker installs nothing and PATH is untouched.
     ...(botCfg.triggerUserAuth ? { triggerUserAuth: botCfg.triggerUserAuth } : {}),
     ...(bytedcliContainment ? { bytedcliContainment } : {}),
-    larkToolBinding: botCfg.larkToolBinding !== false,
+    larkToolBinding: larkToolBindingEnabled(botCfg),
     // Startup commands run on every fresh spawn (incl. resume) so session-only
     // settings like `/effort ultracode` are re-established. Adopt sessions are
     // observed, not driven — forkAdoptWorker intentionally omits this.
@@ -46968,7 +46989,7 @@ function forkAdoptWorkerUnmetered(
     ownerOpenId: ds.ownerOpenId,
     webPort: ds.session.webPort,
     larkAppId: botCfg.larkAppId,
-    larkToolBinding: botCfg.larkToolBinding !== false,
+    larkToolBinding: larkToolBindingEnabled(botCfg),
     // Freeze on the session transport capability: a no-transport session
     // (apiOnly bot OR HTTP virtual chat) must not even RECEIVE the real secret —
     // withholding it removes the capability rather than gating a tamperable flag

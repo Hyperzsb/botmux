@@ -2,6 +2,48 @@
 
 飞书话题群 ↔ AI 编程 CLI 桥接。Daemon 监听飞书消息，每个新话题自动 spawn 一个独立 CLI 进程（Claude Code / Codex / Antigravity / Grok / Pi 等 20+ 种，完整列表见 README）。
 
+本仓库是面向业务维护的 fork。本文统一记录开发、验证、部署与协作约定。
+`AGENTS.md` 是指向 `CLAUDE.md` 的符号链接，两者共享本文；更新指南时编辑正文并保留该链接。
+
+## 本 fork 的环境与分支约定
+
+### 环境清单
+
+| 环境 | ByteBox IPv6 地址 | 运行分支 | 用途 |
+|---|---|---|---|
+| online | `2605:340:cd52:700:4b1d:5870:1031:4ba0` | `feat/byte_approval/release` | 业务线上部署 |
+| preview | `2605:340:cd52:700:bf87:dee0:bd61:d0ef` | `feat/byte_approval/dev` | 日常开发与不稳定改动验证 |
+
+- 代码开发可以在本地进行，但是任何编译和测试都要在 preview 机器上执行，以节约本地资源。
+- **默认发布/部署分支是 `feat/byte_approval/release`**，也是本 fork 的 GitHub 默认分支。online 的 Botmux 必须始终从该分支的 checkout 构建、认领全局命令并启动。
+- **默认开发分支是 `feat/byte_approval/dev`**。不稳定的功能改动在该分支开发，日常运行与人工验证使用 preview；验证完成后再将准备上线的改动集成到 release。
+- 部署前确认目标机器、实际 checkout、当前分支、提交和工作区状态。保护已有未提交改动；不要将 online 切到 dev、临时 review 分支或即将删除的 worktree。
+- 远端名称按各机器的 `git remote -v` 确认，不能假设 `origin` 一定指向本 fork；本 fork 的业务部署分支与上游 npm 发版所用的 `master` 是不同约定。
+
+### 登录与每日访问权限
+
+两台 ByteBox 都需要通过 `jump.byted.org` 跳板机登录，且**每天都需要用户人工申请/审批访问权限**。此前登录成功不代表当天权限仍然有效。
+
+```bash
+# online
+ssh -K jump.byted.org -tt ssh -6 root@2605:340:cd52:700:4b1d:5870:1031:4ba0
+
+# preview
+ssh -K jump.byted.org -tt ssh -6 root@2605:340:cd52:700:bf87:dee0:bd61:d0ef
+```
+
+该环境下不支持通过跳板机传递任意命令至实际远端机器，需要构造一个 interactive TTY 作为入口，把实际的命令作为键盘输入发送到这个入口中，才能正常和远端机器交互。不要在 Sandbox 中执行 SSH 命令，会无法解析跳板机地址。
+
+如果任一机器无法访问，明确告知用户是 online 还是 preview、给出连接错误，并提醒用户申请或续期对应机器当天的人工访问权限。不要将连接失败误判为 Botmux 故障，也不要把访问不了 preview 当成可以改在线上开发的理由。
+
+### IPv6 兼容
+
+两台机器对外只有 IPv6。涉及 Dashboard URL、跳转 URL、Web 终端、回调或服务对外地址的配置与改动，都必须支持 IPv6，不能依赖 IPv4 对外地址。
+
+- URL 中的 IPv6 字面地址必须加方括号，例如 `http://[2605:340:cd52:700:4b1d:5870:1031:4ba0]:7891/`；主机地址与端口分别处理，不能用简单的 `split(':')` 解析。
+- URL 的构造与解析复用现有工具（例如 `src/core/dashboard-url.ts` 的 `formatUrlHost`）及 `URL` API，避免重复拼接方括号或丢失端口、路径、查询参数。
+- 修改相关配置/链接逻辑时，在 preview 验证生成的 IPv6 链接可实际访问，并保留现有 IPv4/域名场景的兼容性。SSH 命令中的裸地址与 URL 的方括号格式应分别处理。
+
 ## 构建 & 运行
 
 ```bash
@@ -10,7 +52,9 @@ bun run daemon:restart       # 重启 daemon（自动恢复 active sessions）
 bun run daemon:logs          # 查看日志
 ```
 
-- 每次修改后需要 `bun run build` 然后 `bun run daemon:restart`
+- 影响运行的代码或配置改动完成后，在目标环境执行 `bun run build`，再执行 `bun run daemon:restart`；日常开发默认在 preview/dev 验证，online 只运行 release。
+- 仅文档或开发指南变更不需要为此重启 daemon。重启后检查实际进程和日志，确认预期 Bot 与 Dashboard 在线，不能只依赖 CLI 打印成功。
+- `CI=1` 等仅用于构建/测试的临时环境变量不要带入 daemon 或交互式 CLI 的运行环境。
 
 ⚠️ **别用裸 `node` 起 daemon —— 用 `bun run daemon:*`。** 会话存储硬依赖 SQLite 引擎
 （`node:sqlite` 需 Node ≥ 22.13，或任意 bun 的 `bun:sqlite`），而裸 `node` 由 exec 时的
@@ -20,7 +64,7 @@ SQLite 库其实完好）。**supervisor 自身不需要 SQLite，所以它照�
 —— 这个失败形状是记在这里的唯一理由：报成功、孩子全灭，看日志前无从分辨。
 现在 preflight 会在**拆掉现有 fleet 之前**按引擎能力拒绝（逃生阀 `BOTMUX_INTERPRETER=<abs>`）。
 
-**包管理器是 bun**（`packageManager: bun@1.4.4`，锁文件 `bun.lock`）。装依赖用 `bun install --frozen-lockfile`。
+**包管理器是 bun**（`packageManager: bun@1.4.4`，锁文件 `bun.lock`）。装依赖用 `bun install --frozen-lockfile`。切换分支后先核对 `package.json` 的 `packageManager` 与依赖，再按下文的 worktree 约束决定安装位置。
 
 ⚠️ `trustedDependencies: ["node-pty"]` **不能删**：bun 默认**不跑依赖的生命周期脚本**，而 `node-pty` 要靠它 `node-gyp` 编出 `build/Release/pty.node` —— 少了这个，PTY 全废、编译版二进制也打不出来（`pty.node` 是被嵌进去的）。
 
@@ -96,15 +140,15 @@ BOTMUX_NO_CLAIM=1 bun run use:here   # 逃生阀：本次不认领
 不要仅为隔离 wrapper 将 daemon 放入新的 user namespace：恢复的 CLI 可能仍在宿主
 namespace，新 worker 无权读取它的 `/proc/<pid>/fd`，会导致 transcript 桥接失联。
 
-### 改动需用户手动测试时 → 部署本 checkout 到 live daemon
+### 人工验证与部署到目标 daemon
 
-当改动需要用户在飞书里**手动验证**（而非纯单测能覆盖），改完自测绿后执行：
+当改动需要用户在飞书里**手动验证**（而非纯单测能覆盖），改完自测绿后，在 preview 的 dev checkout 执行下列命令。部署到 online 时，必须先确认其 checkout 是 release，使用已集成并验证的提交：
 
 ```bash
 bun run switch:here && bun run daemon:restart
 ```
 
-这里故意用 `bun run daemon:restart`，确保从当前 checkout 的 `dist/cli.js` 重启；不要依赖裸 `botmux restart`，它可能被 PATH 中更靠前的 npm 全局安装抢先。否则用户测的还是旧代码（典型症状：新加的命令/配置「找不到」）。⚠️ 这会让**所有 bot** 都跑本 checkout 的 build；测试/合并完成后记得切回 canonical checkout，以免 review worktree 被删后全局 shim 失效。
+这里故意用 `bun run daemon:restart`，确保从当前 checkout 的 `dist/cli.js` 重启；不要依赖裸 `botmux restart`，它可能被 PATH 中更靠前的 npm 全局安装抢先。否则用户测的还是旧代码（典型症状：新加的命令/配置「找不到」）。⚠️ 这会让**目标机器上的所有 bot** 都跑本 checkout 的 build。preview 的临时 review/worktree 验证完成后，切回 dev 的 canonical checkout 并恢复其全局指向，避免 worktree 删除后 shim 失效；online 始终保持 release 的 canonical checkout。
 
 ## 模块结构
 
@@ -156,6 +200,13 @@ daemon 两条入口（`handleNewTopicAdmitted` / `handleThreadReplyAdmitted`）�
 
 ## 测试原则（写/改测试必读）
 
+**所有测试必须在 preview 机器执行，包括单元测试。** 集成测试、端到端测试、浏览器测试、回归测试、smoke 以及失败用例的重跑也遵守此规则；不要在本地开发机或 online 上运行测试，也不要把本地测试结果作为验收依据。
+
+- 测试前按上文登录 preview，确认机器、dev checkout、待测提交和工作区状态；本地未提交的待测改动也必须同步到 preview 的隔离目录后验证，保护远端已有改动。
+- 测试进程使用隔离的配置、数据目录与临时环境变量，避免污染 preview 的运行中 Bot；遵守下文共享依赖与 worktree 的安装限制。
+- preview 当天访问权限不可用时，停止依赖测试的验收，报告连接错误并提醒用户申请或续期权限；不能改在本地或 online 补跑。
+- 验证记录注明 preview 环境、实际待测提交及未提交改动、命令和结果。缺少依赖、凭据或浏览器状态的用例应明确记录为未完成，不得宣称全量测试通过。
+
 测试要证明**行为**，不是给实现拍照。下面几类已经集中治理过，不要再新增：
 
 - **不读 `src/` 源码文本做断言。** `readFileSync('src/worker.ts')` 后 `toContain` 某行代码、或比 `indexOf` 先后，钉的是实现文本：改名、重构就红，代码还在但已经走不到时照样绿。git 历史里这类文件几乎每次改 `worker.ts` / `daemon.ts` 都得跟着改字符串。被测逻辑埋在闭包里时，**把它抽成可导出的纯函数再测**，而不是 grep；治理时因为没有 seam 而删掉的绊线记在 `docs/plans/2026-10-20-test-seam-backlog.md`，动到对应代码时顺手补上。只有真正的结构约束才保留这种写法：K1 import 边界与编译态限制、K2 没有行为 seam 的安全护栏、K3 高危回归绊线（数据丢失、fleet 崩溃、消息丢失或重复）、K4 机器可校验的一致性。保留时在用例或外层 `describe` 上方写 `// 源码结构护栏(Kx)：<为什么只能读源码、守的是什么不变量>`；只是把 src 下的 HTML/CSS 当夹具或交给浏览器、并不断言其文本的，写 `// 非文本断言：<说明>`。`test/test-hygiene.test.ts` 会拒绝没有标注的读源码用例。从 `worker.ts` / `daemon.ts` 切出真实函数执行再断言结果（`test/helpers/worker-function-harness.ts`）是没有 seam 时的过渡写法，扫描器不拦，但它依赖函数名和自由变量名，能导出时就直接 import。
@@ -179,7 +230,7 @@ daemon 两条入口（`handleNewTopicAdmitted` / `handleThreadReplyAdmitted`）�
 
 - 标题与 commit message 同格式：`type(scope): 中文描述`
 - 描述用**中文说明**：改了什么、为什么、影响面（涉及哪些模块/会话类型）
-- 附**实际测试验证**：贴出跑过的命令和关键结果（`bun run build`、`bun run test`、相关 e2e），不要只写「应该没问题」；需要 live 验证的先 `bun run switch:here && bun run daemon:restart` 在飞书里实测并注明结果
+- 附**实际测试验证**：贴出跑过的命令和关键结果（`bun run build`、`bun run test`、相关 e2e），不要只写「应该没问题」；需要 live 验证的按「人工验证与部署到目标 daemon」在 preview/dev 执行 `bun run switch:here && bun run daemon:restart`，在飞书里实测并注明环境与结果；online 的部署验证只能使用 release
 - UI 类改动（飞书卡片 / dashboard / web 终端）附**截图示意**，让 reviewer 不用跑代码就能看到效果
 - **不写飞书群内真人名字，也不写机器人协作花名/内部 review 编排**：commit message 与 PR 标题/描述进的是**公开 git 历史**，读者不需要知道群里谁参与、谁审的。① 不出现群成员真名——验证描述用中性客观表述（如「矮视口下成员/机器人行都能滚动可见」，而不是「某某/某某两行成员」）；② 不出现 `@Codex`、`Codex 复审`、`双审`、`首审`、`双审收敛` 这类多 bot 协作花名，验证只陈述**做了什么验证、结果如何**的客观事实，不写「谁审的」。（`Co-authored-by` git 署名 trailer 属正常署名规范，不在此列。）
 
@@ -188,4 +239,5 @@ daemon 两条入口（`handleNewTopicAdmitted` / `handleThreadReplyAdmitted`）�
 - commit message 格式：`type(scope): 中文描述`。`type`（feat/fix/docs/chore 等）和 `scope`（模块名）保留英文，冒号后的描述用中文；同样**不带飞书真人名字与机器人协作花名**（见上「PR 规范」）
 - 日常 `git commit` + `git push` 不会触发发版；打 `v*` annotated tag 并 push 才发版（**仅在用户明确要求时**），CI 自动从 tag 提取版本号发布 npm + 创建 GitHub Release
 - **不要**手动修改 `package.json` 的 `version` 字段；tag message 用中文撰写，CI 会用作 Release body
+- 以下 npm 发版约束沿用上游 CI；本 fork 的业务部署以 release 为准，部署分支的改变不等于修改 npm 发版流程。
 - **正式版（latest）必须从 master 出**：正式版 tag 必须是规范的 `vX.Y.Z`，并按版本号递增的顺序打（origin 上已有更高的正式版 tag 就拒）。在此前提下，CI 放行两种 tag —— ① 被打 tag 的 commit 包含最新 `origin/master`（在 master tip、或 rebase 到最新 master 的子分支上打 tag）；② 被打 tag 的 commit 在 master 的 first-parent 链上（可以不是 tip，但 merge 进来的分支内部提交不算），且包含 npm latest 对应的 tag，以及版本号介于 npm latest 与本版之间的所有正式版（只有 tag 的、已发到 npm 的都算）的 tag；npm 上已发布过更高版本号的正式版时 ② 不成立。所以打完 tag 后 master 照常合 PR 不会让发版被拒、发版期间不用按住合码，后合入的进下一版（Actions 里 preflight 的 summary 会列出没进这一版的 master 提交）；拿不到 npm latest 或对应 tag 时只认 ①。② 被拒、提示缺的基线 tag 不在 master 上时（比如一个误打在个人分支上的正式版 tag），只能在当前 master tip 上按 ① 重打。这套判定在 preflight 先跑一次（尽早拒绝），签名审批之后、任何包发布之前在 `publish-gate` 按当时的 master、tag 和 npm 再跑一次并固定结论，`binary-subpackages` 在第一次发包前、本版本的子包还一个都没发时再判一次（应对「Re-run failed jobs」只重跑它），子包发出去之后的 `release` 只复核 publish-gate 的固定值（#1150）；这几个 job 都要 `fetch-depth: 0`，浅克隆里守门直接拒绝；所以审批期间就算有更低的版本发布、tag 被删重建或 latest 被回滚，审批后也会在发包前拒掉。例外（已知局限）：本版本只要已有任何包上了 npm，续发就沿用原判定（此时重判只能烧掉版本号），这时删 tag、发更低的热修、再在同一提交重建 tag 去续发，发出的版本会不含热修——**某个版本只要有包上了 npm，就不要删它的 tag，热修改发更高的版本号**。要删掉误打、且还没有任何包上 npm 的正式版 tag 时，先取消它那次可能还在等签名审批的 Release 运行。恢复失败的正式版只用「Re-run failed jobs」，不用「Re-run all jobs」。审批之后点 Cancel 能拦住还没开始的发包（发包 job 用 `!cancelled()`，不用 `always()`）；发到一半被取消的，用「Re-run failed jobs」续发。判定见 `.github/scripts/release-master-guard.mjs`，规则与理由见 `release.yml` preflight 的「Guard — stable release must come from master」。非 master 分支灰度用 `-canary.N`/`-beta.N`/`-rc.N` 后缀（CI 自动路由到对应 npm dist-tag，其它 `-` 后缀兜底到 `next`，都不污染 latest）；验证 canary：`botmux update canary`（或 `npm i -g botmux@canary`）

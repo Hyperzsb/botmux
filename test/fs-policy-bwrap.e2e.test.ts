@@ -54,7 +54,7 @@ d('bwrap three-tier enforcement (real bubblewrap)', () => {
   // Build the bwrap argv the SAME way the worker does (deny masks: mode-000
   // empty sources, missing mountpoints pre-created). Returns the created-mask
   // list too so cleanup tests can assert rmdir-if-empty.
-  function build(userPaths: { readWrite?: string[]; readOnly?: string[]; deny?: string[] }, opts: { larkCliLinuxStore?: string; larkTransportEnabled?: boolean; botHome?: string; mandatoryReadOnlyPaths?: string[]; sessionOwnedReadonlyRoots?: string[] } = {}) {
+  function build(userPaths: { readWrite?: string[]; readOnly?: string[]; deny?: string[] }, opts: { larkCliLinuxStore?: string; larkTransportEnabled?: boolean; botHome?: string; mandatoryReadOnlyPaths?: string[]; sessionOwnedReadonlyRoots?: string[]; mandatoryDenyPaths?: string[]; extraWritePaths?: string[] } = {}) {
     const emptiesDir = join(S, 'sbx/empties');
     const emptyDir = join(S, 'sbx/empty');
     mkdirSync(emptiesDir, { recursive: true });
@@ -72,6 +72,8 @@ d('bwrap three-tier enforcement (real bubblewrap)', () => {
       larkTransportEnabled: opts.larkTransportEnabled,
       mandatoryReadOnlyPaths: opts.mandatoryReadOnlyPaths,
       sessionOwnedReadonlyRoots: opts.sessionOwnedReadonlyRoots,
+      mandatoryDenyPaths: opts.mandatoryDenyPaths,
+      extraWritePaths: opts.extraWritePaths,
       net: true, writeRegexes: [],
     });
     policy.rules = policy.rules.filter(r => r.access === 'deny' || existsSync(r.path));
@@ -355,6 +357,33 @@ d('bwrap three-tier enforcement (real bubblewrap)', () => {
     expect(existsSync(ghostEmpty)).toBe(false); // empty → reclaimed
     expect(existsSync(ghostFilled)).toBe(true); // non-empty → preserved, never rm -rf
     rmSync(ghostFilled, { recursive: true, force: true });
+  });
+
+  it('session-tmp mandatory seal hides sibling credentials while preserving this session snapshot', () => {
+    const shared = join(S, 'session-tmp');
+    const own = join(shared, 'profile/session-own');
+    const sibling = join(shared, 'profile/session-sibling');
+    mkdirSync(join(own, 'lark-cli-home'), { recursive: true });
+    mkdirSync(join(sibling, 'lark-cli-home'), { recursive: true });
+    writeFileSync(join(own, 'lark-cli-home/token.enc'), 'OWN_TOKEN');
+    writeFileSync(join(sibling, 'lark-cli-home/token.enc'), 'SIBLING_TOKEN');
+
+    const { args } = build({}, {
+      mandatoryDenyPaths: [shared],
+      extraWritePaths: [own],
+    });
+    expect(run(args, `cat ${JSON.stringify(join(own, 'lark-cli-home/token.enc'))}`).out)
+      .toContain('OWN_TOKEN');
+    expect(run(args, `echo refreshed > ${JSON.stringify(join(own, 'lark-cli-home/refreshed'))}`).status)
+      .toBe(0);
+    expect(readFileSync(join(own, 'lark-cli-home/refreshed'), 'utf8')).toContain('refreshed');
+
+    const siblingRead = run(args, `cat ${JSON.stringify(join(sibling, 'lark-cli-home/token.enc'))}`);
+    expect(siblingRead.status).not.toBe(0);
+    expect(siblingRead.out).not.toContain('SIBLING_TOKEN');
+    expect(run(args, `echo tampered > ${JSON.stringify(join(sibling, 'lark-cli-home/tampered'))}`).status)
+      .not.toBe(0);
+    expect(existsSync(join(sibling, 'lark-cli-home/tampered'))).toBe(false);
   });
 
   it('white-in-black: RW → deny → RW carve-out launches, carve-out readable+writable, denied root hidden+unwritable', () => {

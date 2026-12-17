@@ -93,6 +93,7 @@ export function v3RelayScheduleBotHasAllowlist(bot: {
 
 /** Live view of the claimed session, provided by the daemon's own registry. */
 export interface V3SessionRelaySessionView {
+  scheduledExecutionUser?: import('../../services/automation-identity.js').AutomationUser | null;
   receiver: boolean;
   liveOrigin?: { capability: string; turnId?: string; dispatchAttempt?: number };
   callerOpenId?: string;
@@ -308,6 +309,7 @@ function authenticateRelaySession(input: V3SessionRelayAuthInput): RelayAuthenti
     const gate = input.isScheduleOwnerAllowed ?? (() => false);
     const auth = authorizeScheduledTurn({
       turnId: liveTurnId,
+      executionUser: current.scheduledExecutionUser,
       loadTask: input.loadScheduledTask,
       sessionLarkAppId: current.larkAppId,
       sessionChatId: current.chatId,

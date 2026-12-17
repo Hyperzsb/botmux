@@ -450,6 +450,30 @@ describe('buildFsPolicy', () => {
     expect(accessForPath(p.rules, `${sessionDataDir}/turn-send-ledger/s`).access).toBe('readWrite');
   });
 
+  it.each(['linux', 'darwin'] as const)(
+    '%s seals sibling session-tmp snapshots while keeping only this session writable',
+    platform => {
+      const home = platform === 'linux' ? '/home/u' : '/Users/u';
+      const shared = `${home}/.cache/botmux/session-tmp`;
+      const own = `${shared}/data-profile/session-own`;
+      const sibling = `${shared}/data-profile/session-sibling`;
+      const p = buildFsPolicy(ctx({
+        platform,
+        homeDir: home,
+        botmuxHome: `${home}/.botmux`,
+        sessionDataDir: `${home}/.botmux/data`,
+        workingDir: `${home}/proj`,
+        botHome: `${home}/.botmux/bots/cli_self`,
+        mandatoryDenyPaths: [shared],
+        extraWritePaths: [own],
+      }));
+
+      expect(accessForPath(p.rules, shared).access).toBe('deny');
+      expect(accessForPath(p.rules, `${sibling}/lark-cli-home/token.enc`).access).toBe('deny');
+      expect(accessForPath(p.rules, `${own}/lark-cli-home/token.enc`).access).toBe('readWrite');
+    },
+  );
+
   it.each(['darwin', 'linux'] as const)('keeps document delivery provenance inaccessible under every deeper grant on %s', platform => {
     const homeDir = platform === 'darwin' ? '/Users/u' : '/home/u';
     const sessionDataDir = `${homeDir}/custom-data`;
@@ -1323,6 +1347,20 @@ describe('resolveRedirectedAdapterAuthPaths (redirect authPath suppression)', ()
     expect(src).toMatch(/mandatoryDenyPaths\.push\(canonicalManagedSessionsRoot\)/);
     expect(ctx).toMatch(/extraWritePaths:[^\n]*canonicalManagedSessionDir/);
     expect(src).toMatch(/relative\(canonicalManagedSessionsRoot,\s*canonicalManagedSessionDir\)/);
+  });
+
+  // 源码结构护栏(K2)：沙箱 fsPolicyCtx 在 worker spawn 闭包里内联组装，没有可调用的 seam；
+  // 守共享 session-tmp 父目录无条件密封 + 本会话可写 carve，以及 larkdev 本机登录态的 host-only
+  // deny（否则 scratch 直接读到 ~/.larkdev/auth 或兄弟会话的 lark-cli HOME 快照）。
+  it('worker seals the shared session-temp root and larkdev host auth', () => {
+    const src = readFileSync(resolve('src/worker.ts'), 'utf8');
+    const ctxStart = src.indexOf('const fsPolicyCtx');
+    expect(ctxStart).toBeGreaterThan(-1);
+    const ctx = src.slice(ctxStart, src.indexOf('const policy = ', ctxStart));
+    expect(src).toMatch(/mandatoryDenyPaths\.push\(canonical\(sessionTempRootDir\(\)\)\)/);
+    expect(ctx).toMatch(/extraWritePaths:[^\n]*sessionScratchDir/);
+    expect(src).toMatch(/triggerUserAuth\?\.enabled && cfg\.triggerUserAuth\.tools\.includes\('larkdev'\)[\s\S]{0,500}?hostOnlyDenyPaths\.push\(canonical\(join\(hostHomeDir, '\.larkdev', 'auth'\)\)\)/);
+    expect(src).toMatch(/process\.env\.LARKDEV_AUTH_DIR\?\.startsWith\('\/'\)[\s\S]{0,300}?hostOnlyDenyPaths\.push\(canonical\(process\.env\.LARKDEV_AUTH_DIR\)\)/);
   });
 
   it('SYMLINKED-HOME regression (codex #605 P1): worker-assembly under /home/u → /data00/home/u keeps Claude/Codex dropped, Seed/Relay bytedcli kept', () => {

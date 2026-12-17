@@ -5,6 +5,7 @@ import type { ProcessIdentity } from './current-actor-attestation.js';
 import { procStatStartTime } from '../utils/proc-stat.js';
 import { computeInputHash } from '../utils/canonical-input-hash.js';
 import type { BotConfig } from '../bot-registry.js';
+import { larkToolBindingEnabled } from '../services/trigger-user-auth.js';
 
 export interface BackgroundExecutionRegistration {
   id: string;
@@ -34,7 +35,7 @@ export function backgroundCredentialPolicyKey(bot: BotConfig): string {
     ? { ...rest, fallback: legacyFallback ?? 'bot-identity', ...(capabilities ? { capabilities: [...capabilities].sort() } : {}) }
     : null;
   return computeInputHash({ triggerUserAuth,
-    larkToolBinding: bot.larkToolBinding ?? true, apiOnly: bot.apiOnly ?? false });
+    larkToolBinding: larkToolBindingEnabled(bot), apiOnly: bot.apiOnly ?? false });
 }
 
 /** Only task definition and authorization belong here. rootMessageId is
@@ -48,6 +49,7 @@ export function backgroundAuthorityKey(task: ScheduledTask): string {
     // Creator/claimant identify the human whose credentials the job may use.
     ownerOpenId: task.ownerOpenId, ownerUnionId: task.ownerUnionId,
     creatorLarkAppId: task.creatorLarkAppId, runAsClaim: task.runAsClaim,
+    ...(task.runAsUser ? { runAsUser: [task.runAsUser.larkAppId, task.runAsUser.openId, task.runAsUser.unionId] } : {}),
     // Editing work or its scheduling definition requires a new registration.
     prompt: task.prompt, workingDir: task.workingDir, schedule: task.schedule, parsed: task.parsed,
     calendar: task.calendar, calendarDayType: task.calendarDayType,

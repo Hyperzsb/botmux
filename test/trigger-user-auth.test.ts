@@ -190,9 +190,9 @@ describe('triggerUserAuthApplies', () => {
 
 // An honest report, not a reassurance. Botmux keeps each token 0600, but the
 // agent runs as the SAME OS user, so unless the OS stops it the agent can read
-// every person's token file directly. Only the allowlist sandbox stops it:
-// scratch isolates writes and keeps the disk (other people's tokens and login
-// state included) readable.
+// every person's token file directly. Only the allowlist sandbox is a complete
+// barrier: scratch masks managed per-person stores but still mounts the real
+// disk and misses token files written during the session.
 describe('tokenStoreProtection', () => {
   it('counts only the allowlist sandbox as protecting the token store', () => {
     expect(tokenStoreProtection('oncall')).toEqual({ enforced: true });

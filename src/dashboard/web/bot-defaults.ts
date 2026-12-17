@@ -710,7 +710,7 @@ export type BotDefaultsRow = {
    *  through the daemon's merge on PUT, so the page neither shows nor sends them. */
   triggerUserAuth?: {
     enabled: boolean;
-    tools?: Array<'lark-cli' | 'bytedcli'>;
+    tools?: Array<'lark-cli' | 'bytedcli' | 'larkdev'>;
     /** Per-capability switches. The daemon fills it for stored tools-only configs. */
     capabilities?: Array<'lark-user' | 'bytecloud' | 'meego'>;
     /** The capabilities were derived from a legacy `tools` list, not chosen explicitly. */

@@ -51,6 +51,12 @@ import { resolveAtomcodeAdoptEnv } from './session-env-resolve.js';
 import { triggerUserAuthApplies, credentialSourceOf, capabilityOn, type TriggerUserAuthCredentialSourceCapability } from '../services/trigger-user-auth.js';
 import { platformCredentialsUrl } from '../platform/credential-grant-client.js';
 import { startBytedcliLogin, completeBytedcliLogin, describeBytedcliAuth, pendingBytedcliChallenge, hasBytedcliHome } from '../services/bytedcli-auth.js';
+import {
+  BYTECLOUD_USER_SITES,
+  BYTECLOUD_USER_SITE_USAGE,
+  normalizeByteCloudUserSite,
+  type ByteCloudUserSite,
+} from '../utils/bytecloud-sites.js';
 import { requestMeegoLogin } from '../services/meego-auth.js';
 import { grantSharedLoginConsent } from '../services/shared-login-consent.js';
 import { MEEGO_TENANTS, type MeegoTenant } from '../services/bytedcli-home.js';
@@ -135,7 +141,7 @@ import { validateZellijAdoptTarget } from './zellij-adopt-discovery.js';
 import { validateOrcaAdoptTarget } from './orca-adopt-discovery.js';
 import { adoptedFromForTarget, isOrcaAdoptTarget, isZellijAdoptTarget, type LiveAdoptTarget } from './adopt-target.js';
 import { listCodexAppThreads, type CodexAppThreadSummary } from '../services/codex-app-threads.js';
-import { generateAuthUrl, trackAuthorizationCodeRequest, getTokenStatus, resolveUserToken, listAuthorizedUsers, resolveOAuthRedirectUri, DOC_COMMENT_OAUTH_SCOPES, FEED_GROUP_OAUTH_SCOPES, isUsableOpenId } from '../utils/user-token.js';
+import { generateAuthUrl, trackAuthorizationCodeRequest, getTokenStatus, resolveUserToken, resolveOAuthRedirectUri, DOC_COMMENT_OAUTH_SCOPES, FEED_GROUP_OAUTH_SCOPES, isUsableOpenId } from '../utils/user-token.js';
 import { deliverUserAuthorizationCard } from './user-authorization-card.js';
 import { revokeAllTriggerUserAuth, revokeTriggerUserAuth } from '../services/revoke-trigger-user-auth.js';
 import { platformUnionIdFor, hostedTurnGrantSourceFromIngressRef } from './platform-credential-source.js';
@@ -1896,12 +1902,13 @@ async function applyAllowedUsersSet(
 function bytedcliLoginSuccessReply(
   botConfig: BotConfig,
   locale: Locale,
+  site: ByteCloudUserSite,
   headline: 'cmd.login.bytedcli_ok' | 'cmd.login.bytedcli_already' = 'cmd.login.bytedcli_ok',
 ): string {
   const policy = botConfig.triggerUserAuth;
   const enabled = capabilityOn(policy, 'bytecloud');
   const lines = [
-    t(headline, undefined, locale),
+    t(headline, { site }, locale),
     t(enabled ? 'cmd.login.bytedcli_enabled' : 'cmd.login.bytedcli_configure', undefined, locale),
   ];
   if (enabled && policy?.gitHost) {
@@ -1962,9 +1969,12 @@ function loginPromptLines(
   ];
 }
 
-async function bytedcliLoginStatus(openId: string | undefined): Promise<'authorized' | 'unauthorized' | 'unavailable'> {
+async function bytedcliLoginStatus(
+  openId: string | undefined,
+  site: ByteCloudUserSite,
+): Promise<'authorized' | 'unauthorized' | 'unavailable'> {
   if (!openId) return 'unauthorized';
-  try { return await hasBytedcliHome(openId) ? 'authorized' : 'unauthorized'; }
+  try { return await hasBytedcliHome(openId, site) ? 'authorized' : 'unauthorized'; }
   catch { return 'unavailable'; }
 }
 
@@ -1985,38 +1995,25 @@ async function triggerUserAuthStatusLines(
   const policy = botCfg.triggerUserAuth;
   const on = (capability: 'lark-user' | 'bytecloud' | 'meego') => capabilityOn(policy, capability);
   if (!on('lark-user') && !on('bytecloud') && !on('meego')) return [];
-  const brand = normalizeBrand(botCfg.brand);
-  // lark-cli acts as the person via either the new per-person device-code HOME
-  // or a legacy bot-app OAuth token. Both must count (and /login status reads the
-  // same two sources), or someone who authorized through the device flow would
-  // be told here they had not. The legacy lookup also supplies a display name.
-  const legacyLarkUser = senderOpenId
-    ? listAuthorizedUsers(botCfg.larkAppId, brand).find(u => u.openId === senderOpenId)
-    : undefined;
-  const larkAuthorized = senderOpenId !== undefined
-    && (hasLarkCliHome(senderOpenId) || !!legacyLarkUser);
+  // A Bot-app OAuth token is intentionally NOT a trigger-user fallback. Only
+  // the sender-keyed HOME created from scratch counts as lark-cli authorization.
+  const larkAuthorized = senderOpenId !== undefined && hasLarkCliHome(senderOpenId);
 
-  const bytedStatus = on('bytecloud') ? await bytedcliLoginStatus(senderOpenId) : undefined;
   const lines = ['Trigger-user auth: 已开启'];
   if (on('lark-user')) {
     lines.push(`  lark-user: ${
       larkAuthorized
-        ? `以${legacyLarkUser?.userName ? `「${legacyLarkUser.userName}」` : '你自己'}的身份调用`
+        ? '以你自己的身份调用'
         // lark-cli never degrades to the bot's own identity: an unauthorized
         // call is refused, and the refusal carries a ready device-code link.
         : '你未授权 —— 命令会被拒绝；首次被拒时会自动返回授权链接，点开后重试即可'
     }`);
   }
   if (on('bytecloud')) {
-    // ByteCloud is a separate identity provider from Lark, so this verdict can
-    // differ from the Lark line above; there is no bot identity to degrade to.
-    lines.push(`  bytecloud（bytedcli / codebase / git push / bitscli）: ${
-      bytedStatus === 'unavailable'
-        ? '授权服务暂时不可用，已有授权会保留；服务恢复后重试，无需重新授权'
-        : bytedStatus === 'authorized'
-          ? '以你自己的身份调用'
-          : '你未授权 —— 首次调用被拒时会自动返回登录链接'
-    }`);
+    // ByteCloud is a separate identity provider from Lark and is partitioned
+    // by site; there is no bot identity to degrade to and no single site to
+    // report. Ask the sender to query the specific site.
+    lines.push(`  bytecloud（bytedcli / codebase / git push / bitscli）: 按站点使用你的 ByteCloud 身份；发 /login status <site> 检查具体站点（${BYTECLOUD_USER_SITE_USAGE}）`);
   }
   if (on('meego')) {
     lines.push('  meego（bytedcli meego）: 以你自己的 Meego 登录调用；还没登录时首次调用会私下发你登录链接，也可以发 /login meego');
@@ -6824,6 +6821,7 @@ export async function handleCommand(
             existingAppServerEndpoint: ds.session.existingAppServerEndpoint,
             backendType: ds.session.backendType ?? botCfg2.backendType ?? config.daemon.backendType,
             larkToolBinding: botCfg2.larkToolBinding,
+            triggerUserAuth: botCfg2.triggerUserAuth,
           },
           workflow: process.env.BOTMUX_WORKFLOW === '1',
         });
@@ -6841,9 +6839,24 @@ export async function handleCommand(
         const loginProvider = subCmd.split(/\s+/, 1)[0];
         const wantsLark = loginProvider === 'lark';
         const wantsBytedcli = loginProvider === 'bytedcli';
-        const bytedcliDone = /^bytedcli\s+(done|完成)$/.test(subCmd);
+        const bytedcliArgs = wantsBytedcli ? subCmd.split(/\s+/).slice(1).filter(Boolean) : [];
+        const bytedcliSite = normalizeByteCloudUserSite(bytedcliArgs[0]);
+        const bytedcliAction = bytedcliArgs[1]?.toLowerCase();
+        const bytedcliLegacyDone = wantsBytedcli && bytedcliArgs.length === 1
+          && ['done', '完成'].includes(bytedcliArgs[0]!.toLowerCase());
+        const bytedcliDone = bytedcliLegacyDone
+          || bytedcliAction === 'done' || bytedcliAction === '完成';
+        const bytedcliStatusQuery = wantsBytedcli && bytedcliArgs.length === 2
+          && (bytedcliAction === 'status' || bytedcliAction === '状态');
+        const bytedcliValid = wantsBytedcli && (
+          bytedcliArgs.length === 0
+          || bytedcliLegacyDone
+          || (!!bytedcliSite && (bytedcliArgs.length === 1
+            || (bytedcliArgs.length === 2 && ['done', '完成', 'status', '状态'].includes(bytedcliAction ?? ''))))
+        );
         const includePlatformLark = platformLark && (subCmd === '' || wantsLark);
-        const includePlatformBytedcli = platformBytedcli && (subCmd === '' || (wantsBytedcli && !bytedcliDone));
+        const includePlatformBytedcli = platformBytedcli && (subCmd === ''
+          || (wantsBytedcli && !bytedcliDone && !bytedcliStatusQuery && bytedcliValid));
         // Keep the existing bare local flow when both providers use the same
         // source. With split sources, also handle the local provider.
         const localLarkAlongsidePlatform = subCmd === '' && includePlatformBytedcli && larkGoverned && !platformLark;
@@ -6892,8 +6905,10 @@ export async function handleCommand(
           }
           break;
         }
-        if ((wantsLark && subCmd !== 'lark') || (wantsBytedcli && subCmd !== 'bytedcli' && !bytedcliDone)) {
-          await sessionReply(rootId, t('cmd.login.provider_usage', undefined, loc));
+        if ((wantsLark && subCmd !== 'lark') || (wantsBytedcli && !bytedcliValid)) {
+          await sessionReply(rootId, wantsBytedcli
+            ? t('cmd.login.bytedcli_usage', { sites: BYTECLOUD_USER_SITE_USAGE }, loc)
+            : t('cmd.login.provider_usage', undefined, loc));
           break;
         }
         // A capability that is off is native: this bot never runs it as the
@@ -6987,7 +7002,9 @@ export async function handleCommand(
           break;
         }
 
-        if (subCmd === 'status' || subCmd === '状态') {
+        if (/^(?:status|状态)(?:\s|$)/i.test(subCmd)) {
+          const siteInput = subCmd.split(/\s+/)[1];
+          const site = normalizeByteCloudUserSite(siteInput);
           // Per-person status lines, only for governed tools.
           const lines: string[] = [];
           if (platformCredsUrl) {
@@ -7006,14 +7023,18 @@ export async function handleCommand(
           }
           // ByteCloud 是另一个身份提供方，飞书授权了不代表这边也授权了。
           if (!platformBytedcli && loginOpenId && bytedcliGoverned) {
-            const status = await bytedcliLoginStatus(loginOpenId);
-            lines.push(t(
-              status === 'unavailable' ? 'cmd.login.bytedcli_unavailable'
-                : status === 'authorized' ? 'cmd.login.bytedcli_status_yes'
-                  : 'cmd.login.bytedcli_status_no',
-              undefined,
-              loc,
-            ));
+            if (!site || subCmd.split(/\s+/).length !== 2) {
+              lines.push(t('cmd.login.bytedcli_usage', { sites: BYTECLOUD_USER_SITE_USAGE }, loc));
+            } else {
+              const status = await bytedcliLoginStatus(loginOpenId, site);
+              lines.push(t(
+                status === 'unavailable' ? 'cmd.login.bytedcli_unavailable'
+                  : status === 'authorized' ? 'cmd.login.bytedcli_status_yes'
+                    : 'cmd.login.bytedcli_status_no',
+                { site },
+                loc,
+              ));
+            }
           }
           if (loginOpenId && capabilityOn(botCfg2.triggerUserAuth, 'meego')) {
             lines.push(t('cmd.login.meego_status', undefined, loc));
@@ -7049,35 +7070,38 @@ export async function handleCommand(
           } else if (hasLarkCliHome(loginOpenId)) {
             doneLines.push(t('cmd.login.lark_status_yes', undefined, loc));
           }
-          const bytedPending = bytedcliPlatformOnly ? null : pendingBytedcliChallenge(loginOpenId);
-          if (bytedPending) {
-            const { state, detail } = await completeBytedcliLogin(loginOpenId, bytedPending);
-            doneLines.push(state === 'authorized'
-              ? bytedcliLoginSuccessReply(botCfg2, loc)
-              : state === 'pending'
-                ? t('cmd.login.bytedcli_pending', undefined, loc)
-                : state === 'unavailable'
-                  ? t('cmd.login.bytedcli_unavailable', undefined, loc)
-                  : t('cmd.login.bytedcli_failed', { detail: detail ?? 'unknown' }, loc));
-          } else if (!bytedcliPlatformOnly) {
-            const status = await bytedcliLoginStatus(loginOpenId);
-            if (status === 'authorized') doneLines.push(t('cmd.login.bytedcli_status_yes', undefined, loc));
-            else if (status === 'unavailable') doneLines.push(t('cmd.login.bytedcli_unavailable', undefined, loc));
+          if (!bytedcliPlatformOnly) {
+            for (const site of BYTECLOUD_USER_SITES) {
+              const bytedPending = pendingBytedcliChallenge(loginOpenId, site);
+              if (!bytedPending) continue;
+              const { state, detail } = await completeBytedcliLogin(loginOpenId, bytedPending, site);
+              doneLines.push(state === 'authorized'
+                ? bytedcliLoginSuccessReply(botCfg2, loc, site)
+                : state === 'pending'
+                  ? t('cmd.login.bytedcli_pending', { site }, loc)
+                  : state === 'unavailable'
+                    ? t('cmd.login.bytedcli_unavailable', { site }, loc)
+                    : t('cmd.login.bytedcli_failed', { site, detail: detail ?? 'unknown' }, loc));
+            }
           }
           if (!doneLines.length) doneLines.push(t('cmd.login.no_challenge', undefined, loc));
           await sessionReply(rootId, doneLines.join('\n'));
           break;
         }
 
-        // `/login lark` — lark-cli device-code (QR) authorization against the
-        // provisioned per-person issuer app. Non-blocking: returns a verify URL.
+        // `/login lark` — compatibility entry for the same automatic flow:
+        // select/bind an app in this person's HOME, then authorize through it.
+        // Non-blocking: returns the link for the current step.
         if (wantsLark || (larkGoverned && subCmd === '' && !localBytedcliAlongsidePlatform)) {
           if (loginOpenId) {
             if (!loginSourceStillCurrent('lark-user')) { await replyPolicyChanged(); break; }
-            const started = await beginLarkCliLogin(loginOpenId);
+            const brand = normalizeBrand(botCfg2.brand);
+            const started = await (brand === 'lark'
+              ? beginLarkCliLogin(loginOpenId, [], brand)
+              : beginLarkCliLogin(loginOpenId));
             if (!loginSourceStillCurrent('lark-user')) { await replyPolicyChanged(); break; }
             if (!started) {
-              await sessionReply(rootId, t('cmd.login.lark_begin_failed', { detail: 'lark-cli has no provisioned issuer app on the server' }, loc));
+              await sessionReply(rootId, t('cmd.login.lark_begin_failed', { detail: 'personal app setup could not be started' }, loc));
               break;
             }
             await authLinkReply([
@@ -7134,59 +7158,82 @@ export async function handleCommand(
           break;
         }
 
-        // `/login bytedcli` —— ByteCloud SSO 授权。跟飞书 OAuth 是两个身份提供方，
+        // `/login bytedcli <site>` —— ByteCloud SSO 授权。跟飞书 OAuth 是两个身份提供方，
         // 换不过来，所以必须各授权一次；这条命令只管 ByteCloud 那一半。
         //
         // 分两步而不是一步等：设备码流程要人去点链接，阻塞等待会把会话卡住，所以
         // `--begin` 拿链接先回，人点完再发 `done` 收尾。
         if (wantsBytedcli || localBytedcliAlongsidePlatform) {
           if (!loginOpenId) { await sessionReply(rootId, t('cmd.login.no_credentials', undefined, loc)); break; }
-          if (bytedcliDone) {
-            const challenge = pendingBytedcliChallenge(loginOpenId);
-            if (!challenge) {
-              await sessionReply(rootId, t('cmd.login.bytedcli_no_challenge', undefined, loc));
+          if (!bytedcliSite) {
+            await sessionReply(rootId, t('cmd.login.bytedcli_usage', { sites: BYTECLOUD_USER_SITE_USAGE }, loc));
+            break;
+          }
+          if (bytedcliAction === 'status' || bytedcliAction === '状态') {
+            if (bytedcliPlatformOnly) {
+              await sessionReply(rootId, platformCredsUrl
+                ? t('cmd.login.platform_status', { tool: 'bytedcli', url: platformCredsUrl }, loc)
+                : t('cmd.login.platform_unbound', undefined, loc));
               break;
             }
-            const { state, detail } = await completeBytedcliLogin(loginOpenId, challenge);
+            const status = await bytedcliLoginStatus(loginOpenId, bytedcliSite);
+            await sessionReply(rootId, t(
+              status === 'unavailable' ? 'cmd.login.bytedcli_unavailable'
+                : status === 'authorized' ? 'cmd.login.bytedcli_status_yes'
+                  : 'cmd.login.bytedcli_status_no',
+              { site: bytedcliSite },
+              loc,
+            ));
+            break;
+          }
+          if (bytedcliAction === 'done' || bytedcliAction === '完成') {
+            const challenge = pendingBytedcliChallenge(loginOpenId, bytedcliSite);
+            if (!challenge) {
+              await sessionReply(rootId, t('cmd.login.bytedcli_no_challenge', { site: bytedcliSite }, loc));
+              break;
+            }
+            const { state, detail } = await completeBytedcliLogin(loginOpenId, challenge, bytedcliSite);
             await sessionReply(rootId, state === 'authorized'
-              ? bytedcliLoginSuccessReply(botCfg2, loc)
+              ? bytedcliLoginSuccessReply(botCfg2, loc, bytedcliSite)
               : state === 'pending'
-                ? t('cmd.login.bytedcli_pending', undefined, loc)
+                ? t('cmd.login.bytedcli_pending', { site: bytedcliSite }, loc)
                 : state === 'unavailable'
-                  ? t('cmd.login.bytedcli_unavailable', undefined, loc)
-                  : t('cmd.login.bytedcli_failed', { detail: detail ?? 'unknown' }, loc));
+                  ? t('cmd.login.bytedcli_unavailable', { site: bytedcliSite }, loc)
+                  : t('cmd.login.bytedcli_failed', { site: bytedcliSite, detail: detail ?? 'unknown' }, loc));
             break;
           }
           // Someone already logged in is told so, whatever the CLI version.
           // Same order as the wrapper's request: finish a link they already
           // approved, then ask whether a login is in force, only then start.
-          const pendingChallenge = pendingBytedcliChallenge(loginOpenId);
+          const pendingChallenge = pendingBytedcliChallenge(loginOpenId, bytedcliSite);
           const alreadyAuthorized = (pendingChallenge
-            && (await completeBytedcliLogin(loginOpenId, pendingChallenge)).state === 'authorized')
-            || (await describeBytedcliAuth(loginOpenId)).state === 'authorized';
+            && (await completeBytedcliLogin(loginOpenId, pendingChallenge, bytedcliSite)).state === 'authorized')
+            || (await describeBytedcliAuth(loginOpenId, undefined, bytedcliSite)).state === 'authorized';
           if (!loginSourceStillCurrent('bytecloud')) { await replyPolicyChanged(); break; }
           // Newer bytedcli also answers `--begin` with the login it already
           // holds instead of a link: that is success, not a failure to start.
-          const started = alreadyAuthorized ? { state: 'authorized' as const } : await startBytedcliLogin(loginOpenId);
+          const started = alreadyAuthorized
+            ? { state: 'authorized' as const }
+            : await startBytedcliLogin(loginOpenId, bytedcliSite);
           if (!loginSourceStillCurrent('bytecloud')) { await replyPolicyChanged(); break; }
           if (started.state === 'authorized') {
-            await sessionReply(rootId, bytedcliLoginSuccessReply(botCfg2, loc, 'cmd.login.bytedcli_already'));
+            await sessionReply(rootId, bytedcliLoginSuccessReply(botCfg2, loc, bytedcliSite, 'cmd.login.bytedcli_already'));
             break;
           }
           if (started.state === 'failed') {
-            await sessionReply(rootId, t('cmd.login.bytedcli_begin_failed', { detail: started.detail }, loc));
+            await sessionReply(rootId, t('cmd.login.bytedcli_begin_failed', { site: bytedcliSite, detail: started.detail }, loc));
             break;
           }
           await authLinkReply([
-            t('cmd.login.bytedcli_title', undefined, loc),
+            t('cmd.login.bytedcli_title', { site: bytedcliSite }, loc),
             '',
             t('cmd.login.bytedcli_step1', undefined, loc),
             started.challenge.authUrl,
             '',
-            t('cmd.login.bytedcli_step2', undefined, loc),
+            t('cmd.login.bytedcli_step2', { site: bytedcliSite }, loc),
             '',
-            t('cmd.login.bytedcli_note', undefined, loc),
-          ].join('\n'), '/login bytedcli');
+            t('cmd.login.bytedcli_note', { site: bytedcliSite }, loc),
+          ].join('\n'), `/login bytedcli ${bytedcliSite}`);
           break;
         }
         // `/login tags` — 会话群侧边栏分组（feed group）专项授权：追加

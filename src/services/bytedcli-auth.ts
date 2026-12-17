@@ -37,7 +37,8 @@ import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { logger } from '../utils/logger.js';
 import { isUsableOpenId } from '../utils/open-id.js';
-import { scrubSessionTurnMarkerEnv } from '../utils/child-env.js';
+import { scrubCredentialLikeEnv, scrubSessionTurnMarkerEnv } from '../utils/child-env.js';
+import { BYTECLOUD_USER_SITES, type ByteCloudUserSite } from '../utils/bytecloud-sites.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
 import { cliAuthEpochAllows, readCliAuthEpoch, stampCliAuthEpoch } from './cli-auth-epoch.js';
 import { maskCredentialShapes } from '../core/stuck-page-catalog.js';
@@ -95,13 +96,13 @@ interface LoginObservation {
   fingerprint?: string;
 }
 
-async function readLoginState(openId: string, signal?: AbortSignal): Promise<LoginObservation> {
+async function readLoginState(openId: string, site?: ByteCloudUserSite, signal?: AbortSignal): Promise<LoginObservation> {
   const home = bytedcliHomeFor(openId);
   if (!existsSync(home)) return { authenticated: false };
   // A HOME rewritten after revoke has no matching stamp. Do not ask the CLI —
   // its own session files are not authority once the epoch has moved.
   if (!cliAuthEpochAllows(openId, home)) return { authenticated: false };
-  const result = await runAsUser(openId, ['auth', 'status', '--json'], signal);
+  const result = await runAsUser(openId, [...(site ? ['--site', site] : []), 'auth', 'status', '--json'], signal);
   const envelope = parseEnvelope(result.stdout);
   const data = envelope?.data as Record<string, unknown> | undefined;
   if (!result.ok || envelope?.status !== 'success' || typeof data?.authenticated !== 'boolean') {
@@ -195,8 +196,8 @@ function isoTimestamp(value: unknown): string | undefined {
   return isoFromMs(Date.parse(trimmed));
 }
 
-export async function hasBytedcliHome(openId: string): Promise<boolean> {
-  return (await readLoginState(openId)).authenticated;
+export async function hasBytedcliHome(openId: string, site?: ByteCloudUserSite): Promise<boolean> {
+  return (await readLoginState(openId, site)).authenticated;
 }
 
 /**
@@ -206,12 +207,12 @@ export async function hasBytedcliHome(openId: string): Promise<boolean> {
  * provider could not be asked (down, malformed, or a non-personal identity);
  * an existing login is left untouched. No credential material is returned.
  */
-export async function describeBytedcliAuth(openId: string, signal?: AbortSignal): Promise<{
+export async function describeBytedcliAuth(openId: string, signal?: AbortSignal, site?: ByteCloudUserSite): Promise<{
   state: 'authorized' | 'needs-login' | 'unknown';
   expiresAt?: string;
 }> {
   try {
-    const login = await readLoginState(openId, signal);
+    const login = await readLoginState(openId, site, signal);
     return {
       state: login.authenticated ? 'authorized' : 'needs-login',
       ...(login.expiresAt ? { expiresAt: login.expiresAt } : {}),
@@ -227,13 +228,23 @@ export async function describeBytedcliAuth(openId: string, signal?: AbortSignal)
  * dedup maps does not stop an already-running child from recreating the HOME.
  */
 export function clearBytedcliAuth(openId: string): void {
-  beginnings.delete(openId);
+  deletePrefixedKeys(beginnings, `${openId}\0`);
   authEpochs.set(openId, authEpoch(openId) + 1);
+  deletePrefixedKeys(minting, `${openId}\0`);
   minting.delete(openId);
   renewing.delete(openId);
+  allSiteMinting.delete(openId);
   forgetCachedJwts(openId);
   try { rmSync(bytedcliHomeFor(openId), { recursive: true, force: true }); }
   catch { /* best-effort: absence is the desired state */ }
+}
+
+function deletePrefixedKeys<K>(map: Map<string, K>, prefix: string): void {
+  for (const key of map.keys()) if (key.startsWith(prefix)) map.delete(key);
+}
+
+function siteKey(openId: string, site?: ByteCloudUserSite): string {
+  return `${openId}\0${site ?? ''}`;
 }
 
 /**
@@ -243,10 +254,10 @@ export function clearBytedcliAuth(openId: string): void {
  * A missing binary or a non-zero exit is a failed attempt, not an exception —
  * the caller still deletes the local HOME.
  */
-export async function logoutBytedcli(openId: string): Promise<boolean> {
+export async function logoutBytedcli(openId: string, site?: ByteCloudUserSite): Promise<boolean> {
   try {
     if (!isUsableOpenId(openId) || !existsSync(bytedcliHomeFor(openId))) return false;
-    const result = await runAsUser(openId, ['auth', 'logout', '--json']);
+    const result = await runAsUser(openId, [...(site ? ['--site', site] : []), 'auth', 'logout', '--json']);
     return result.ok;
   } catch {
     return false;
@@ -280,8 +291,14 @@ export async function runBytedcliInHome(
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const env = { ...process.env };
   scrubSessionTurnMarkerEnv(env);
+  // bytedcli subcommands accept ByteCloud JWTs/AK/SKs as well as many
+  // domain-specific tokens, cookies and passwords. Leaving any ambient
+  // credential in place could silently act as the daemon/operator instead of
+  // this sender even though HOME itself is isolated.
+  scrubCredentialLikeEnv(env);
   for (const key of [
     'BYTEDCLI_PROFILE', 'BYTEDCLI_CODEBASE_APP_ID', 'BYTEDCLI_CODEBASE_APP_SECRET',
+    'BYTEDCLI_CLOUD_SITE', 'BYTEDCLI_AUTH_SITE',
     'AIME_WORKSPACE_PATH', 'AIME_CURRENT_USER',
     'BYTECLOUD_AUTH_ACCESS_KEY_ID', 'BYTECLOUD_AUTH_SECRET_ACCESS_KEY',
     // An injected Meego credential wins over the HOME's login in bytedcli.
@@ -446,36 +463,38 @@ function bytedcliFailureDetail(result: BytedcliResult): string {
  * belongs to means clearing one person's authorization clears their pending
  * login with it, and no lookup can hand it to anyone else.
  */
-function challengePath(openId: string): string {
-  return join(bytedcliHomeFor(openId), '.botmux-login-challenge');
+function challengePath(openId: string, site?: ByteCloudUserSite): string {
+  return join(bytedcliHomeFor(openId), site ? `.botmux-login-challenge.${site}` : '.botmux-login-challenge');
 }
 
 /** The resume token from this person's in-progress login, if it is still
  *  usable. ByteCloud gives the challenge about an hour; we expire slightly
  *  earlier so a token we hand back is not rejected the moment it is used. */
-function pendingBytedcliLogin(openId: string): BytedcliLoginChallenge | null {
+function pendingBytedcliLogin(openId: string, site?: ByteCloudUserSite): BytedcliLoginChallenge | null {
   try {
-    const raw = JSON.parse(readFileSync(challengePath(openId), 'utf8')) as
-      { token?: unknown; authUrl?: unknown; createdAt?: unknown };
+    const raw = JSON.parse(readFileSync(challengePath(openId, site), 'utf8')) as
+      { token?: unknown; authUrl?: unknown; createdAt?: unknown; site?: unknown };
     if (typeof raw.token !== 'string' || !raw.token || typeof raw.createdAt !== 'number'
       || !Number.isFinite(raw.createdAt) || raw.createdAt > Date.now()) return null;
+    if (site !== undefined && raw.site !== site) return null;
     if (Date.now() - raw.createdAt > CHALLENGE_TTL_MS) return null;
     return {
+      ...(site ? { site } : {}),
       completeToken: raw.token,
       authUrl: typeof raw.authUrl === 'string' ? raw.authUrl : '',
     };
   } catch { return null; }
 }
 
-export function pendingBytedcliChallenge(openId: string): string | null {
-  return pendingBytedcliLogin(openId)?.completeToken ?? null;
+export function pendingBytedcliChallenge(openId: string, site?: ByteCloudUserSite): string | null {
+  return pendingBytedcliLogin(openId, site)?.completeToken ?? null;
 }
 
-function saveChallenge(openId: string, token: string, authUrl: string): boolean {
+function saveChallenge(openId: string, token: string, authUrl: string, site?: ByteCloudUserSite): boolean {
   try {
     atomicWriteFileSync(
-      challengePath(openId),
-      JSON.stringify({ token, authUrl, createdAt: Date.now() }),
+      challengePath(openId, site),
+      JSON.stringify({ ...(site ? { site } : {}), token, authUrl, createdAt: Date.now() }),
       { mode: 0o600 },
     );
     return true;
@@ -486,11 +505,14 @@ function saveChallenge(openId: string, token: string, authUrl: string): boolean 
   }
 }
 
-function clearChallenge(openId: string): void {
-  try { rmSync(challengePath(openId), { force: true }); } catch { /* already gone */ }
+function clearChallenge(openId: string, site?: ByteCloudUserSite): void {
+  try { rmSync(challengePath(openId, site), { force: true }); } catch { /* already gone */ }
 }
 
 export interface BytedcliLoginChallenge {
+  /** Canonical ByteCloud credential site this challenge belongs to, when the
+   *  login was started for an explicit site. */
+  site?: ByteCloudUserSite;
   /** The page the person opens to authorize. */
   authUrl: string;
   /** Opaque token that resumes this login; valid about an hour. */
@@ -522,23 +544,24 @@ const RETIRED_DETAIL = 'Login attempt was replaced or revoked.';
  */
 const beginnings = new Map<string, { epoch: number; durableEpoch: number; work: Promise<BytedcliLoginStart> }>();
 
-export async function startBytedcliLogin(openId: string): Promise<BytedcliLoginStart> {
+export async function startBytedcliLogin(openId: string, site?: ByteCloudUserSite): Promise<BytedcliLoginStart> {
   const epoch = authEpoch(openId);
   const durableEpoch = readCliAuthEpoch(openId);
-  const existing = beginnings.get(openId);
+  const key = siteKey(openId, site);
+  const existing = beginnings.get(key);
   if (existing?.epoch === epoch && existing.durableEpoch === durableEpoch) return existing.work;
   const work = serializedCredentialWork(openId, () => credentialEpochCurrent(openId, epoch, durableEpoch)
-    ? beginLogin(openId, epoch, durableEpoch) : Promise.resolve({ state: 'failed' as const, detail: RETIRED_DETAIL }));
-  beginnings.set(openId, { epoch, durableEpoch, work });
+    ? beginLogin(openId, epoch, durableEpoch, site) : Promise.resolve({ state: 'failed' as const, detail: RETIRED_DETAIL }));
+  beginnings.set(key, { epoch, durableEpoch, work });
   try { return await work; } finally {
-    if (beginnings.get(openId)?.work === work) beginnings.delete(openId);
+    if (beginnings.get(key)?.work === work) beginnings.delete(key);
     if (credentialWork.get(openId) === work) credentialWork.delete(openId);
   }
 }
 
 /** {@link startBytedcliLogin} for callers that only hand out a link. */
-export async function beginBytedcliLogin(openId: string): Promise<BytedcliLoginChallenge | null> {
-  const started = await startBytedcliLogin(openId);
+export async function beginBytedcliLogin(openId: string, site?: ByteCloudUserSite): Promise<BytedcliLoginChallenge | null> {
+  const started = await startBytedcliLogin(openId, site);
   return started.state === 'challenge' ? started.challenge : null;
 }
 
@@ -566,7 +589,7 @@ function readBeginAnswer(result: BytedcliResult): BeginAnswer {
   return { kind: 'failed', detail: bytedcliFailureDetail(result) };
 }
 
-async function beginLogin(openId: string, epoch: number, durableEpoch: number): Promise<BytedcliLoginStart> {
+async function beginLogin(openId: string, epoch: number, durableEpoch: number, site?: ByteCloudUserSite): Promise<BytedcliLoginStart> {
   const home = bytedcliHomeFor(openId);
   // A revoked HOME must not resume its old challenge. Clear it before login;
   // a newer login that landed during this call is left alone below.
@@ -582,10 +605,13 @@ async function beginLogin(openId: string, epoch: number, durableEpoch: number): 
     forgetCachedJwts(openId);
   }
 
-  const pending = pendingBytedcliLogin(openId);
+  const pending = pendingBytedcliLogin(openId, site);
   if (pending?.authUrl) return { state: 'challenge', challenge: pending };
 
-  const answer = readBeginAnswer(await runAsUser(openId, ['auth', 'login', '--begin', '--json']));
+  const answer = readBeginAnswer(await runAsUser(openId, [
+    ...(site ? ['--site', site] : []),
+    'auth', 'login', '--begin', '--json',
+  ]));
   // Epoch moved while the CLI ran: a revoke, or a newer login, won. Do not
   // stamp or delete — the newer HOME may already be valid.
   if (!credentialEpochCurrent(openId, epoch, durableEpoch)) return { state: 'failed', detail: RETIRED_DETAIL };
@@ -598,7 +624,7 @@ async function beginLogin(openId: string, epoch: number, durableEpoch: number): 
     // the same check every turn runs before minting. Nothing is stamped — the
     // HOME already holds that login under the stamp it was made with.
     let login: LoginObservation;
-    try { login = await readLoginState(openId); } catch (error) {
+    try { login = await readLoginState(openId, site); } catch (error) {
       return { state: 'failed', detail: error instanceof BytedcliAuthUnavailableError && error.operation === APP_IDENTITY
         ? 'bytedcli is logged in as an app identity, not as this person.'
         : 'bytedcli reported an existing login, but its status could not be read; retry later.' };
@@ -609,14 +635,14 @@ async function beginLogin(openId: string, epoch: number, durableEpoch: number): 
     }
     // A leftover challenge would only send `done` and the next turn after a
     // login that has already landed.
-    clearChallenge(openId);
+    clearChallenge(openId, site);
     return { state: 'authorized' };
   }
   stampCliAuthEpoch(openId, home);
-  if (!saveChallenge(openId, answer.completeToken, answer.authUrl)) {
+  if (!saveChallenge(openId, answer.completeToken, answer.authUrl, site)) {
     return { state: 'failed', detail: 'Could not save the login challenge.' };
   }
-  return { state: 'challenge', challenge: { authUrl: answer.authUrl, completeToken: answer.completeToken } };
+  return { state: 'challenge', challenge: { ...(site ? { site } : {}), authUrl: answer.authUrl, completeToken: answer.completeToken } };
 }
 
 export type BytedcliLoginState = 'authorized' | 'pending' | 'failed' | 'unavailable';
@@ -630,23 +656,24 @@ export type BytedcliLoginState = 'authorized' | 'pending' | 'failed' | 'unavaila
 export async function completeBytedcliLogin(
   openId: string,
   completeToken: string,
+  site?: ByteCloudUserSite,
 ): Promise<{ state: BytedcliLoginState; detail?: string }> {
   const epoch = authEpoch(openId);
   const durableEpoch = readCliAuthEpoch(openId);
-  const work = serializedCredentialWork(openId, () => completeLogin(openId, completeToken, epoch, durableEpoch));
+  const work = serializedCredentialWork(openId, () => completeLogin(openId, completeToken, epoch, durableEpoch, site));
   try { return await work; } finally {
     if (credentialWork.get(openId) === work) credentialWork.delete(openId);
   }
 }
 
-async function completeLogin(openId: string, completeToken: string, epoch: number, durableEpoch: number): Promise<{ state: BytedcliLoginState; detail?: string }> {
+async function completeLogin(openId: string, completeToken: string, epoch: number, durableEpoch: number, site?: ByteCloudUserSite): Promise<{ state: BytedcliLoginState; detail?: string }> {
   const current = () => credentialEpochCurrent(openId, epoch, durableEpoch)
-    && (!pendingBytedcliChallenge(openId) || pendingBytedcliChallenge(openId) === completeToken);
+    && (!pendingBytedcliChallenge(openId, site) || pendingBytedcliChallenge(openId, site) === completeToken);
   const retired = () => ({ state: 'failed' as const, detail: RETIRED_DETAIL });
   if (!current()) return retired();
   const { ok, stdout } = await runAsUser(
     openId,
-    ['auth', 'login', '--complete', completeToken, '--json'],
+    [...(site ? ['--site', site] : []), 'auth', 'login', '--complete', completeToken, '--json'],
   );
   if (!current()) return retired();
   const env = parseEnvelope(stdout);
@@ -659,9 +686,9 @@ async function completeLogin(openId: string, completeToken: string, epoch: numbe
   if (ok && env?.status === 'success' && (state === 'success' || state === 'ok')) {
     // Completion is not authority until the isolated provider can use the login.
     try {
-      if ((await readLoginState(openId)).authenticated) {
+      if ((await readLoginState(openId, site)).authenticated) {
         if (!current()) return retired();
-        clearChallenge(openId);
+        clearChallenge(openId, site);
         return { state: 'authorized' };
       }
     } catch { /* Preserve the challenge until the provider can verify it. */ }
@@ -672,7 +699,7 @@ async function completeLogin(openId: string, completeToken: string, epoch: numbe
       'BYTECLOUD_AUTH_LOGIN_INVALID_TICKET', 'BYTECLOUD_AUTH_LOGIN_CHALLENGE_INVALID'].includes(errorCode);
   // Network errors, timeouts and unknown output do not invalidate a challenge.
   if (!current()) return retired();
-  if (terminal) clearChallenge(openId);
+  if (terminal) clearChallenge(openId, site);
   return { state: terminal ? 'failed' : 'unavailable', detail: terminal
     ? 'Login challenge expired or was rejected.'
     : 'Authorization service unavailable; the existing login challenge was retained. Retry later without reauthorizing.' };
@@ -724,6 +751,10 @@ export type BytedcliRegionalJwts = Partial<Record<BytedcliRegion, string>>;
  * the poll outcome, fall through and let the HOME / JWT read be the authority.
  */
 const minting = new Map<string, Promise<BytedcliJwts | null>>();
+const allSiteMinting = new Map<
+  string,
+  Promise<Partial<Record<ByteCloudUserSite, string>> | null>
+>();
 const authEpochs = new Map<string, number>();
 // Epoch invalidation must not release the HOME's operation lock while an old
 // provider child can still write its SDK cache.
@@ -863,6 +894,86 @@ export async function mintBytedcliJwts(openId: string): Promise<BytedcliJwts | n
 const renewing = new Map<string, Promise<BytedcliJwts | null>>();
 
 /**
+ * Mint the current sender's ByteCloud JWT for every control plane their login
+ * can reach. Missing regional access is represented by an absent entry, never
+ * by falling through to a machine login inside a governed CLI.
+ */
+export async function mintByteCloudUserJwts(
+  openId: string,
+): Promise<Partial<Record<ByteCloudUserSite, string>> | null> {
+  const epoch = authEpoch(openId);
+  const durableEpoch = readCliAuthEpoch(openId);
+  const existing = allSiteMinting.get(openId);
+  if (existing) return existing;
+  const work = serializedCredentialWork(openId, async () =>
+    credentialEpochCurrent(openId, epoch, durableEpoch)
+      ? await mintAllSiteUserJwts(openId, epoch, durableEpoch)
+      : null);
+  allSiteMinting.set(openId, work);
+  try {
+    const result = await work;
+    return credentialEpochCurrent(openId, epoch, durableEpoch) ? result : null;
+  } finally {
+    if (allSiteMinting.get(openId) === work) allSiteMinting.delete(openId);
+    if (credentialWork.get(openId) === work) credentialWork.delete(openId);
+  }
+}
+
+/** Backward-compatible name for callers that only use the tokens with larkdev. */
+export const mintLarkdevByteCloudJwts = mintByteCloudUserJwts;
+
+async function mintAllSiteUserJwts(
+  openId: string,
+  epoch: number,
+  durableEpoch: number,
+): Promise<Partial<Record<ByteCloudUserSite, string>> | null> {
+  const result: Partial<Record<ByteCloudUserSite, string>> = {};
+  let unavailable: unknown;
+  // Keep one process at a time inside the same durable HOME. ByteCloud Auth
+  // may rotate and persist login state while minting; concurrent regional
+  // processes must not race those writes. Every site is authoritative for
+  // itself: CN being absent must not suppress an authorized I18N/US/EU site.
+  for (const site of BYTECLOUD_USER_SITES) {
+    try {
+      const jwt = await mintSiteCloudJwt(openId, site, epoch, durableEpoch);
+      if (jwt) result[site] = jwt;
+    } catch (error) {
+      unavailable = error;
+      logger.debug(`[bytedcli-auth] personal ByteCloud JWT unavailable for governed CLI site ${site}`);
+    }
+  }
+  if (Object.keys(result).length) return result;
+  if (unavailable) throw unavailable;
+  return null;
+}
+
+async function mintSiteCloudJwt(
+  openId: string,
+  site: ByteCloudUserSite,
+  epoch: number,
+  durableEpoch: number,
+): Promise<string | null> {
+  if (!credentialEpochCurrent(openId, epoch, durableEpoch)) return null;
+  const challenge = pendingBytedcliChallenge(openId, site);
+  if (challenge) {
+    await completeLogin(openId, challenge, epoch, durableEpoch, site);
+  }
+  if (!credentialEpochCurrent(openId, epoch, durableEpoch)) return null;
+  const login = await readLoginState(openId, site);
+  if (!login.authenticated || !credentialEpochCurrent(openId, epoch, durableEpoch)) return null;
+  const cloud = await runAsUser(openId, [
+    '--site', site,
+    'auth', 'get-bytecloud-jwt-token',
+  ]);
+  if (!credentialEpochCurrent(openId, epoch, durableEpoch)) return null;
+  const cloudJwt = cloud.stdout.trim();
+  if (!cloud.ok || !cloudJwt || /\s/.test(cloudJwt)) {
+    throw new BytedcliAuthUnavailableError(`mint personal JWT for site ${site}`);
+  }
+  return cloudJwt;
+}
+
+/**
  * Force-refresh one person's ByteCloud JWTs for a turn that outlives them.
  *
  * Turn publication mints once, and a ByteCloud JWT lives ~2h, so a long job
@@ -916,6 +1027,11 @@ async function mintJwts(openId: string, epoch: number, durableEpoch: number): Pr
   const challenge = pendingBytedcliChallenge(openId);
   if (challenge) {
     await completeLogin(openId, challenge, epoch, durableEpoch);
+  }
+  for (const site of BYTECLOUD_USER_SITES) {
+    const siteChallenge = pendingBytedcliChallenge(openId, site);
+    if (siteChallenge) await completeLogin(openId, siteChallenge, epoch, durableEpoch, site);
+    if (!credentialEpochCurrent(openId, epoch, durableEpoch)) return null;
   }
   if (!credentialEpochCurrent(openId, epoch, durableEpoch)) return null;
   // The login check runs every turn, cached tokens or not: it is the authority.

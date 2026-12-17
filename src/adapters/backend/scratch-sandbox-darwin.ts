@@ -127,6 +127,14 @@ function canonical(p: string): string {
   try { return realpathSync(p); } catch { return resolve(p); }
 }
 
+/** Whether a broad denied root contains a trusted per-session carve. */
+export function macScratchDenyHostsWritableCarve(
+  root: string,
+  writableCarvePaths: readonly string[],
+): boolean {
+  return writableCarvePaths.some(carve => carve !== root && carve.startsWith(`${root}${sep}`));
+}
+
 function sameVolume(a: string, b: string): boolean {
   try { return statSync(a).dev === statSync(b).dev; } catch { return false; }
 }
@@ -255,6 +263,8 @@ export function buildMacScratchProfile(input: {
   /** Final WRITE-only denies (subtrees degraded from clone to symlink must be
    *  read-native but never writable, so writes can't silently reach the host). */
   fileWriteDenyPaths?: readonly string[];
+  /** Final trusted write carves below a sealed shared root. */
+  writableCarvePaths?: readonly string[];
   /** Exact trusted native paths re-opened after every deny above. */
   finalReadOnlyCarvePaths?: readonly string[];
   finalWritableCarvePaths?: readonly string[];
@@ -299,7 +309,10 @@ export function buildMacScratchProfile(input: {
   // a `file-read*` seal on ~/.botmux makes that walk fail with EPERM before it
   // ever reaches the re-opened session tree (Codex: "failed to canonicalize
   // CODEX_HOME … Operation not permitted").
-  for (const dir of sealedAncestors(input.writable ?? [], input.authorityRootDenies ?? [])) {
+  for (const dir of sealedAncestors(
+    [...(input.writable ?? []), ...(input.writableCarvePaths ?? [])],
+    input.authorityRootDenies ?? [],
+  )) {
     lines.push(`(allow file-read-metadata (literal "${escSb(dir)}"))`);
   }
   if (input.mcpSocket) {
@@ -315,6 +328,13 @@ export function buildMacScratchProfile(input: {
   for (const raw of input.fileWriteDenyPaths ?? []) {
     if (typeof raw !== 'string' || !raw || !isAbsolute(raw)) continue;
     lines.push(`(deny file-write* (subpath "${escSb(raw)}"))`);
+  }
+  // Stage 6: trusted per-session carves below a shared deny root. These must
+  // come after final write seals such as ~/.cache symlink degradation.
+  for (const raw of input.writableCarvePaths ?? []) {
+    if (typeof raw !== 'string' || !raw || !isAbsolute(raw)) continue;
+    lines.push(`(allow file-read* (subpath "${escSb(raw)}"))`);
+    lines.push(`(allow file-write* (subpath "${escSb(raw)}"))`);
   }
   // Native exceptions are emitted LAST: the real host stays read-only while
   // the cloned-home mirror keeps scratch's normal isolated-write behaviour.
@@ -343,6 +363,8 @@ export interface PrepareMacScratchOpts {
   hostEnv?: NodeJS.ProcessEnv;
   /** Credential/secret REAL host paths (read+write denied in the child). */
   denyPaths?: readonly string[];
+  /** Current session paths re-opened below a shared denied parent. */
+  writableCarvePaths?: readonly string[];
   /** Nested home subpaths (e.g. `~/.local/share/bytedcli/data`) denied in stage 5
    *  on BOTH the real host path and its cloned-home projection without promoting
    *  the top-level directory (`~/.local` / `~/.config`) into `authorityRoots`. */
@@ -781,6 +803,10 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
 
   const homeReal = canonical(opts.home);
   const cwdReal = canonical(opts.chdir);
+  const writableCarvePaths = (opts.writableCarvePaths ?? [])
+    .filter((p): p is string => typeof p === 'string' && !!p && isAbsolute(p))
+    .map(p => canonical(p))
+    .filter(p => existsSync(p));
   if (!sameVolume(homeReal, homeCloneRoot)) {
     console.error(`[scratch-darwin] HOME ${homeReal} not on the same volume as ${homeCloneRoot}; cross-volume scratch refused.`);
     removeTreeUnlessMounted(sessionRoot);
@@ -843,6 +869,10 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
   for (const p of opts.denyPaths ?? []) {
     if (typeof p !== 'string' || !p) continue;
     let cur = canonical(p);
+    // Keep a white-in-black root precise. Promoting session-tmp to its
+    // top-level ~/.cache ancestor would unnecessarily deny reads to every
+    // unrelated cache and would obscure the exact sibling-session boundary.
+    if (macScratchDenyHostsWritableCarve(cur, writableCarvePaths)) continue;
     while (dirname(cur) !== homeReal && cur !== dirname(cur) && cur.startsWith(homeReal)) cur = dirname(cur);
     if (dirname(cur) === homeReal) authorityRoots.add(cur);
   }
@@ -1158,11 +1188,17 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
   const claudeMcpCache = join(homeReal, 'Library', 'Caches', 'claude-cli-nodejs');
   // File-level caller-supplied denies outside the authority roots / session
   // tree (the sessionRoot is NOT denied on macOS: clones/outbox live under it).
-  const callerFileDenies = (opts.denyPaths ?? [])
+  const callerDenies = (opts.denyPaths ?? [])
     .filter((p): p is string => typeof p === 'string' && !!p && isAbsolute(p))
     .map(p => canonical(p))
     .filter(p => !p.startsWith(sessionRoot + sep) && p !== sessionRoot)
     .filter(p => ![...authorityRoots].some(root => p === root || p.startsWith(root.endsWith(sep) ? root : `${root}${sep}`)));
+  // A broad deny that contains a trusted carve belongs in stage 2, before the
+  // deeper stage-6 re-open. Leaving it in the final file-deny stage would mask
+  // this session's own lark-cli HOME together with its siblings.
+  const callerRootDenies = callerDenies.filter(root =>
+    macScratchDenyHostsWritableCarve(root, writableCarvePaths));
+  const callerFileDenies = callerDenies.filter(p => !callerRootDenies.includes(p));
 
   // macOS lark-cli keystores. These are NOT under ~/.botmux and the shared
   // enumerator only resolves Linux store paths, so the mac module must seal
@@ -1196,12 +1232,14 @@ export function prepareMacScratchSandboxDetailed(opts: PrepareMacScratchOpts): M
   const profilePath = join(sessionRoot, 'scratch.sb');
   const lines = buildMacScratchProfile({
     net: opts.net !== false,
-    authorityRootDenies: [...authorityRoots].sort((a, b) => b.length - a.length),
+    authorityRootDenies: [...new Set([...authorityRoots, ...callerRootDenies])]
+      .sort((a, b) => b.length - a.length),
     writable: [homeCloneRoot, workCloneRoot, tmp, outbox, shimBin, ...extraConfigWritable],
     hostWritable,
     fileDenyPaths: [...new Set([...callerFileDenies, ...macLarkDenies, ...subpathDenies])],
     fileWriteDenyPaths: [...degradedWriteDeny, claudeMcpCache]
       .filter(p => !authorityRoots.has(p)),
+    writableCarvePaths,
     finalReadOnlyCarvePaths: nativeCarves.readOnly,
     finalWritableCarvePaths: nativeCarves.writable,
     mcpSocket: sandboxMcpSocket,

@@ -389,17 +389,17 @@ export function buildCredentialBoundaryBlock(
   if (!policy?.enabled || policy.tools.length === 0) return '';
   const line = (key: string, vars?: Record<string, string>): string => `  ${escapeXmlTagLikeTokens(t(key, vars, locale))}`;
   const lark = larkAuthFlow && triggerUserAuthApplies(policy, 'lark-cli');
+  const bytecloud = triggerUserAuthApplies(policy, 'bytedcli') || triggerUserAuthApplies(policy, 'larkdev');
   return [
     '<botmux_credentials>',
     line('ai.credentials.never_read_others'),
     line('ai.credentials.never_forward'),
     ...(bytecloudBrokerEnabled(policy) ? [line('ai.credentials.bytecloud_mixed_mode')] : []),
     ...turnSpeakersLines(speakers, locale),
-    ...(lark ? [
-      line('ai.credentials.on_auth_failure'),
-      line('ai.credentials.on_auth_link'),
-      line('ai.credentials.on_missing_scope'),
-    ] : []),
+    ...(lark ? [line('ai.credentials.on_auth_failure')] : []),
+    ...(bytecloud ? [line('ai.credentials.on_bytedcli_auth_failure')] : []),
+    ...(lark || bytecloud ? [line('ai.credentials.on_auth_link')] : []),
+    ...(lark ? [line('ai.credentials.on_missing_scope')] : []),
     '</botmux_credentials>',
   ].join('\n');
 }

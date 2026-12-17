@@ -1,3 +1,4 @@
+import { AutomationUserPicker } from './automation-user-picker.js';
 import type { AgentAlias } from '../../core/agent-template-selector.js';
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -21,6 +22,7 @@ import { EntryAgentStats } from './entry-agent-stats.js';
 import { BotPickerChips } from './bot-picker-chips.js';
 
 interface Connector {
+  runAsUser?: { openId: string; name?: string };
   id: string;
   name: string;
   enabled: boolean;
@@ -75,6 +77,7 @@ interface CreateForm {
   agent?: EntryAgent | null;
   agentAliases?: AgentAlias[];
   agentAliasPath?: string | null;
+  runAsOpenId: string;
   name: string;
   botId: string;
   additionalBotIds: string[];
@@ -120,6 +123,7 @@ export function replaceConnectorById<T extends { id: string }>(connectors: T[], 
 }
 
 const emptyForm: CreateForm = {
+  runAsOpenId: '',
   name: '',
   botId: '',
   additionalBotIds: [],
@@ -266,6 +270,7 @@ function formFromConnector(connector: Connector, groups: GroupOpt[]): CreateForm
     agent: connector.target.agent,
     agentAliases: connector.target.agentAliases,
     agentAliasPath: connector.target.agentAliasPath,
+    runAsOpenId: connector.runAsUser?.openId ?? '',
     name: connector.name,
     botId: connector.target.botId,
     additionalBotIds: additionalConnectorBotIds(connector.target.botId, connector.target.botIds),
@@ -527,6 +532,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
     const body: any = {
       name,
       enabled: editingConnector?.enabled ?? true,
+      runAsOpenId: form.runAsOpenId,
       target: buildConnectorTargetBody({ ...form, chatId,
         agentAliases: JSON.stringify(form.agentAliases) === JSON.stringify(editingConnector?.target.agentAliases) ? undefined : form.agentAliases,
         agentAliasPath: form.agentAliasPath === editingConnector?.target.agentAliasPath ? undefined : form.agentAliasPath,
@@ -785,12 +791,15 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
                 return {
                   ...cur,
                   botId,
+                  runAsOpenId: '',
                   allowChats: cur.allowChats.filter(id => visible.has(id)),
                   additionalBotIds: cur.additionalBotIds.filter(id => id !== botId),
                 };
               })}
             />
           </div>
+
+          <AutomationUserPicker botId={form.botId} value={form.runAsOpenId} onChange={runAsOpenId => patchForm({ runAsOpenId })} />
 
           {form.kind === 'turn' && <div className={form.agent?.kind === 'weighted' ? 'cn-field-wide' : 'cn-field'}>
             <EntryAgentField label={tr('entryAgent.webhook')} dataInput="connectorEntryAgent" menuClassName="connector-form-menu"

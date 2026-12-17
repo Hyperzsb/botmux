@@ -12,12 +12,21 @@ import { bytecloudExportBlocked, registerBytedcliSessionPolicyReader } from './b
  * ever used. Missing credentials produce a denial in that turn's snapshot.
  */
 import { logger } from '../utils/logger.js';
-import { resolveUserToken, resolveUserTokenWithScopes, lookupAuthorizedUserName } from '../utils/user-token.js';
+import { lookupAuthorizedUserName } from '../utils/user-token.js';
 import { t } from '../i18n/index.js';
 import type { Locale } from '../i18n/index.js';
 import { normalizeBrand } from '../im/lark/lark-hosts.js';
-import { beginBytedcliLogin, mintBytedcliJwts, type BytedcliJwts } from '../services/bytedcli-auth.js';
-import { resolveLarkCliHomeForTurn, beginLarkCliLogin } from '../services/lark-cli-auth.js';
+import {
+  mintBytedcliJwts,
+  mintByteCloudUserJwts,
+  type BytedcliJwts,
+} from '../services/bytedcli-auth.js';
+import {
+  resolveLarkCliHomeForTurn,
+  materializeLarkCliHomeForSession,
+  beginLarkCliLogin,
+  type LarkCliLoginChallenge,
+} from '../services/lark-cli-auth.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
 import { personOf } from '../services/person-directory.js';
 import type { BotConfig } from '../bot-registry.js';
@@ -33,7 +42,6 @@ import { policyFromConfig, resolveIdentity, capabilityOfTool, type IdentityPolic
 import type { IdentityStorageModel } from './lark-tool-binding.js';
 import {
   activePlatformCredentialBindingKey,
-  activePlatformCredentialUrl,
   platformBindingUrlForTransport,
   resolvePlatformIdentity,
   platformRefusalReason,
@@ -61,12 +69,6 @@ import { writeProvenPlatformLarkIdentity } from './platform-lark-identity-renewa
 import { GRANT_WAIT_CAP_MS } from '../platform/credential-grant-budget.js';
 import { BYTEDCLI_OVERSEAS_REGIONS, type BytedcliGrantRegion, type BytedcliIdentityRegion, type BytedcliOverseasRegion } from '../platform/bytedcli-grant-regions.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
-import {
-  activePlatformScopeFallbacks,
-  forgetPlatformScopeFallback,
-  samePlatformScopeFallback,
-  scopesCover,
-} from './lark-scope-fallback.js';
 
 /** What was published for one tool this turn — drives the user-visible notice. */
 export interface ToolIdentityOutcome {
@@ -137,6 +139,8 @@ export interface PublishTurnIdentityArgs {
   tools?: readonly TriggerUserAuthTool[];
   currentPolicy?: () => TriggerUserAuthConfig | undefined;
   botConfig: BotConfig;
+  /** Sandbox mode frozen on the session at creation time. */
+  sessionSandbox?: BotConfig['sandbox'];
   sessionDataDir: string;
   sessionId: string;
   /** The person who sent THIS turn. Absent for turns with no human sender. */
@@ -168,6 +172,24 @@ export interface PublishTurnIdentityArgs {
 
 function publicationValid(validate: (() => boolean) | undefined): boolean {
   try { return validate?.() !== false; } catch { return false; }
+}
+
+function isByteCloudTool(tool: TriggerUserAuthTool): boolean {
+  return tool === 'bytedcli' || tool === 'larkdev';
+}
+
+async function larkCliHomeForExecution(
+  sandbox: BotConfig['sandbox'],
+  sessionDataDir: string,
+  sessionId: string,
+  openId: string,
+): Promise<string | null> {
+  const sandboxed = sandbox === true
+    || sandbox === 'oncall'
+    || sandbox === 'scratch';
+  return sandboxed
+    ? await materializeLarkCliHomeForSession(openId, sessionDataDir, sessionId)
+    : await resolveLarkCliHomeForTurn(openId);
 }
 
 /**
@@ -293,7 +315,7 @@ async function publishToolIdentity(
   if (tool === 'lark-cli' && isLarkToolBound(botConfig, sessionDataDir, sessionId)) {
     return { tool, state: 'off' }; // the new session entry resolves this itself
   }
-  if (tool === 'bytedcli' && bytecloudExportBlocked(sessionDataDir, sessionId, botConfig.triggerUserAuth)) return { tool, state: 'off' };
+  if (isByteCloudTool(tool) && bytecloudExportBlocked(sessionDataDir, sessionId, botConfig.triggerUserAuth)) return { tool, state: 'off' };
   const policy = policyFromConfig(botConfig.triggerUserAuth);
   const delegated = args.delegatedIdentity;
   const principal = delegated ? { openId: delegated.credentialOpenId } : senderOpenId ? { openId: senderOpenId } : null;
@@ -320,7 +342,7 @@ async function publishToolIdentity(
       // session creator's or the owner's credentials to fill the gap.
       return await withholdIdentity(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, privateChat);
     }
-    return await publishOne(tool, botConfig, sessionDataDir, sessionId, principal.openId, locale, turnId, storageModel, privateChat, policy, args.validateBeforeWrite, args.currentPolicy);
+    return await publishOne(tool, botConfig, args.sessionSandbox ?? botConfig.sandbox, sessionDataDir, sessionId, principal.openId, locale, turnId, storageModel, privateChat, policy, args.validateBeforeWrite, args.currentPolicy);
   } catch (e) {
     // Fail closed through the SAME policy as an ordinary missing token, so a
     // credential-store outage and "this person never authorized" cannot end
@@ -329,14 +351,14 @@ async function publishToolIdentity(
       `[trigger-user-auth] withheld ${tool} identity for session ${sessionId}: `
       + `${e instanceof Error ? e.message : String(e)}`,
     );
-    if (tool === 'bytedcli') {
+    if (isByteCloudTool(tool)) {
       try {
         writeSessionIdentity(sessionDataDir, sessionId, {
           tool, mode: 'denied', ...(turnId ? { turnId } : {}),
           ...(!delegated && senderOpenId ? { openId: senderOpenId } : {}),
           message: locale === 'en'
-            ? `botmux: bytedcli authorization service is unavailable. Stop automatic retries and repeated login requests; retry after the service recovers. Existing authorization is retained.\n${reasonTag('provider_unavailable')}`
-            : `botmux: bytedcli 授权服务暂时不可用。请停止自动重试和重复要求用户登录；服务恢复后再重试，已有授权会保留。\n${reasonTag('provider_unavailable')}`,
+            ? `botmux: ${tool} ByteCloud authorization service is unavailable. Stop automatic retries and repeated login requests; retry after the service recovers. Existing authorization is retained.\n${reasonTag('provider_unavailable')}`
+            : `botmux: ${tool} 的 ByteCloud 授权服务暂时不可用。请停止自动重试和重复要求用户登录；服务恢复后再重试，已有授权会保留。\n${reasonTag('provider_unavailable')}`,
         }, storageModel);
       } catch { clearSessionIdentity(sessionDataDir, sessionId, tool, turnId, storageModel); }
       if (!delegated && senderOpenId && turnId && storageModel === 'proven'
@@ -345,6 +367,7 @@ async function publishToolIdentity(
         rememberTransientRefusal({
           source: 'local', botConfig, tool, sessionDataDir, sessionId, senderOpenId, locale, turnId,
           validateBeforeWrite: args.validateBeforeWrite, kind: 'unavailable',
+          sessionSandbox: args.sessionSandbox,
         });
       }
       return { tool, state: 'unavailable' };
@@ -405,16 +428,19 @@ async function publishDelegated(tool: TriggerUserAuthTool, args: PublishTurnIden
     if (jwt) identity = locallyMintedBytedcliIdentity(jwt);
     localMint = !!jwt;
   } else if (!identity && tool === 'lark-cli') {
-    const home = await resolveLarkCliHomeForTurn(user.credentialOpenId);
+    const home = await larkCliHomeForExecution(
+      args.sessionSandbox ?? args.botConfig.sandbox,
+      args.sessionDataDir,
+      args.sessionId,
+      user.credentialOpenId,
+    );
     if (home) identity = { tool, mode: 'user-home', home };
-    else if (user.targetOpenId && args.botConfig.larkAppId
-      && (args.botConfig.larkAppSecret || args.botConfig.clientAssertion || args.botConfig.larkTransport?.mode === 'hosted')) {
-      // Legacy bot-app OAuth is application-bound: only a target-app token is
-      // valid here. A source-app OAuth token is never presented as a target one.
-      const token = await resolveUserToken(args.botConfig.larkAppId, args.botConfig.larkAppSecret,
-        normalizeBrand(args.botConfig.brand), user.targetOpenId, undefined, args.botConfig.openApiBaseUrl, args.botConfig.clientAssertion);
-      if (token) identity = { tool, appId: args.botConfig.larkAppId, userAccessToken: token };
-    }
+    // No bot-app OAuth fallback. Delegation may carry the original human's
+    // personal lark-cli HOME, but it must never turn a receiving Bot's shared
+    // app into that person's OAuth client.
+  } else if (!identity && tool === 'larkdev') {
+    const cloudJwts = await mintByteCloudUserJwts(user.credentialOpenId);
+    if (cloudJwts) identity = { tool, cloudJwts };
   }
   let taskHolds = true;
   if (user.taskAuthorized) {
@@ -486,6 +512,7 @@ function credentialRouteStillCurrent(
 async function publishOne(
   tool: TriggerUserAuthTool,
   botConfig: BotConfig,
+  sessionSandbox: BotConfig['sandbox'],
   sessionDataDir: string,
   sessionId: string,
   senderOpenId: string,
@@ -528,25 +555,12 @@ async function publishOne(
   // are gathered here, the decision is resolveIdentity's:
   //   local            → this machine's per-person HOME only.
   //   auto, unbound    → same as local, including auto-starting a local login.
-  //   auto, bound      → platform grant or refusal, except a recent definite
-  //                      scope_not_enabled response paired with a local Bot-app
-  //                      token that covers the exact requested scope set.
+  //   auto, bound      → platform grant or refusal.
   //   platform         → platform grant or refusal; local is never consulted.
-  const { platform, local, decision } = await gatherCredentials(tool, botConfig, policy, senderOpenId, sessionId, turnId, currentPolicy);
+  const { platform, local, decision } = await gatherCredentials(tool, botConfig, sessionSandbox, policy, senderOpenId, sessionDataDir, sessionId, turnId, currentPolicy);
   if (decision.kind === 'superseded') return retireSuperseded();
   if (decision.kind === 'person') {
-    if (decision.source !== 'platform') {
-      if ('scopeFallback' in decision && decision.scopeFallback) {
-        const selector = {
-          platformUrl: activePlatformCredentialUrl(platformBindingUrlForTransport(botConfig.larkTransport)),
-          appId: botConfig.larkAppId, openId: senderOpenId,
-        };
-        const stillActive = activePlatformScopeFallbacks(selector)
-          .some(candidate => samePlatformScopeFallback(candidate, decision.scopeFallback!));
-        if (!stillActive) return retireSuperseded();
-      }
-      return publish(local!, true);
-    }
+    if (decision.source !== 'platform') return publish(local!, true);
     const grant = platform as Extract<PlatformIdentityResolution, { state: 'granted' }>;
     return publish(grant.identity, false, grant);
   }
@@ -564,6 +578,7 @@ async function publishOne(
     rememberTransientRefusal({
       source: 'platform',
       botConfig, tool, sessionDataDir, sessionId, senderOpenId, locale, turnId: turnId!, validateBeforeWrite,
+      sessionSandbox,
       ...refusalKindOf(refusal as Extract<PlatformIdentityResolution, { state: 'unavailable' | 'not_authorized' }>),
     });
   }
@@ -574,8 +589,10 @@ async function publishOne(
 async function gatherCredentials(
   tool: TriggerUserAuthTool,
   botConfig: BotConfig,
+  sessionSandbox: BotConfig['sandbox'],
   policy: IdentityPolicy,
   openId: string,
+  sessionDataDir: string,
   sessionId: string,
   turnId?: string,
   currentPolicy?: () => TriggerUserAuthConfig | undefined,
@@ -590,44 +607,15 @@ async function gatherCredentials(
   if (!credentialRouteStillCurrent(policy, tool, livePolicy())) return superseded(platform);
   const granted = platform?.state === 'granted';
   const platformBound = !!platform && platform.state !== 'unbound';
-  const scopeSelector = {
-    platformUrl: activePlatformCredentialUrl(platformBindingUrlForTransport(botConfig.larkTransport)),
-    appId: botConfig.larkAppId,
-    openId,
-    ...(platform?.state === 'granted' ? { unionId: platform.unionId } : {}),
-  };
-  let scopeFallbacks = tool === 'lark-cli' && source === 'auto' && platformBound
-    ? activePlatformScopeFallbacks(scopeSelector) : [];
-  scopeFallbacks = scopeFallbacks.filter(fallback => {
-    if (platform?.state === 'granted' && scopesCover(fallback.requestedScopes, platform.grantedScopes)) {
-      // An administrator may have enabled this operation before the memory expires.
-      forgetPlatformScopeFallback(scopeSelector, fallback);
-      return false;
-    }
-    return true;
-  });
-  const coverage: { scopes?: readonly string[] } = {};
-  const resolved = (scopeFallbacks.length > 0 || ((source === 'local' || (source === 'auto' && !platformBound)) && !granted))
-    ? await resolveIdentityFor(tool, botConfig, openId,
-      scopeFallbacks.length > 0 ? scopeFallbacks.map(fallback => fallback.requestedScopes) : undefined, coverage)
+  const local = (source === 'local' || (source === 'auto' && !platformBound)) && !granted
+    ? await resolveIdentityFor(tool, botConfig, sessionSandbox, sessionDataDir, sessionId, openId)
     : null;
-  if (!credentialRouteStillCurrent(policy, tool, livePolicy())) return superseded(platform, resolved);
-  if (scopeFallbacks.length > 0) {
-    const active = activePlatformScopeFallbacks(scopeSelector);
-    scopeFallbacks = scopeFallbacks.filter(fallback => active.some(candidate => samePlatformScopeFallback(candidate, fallback)));
-  }
-  const local = resolved;
-  const scopeFallback = coverage.scopes
-    ? scopeFallbacks.find(fallback => fallback.requestedScopes.length === coverage.scopes!.length
-      && fallback.requestedScopes.every((scope, index) => scope === coverage.scopes![index]))
-    : undefined;
-  const decision = scopeFallback && local
-    ? { kind: 'person' as const, source: 'local' as const, scopeFallback }
-    : resolveIdentity(source, {
-      platformBound,
-      platformGrant: granted,
-      localLogin: !!local,
-    });
+  if (!credentialRouteStillCurrent(policy, tool, livePolicy())) return superseded(platform, local);
+  const decision = resolveIdentity(source, {
+    platformBound,
+    platformGrant: granted,
+    localLogin: !!local,
+  });
   return { platform, local, decision };
 }
 
@@ -1061,6 +1049,7 @@ function stampedOpenIdOf(body: string | undefined): string | undefined {
 interface TransientRefusal {
   source: RetryableRefusalSource;
   botConfig: BotConfig;
+  sessionSandbox?: BotConfig['sandbox'];
   tool: TriggerUserAuthTool;
   /** Which refusal was published; decides the pace and what a re-ask may keep. */
   kind: RetryableRefusalKind;
@@ -1213,7 +1202,7 @@ function policyStillWants(
   } else {
     policy = (fallbackConfig ?? entry.botConfig).triggerUserAuth;
   }
-  if (entry.tool === 'bytedcli' && bytecloudExportBlocked(entry.sessionDataDir, entry.sessionId, policy)) return undefined;
+  if (isByteCloudTool(entry.tool) && bytecloudExportBlocked(entry.sessionDataDir, entry.sessionId, policy)) return undefined;
   const current = policyFromConfig(policy);
   const capability = capabilityOfTool(entry.tool);
   if (!current.capabilities.has(capability)) return undefined;
@@ -1246,7 +1235,10 @@ async function runLocalTransientRetry(
   drop: () => void,
 ): Promise<void> {
   try {
-    const identity = await resolveIdentityFor(entry.tool, entry.botConfig, entry.senderOpenId);
+    const identity = await resolveIdentityFor(
+      entry.tool, entry.botConfig, entry.sessionSandbox ?? entry.botConfig.sandbox,
+      entry.sessionDataDir, entry.sessionId, entry.senderOpenId,
+    );
     // Compare-and-set: synchronous from here to the write.
     const wanted = policyStillWants(live, entry, fallbackConfig);
     if (transientRefusals.get(key) !== entry || !stillInForce(entry) || !wanted || !publicationValid(entry.validateBeforeWrite)) {
@@ -1349,10 +1341,10 @@ async function runTransientRetry(
       entry.locale, entry.turnId, 'proven', platform);
     drop();
     if (platform.state === 'not_authorized' && !isUnattendedIdentityTurnId(entry.turnId)) {
-      const { botConfig, tool, sessionDataDir, sessionId, senderOpenId, locale, turnId, validateBeforeWrite } = entry;
+      const { botConfig, tool, sessionDataDir, sessionId, senderOpenId, locale, turnId, validateBeforeWrite, sessionSandbox } = entry;
       rememberTransientRefusal({
         source: 'platform',
-        botConfig, tool, sessionDataDir, sessionId, senderOpenId, locale, turnId, validateBeforeWrite, ...refusalKindOf(platform),
+        botConfig, sessionSandbox, tool, sessionDataDir, sessionId, senderOpenId, locale, turnId, validateBeforeWrite, ...refusalKindOf(platform),
       });
     }
   } catch (e) {
@@ -1400,7 +1392,7 @@ export async function adoptLocalBytedcliAuthorization(args: {
   const epochBefore = readCliAuthEpoch(senderOpenId);
   let identity: CliIdentity | null;
   try {
-    identity = await resolveIdentityFor('bytedcli', botConfig, senderOpenId);
+    identity = await resolveIdentityFor('bytedcli', botConfig, botConfig.sandbox, sessionDataDir, sessionId, senderOpenId);
   } catch (e) {
     logger.warn(
       `[trigger-user-auth] could not adopt local bytedcli identity for session ${sessionId}: `
@@ -1466,7 +1458,7 @@ function refuseViaPlatform(
   if (platform.state === 'not_authorized' && isUnattendedIdentityTurnId(turnId)) {
     return denyUnattended(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel);
   }
-  const provider = tool === 'bytedcli' ? 'ByteCloud' : t('trigger_user_auth.provider_lark', undefined, locale);
+  const provider = isByteCloudTool(tool) ? 'ByteCloud' : t('trigger_user_auth.provider_lark', undefined, locale);
   const vars = { tool, provider };
   let tail: string[];
   let state: ToolIdentityOutcome['state'] = 'needs-authorization';
@@ -1538,27 +1530,28 @@ async function withholdIdentity(
       undefined, undefined, senderOpenId ? 'not_authorized' : 'no_sender');
     return { tool, state: 'needs-authorization' };
   }
-  // Pre-fetch a ready, valid authorization link for either tool so the moment a
-  // governed command is actually refused, the agent has a link to relay instead
-  // of asking the person to type a command. Beginning only mints a link and
-  // messages nobody, so non-CLI turns are not disturbed. Uses a fresh, still
-  // unexpired challenge when one exists.
-  let authUrl: string | undefined;
+  // Pre-fetch a ready lark-cli authorization link so the moment that tool is
+  // refused, the agent has a link to relay instead of asking the person to type
+  // a command. ByteCloud cannot do this safely: the turn has not selected a
+  // site yet, so its refusal names the explicit site-bearing login command.
+  let login: LarkCliLoginChallenge | undefined;
   if (senderOpenId) {
     try {
-      authUrl = tool === 'bytedcli'
-        ? (await beginBytedcliLogin(senderOpenId))?.authUrl
-        : (await beginLarkCliLogin(senderOpenId))?.authUrl;
-      if (tool === 'bytedcli' && !authUrl) throw new Error('bytedcli login provider unavailable');
+      if (!isByteCloudTool(tool)) {
+        const brand = normalizeBrand(botConfig.brand);
+        login = await (brand === 'lark'
+          ? beginLarkCliLogin(senderOpenId, [], brand)
+          : beginLarkCliLogin(senderOpenId)) ?? undefined;
+      }
     } catch (e) {
-      if (tool === 'bytedcli') throw e;
+      if (isByteCloudTool(tool)) throw e;
       logger.warn(
         `[trigger-user-auth] could not pre-fetch ${tool} auth link for session ${sessionId}: `
         + `${e instanceof Error ? e.message : String(e)}`,
       );
     }
   }
-  writeDenial(sessionDataDir, sessionId, tool, senderOpenId, botConfig, locale, turnId, storageModel, authUrl,
+  writeDenial(sessionDataDir, sessionId, tool, senderOpenId, botConfig, locale, turnId, storageModel, login,
     undefined, senderOpenId ? 'not_authorized' : 'no_sender');
   return { tool, state: 'needs-authorization' };
 }
@@ -1584,7 +1577,7 @@ function writeDenial(
   locale: Locale | undefined,
   turnId: string | undefined,
   storageModel: IdentityStorageModel,
-  authUrl?: string,
+  login?: LarkCliLoginChallenge,
   /** Replaces the local-login tail (auto-link or /login how-to) when the
    *  authorization lives elsewhere — e.g. on the central platform. */
   tailOverride?: string[],
@@ -1610,7 +1603,7 @@ function writeDenial(
     // Name the right provider. bytedcli authenticates against ByteCloud, so
     // saying "Feishu authorization" would send the reader to authorize the
     // wrong thing — the same mistake as naming the wrong /login command.
-    const provider = tool === 'bytedcli'
+    const provider = isByteCloudTool(tool)
       ? 'ByteCloud'
       : t('trigger_user_auth.provider_lark', undefined, locale);
     // With no name, address the reader directly rather than printing a raw
@@ -1634,18 +1627,36 @@ function writeDenial(
         // one-tap instruction and a clear "authorize once" framing so it reads
         // as "one step left", not as a broken bot. Without a link (fetch failed
         // or no human sender), fall back to the /login instructions.
-        ...(tailOverride ? tailOverride : authUrl
+        ...(tailOverride ? tailOverride : login
           ? [
-              t('trigger_user_auth.denied_auto_login', { tool, provider }, locale),
-              authUrl,
-              t('trigger_user_auth.denied_auto_retry', undefined, locale),
+              t(
+                login.stage === 'app-setup'
+                  ? 'trigger_user_auth.denied_personal_app_setup'
+                  : 'trigger_user_auth.denied_auto_login',
+                { tool, provider },
+                locale,
+              ),
+              login.authUrl,
+              t(
+                login.stage === 'app-setup'
+                  ? 'trigger_user_auth.denied_personal_app_retry'
+                  : 'trigger_user_auth.denied_auto_retry',
+                undefined,
+                locale,
+              ),
             ]
           : [t(
               'trigger_user_auth.denied_howto',
-              { command: tool === 'bytedcli' ? '/login bytedcli' : '/login' },
+              { command: isByteCloudTool(tool) ? '/login bytedcli <site>' : '/login' },
               locale,
             ),
-            t('trigger_user_auth.denied_howto_status', undefined, locale)]),
+            t(
+              isByteCloudTool(tool)
+                ? 'trigger_user_auth.denied_howto_status_bytedcli'
+                : 'trigger_user_auth.denied_howto_status',
+              undefined,
+              locale,
+            )]),
         ...(reason ? [reasonTag(reason)] : []),
       ].join('\n'),
     }, storageModel);
@@ -1661,9 +1672,10 @@ function writeDenial(
 async function resolveIdentityFor(
   tool: TriggerUserAuthTool,
   botConfig: BotConfig,
+  sessionSandbox: BotConfig['sandbox'],
+  sessionDataDir: string,
+  sessionId: string,
   senderOpenId: string,
-  requiredScopeSets?: readonly (readonly string[])[],
-  covered?: { scopes?: readonly string[] },
 ): Promise<CliIdentity | null> {
   if (tool === 'lark-cli') {
     // Preferred path: the per-person HOME created by the lark-cli device-code
@@ -1675,40 +1687,28 @@ async function resolveIdentityFor(
     // The resolver polls a pending device login once before deciding: a browser
     // approval writes nothing locally, so without that poll "tap the link, then
     // retry" could never succeed on the turn path.
-    // A platform scope fallback specifically needs the Bot-app OAuth token and
-    // its same-snapshot scope metadata; an arbitrary HOME cannot prove coverage.
-    const home = requiredScopeSets === undefined ? await resolveLarkCliHomeForTurn(senderOpenId) : undefined;
+    const home = await larkCliHomeForExecution(
+      sessionSandbox,
+      sessionDataDir,
+      sessionId,
+      senderOpenId,
+    );
     if (home) {
       return { tool: 'lark-cli', mode: 'user-home', home };
     }
-    // Back-compat: a bot-app OAuth user token already stored server-side.
-    // Hosted bots have no AppSecret by design; resolveUserToken selects the
-    // registered platform transport and keeps the legacy token application-bound.
-    // clientAssertion bots may also omit the static secret.
-    if (!botConfig.larkAppId || (!botConfig.larkAppSecret && !botConfig.clientAssertion && botConfig.larkTransport?.mode !== 'hosted')) return null;
-    const tokenArgs = [
-      botConfig.larkAppId,
-      botConfig.larkAppSecret,
-      normalizeBrand(botConfig.brand),
-      senderOpenId,
-      undefined,
-      botConfig.openApiBaseUrl,
-      botConfig.clientAssertion,
-    ] as const;
-    let token: string | null;
-    if (requiredScopeSets !== undefined) {
-      const snapshot = await resolveUserTokenWithScopes(...tokenArgs);
-      const coveredSet = snapshot ? requiredScopeSets.find(required => scopesCover(required, snapshot.scopes)) : undefined;
-      if (!snapshot || !coveredSet) return null;
-      if (covered) covered.scopes = coveredSet;
-      token = snapshot.accessToken;
-    } else {
-      token = await resolveUserToken(...tokenArgs);
-    }
-    if (!token) return null;
-    // The app id travels with the token: lark-cli refuses a token without it
-    // ("blocked by env: …USER_ACCESS_TOKEN is set but …APP_ID is missing").
-    return { tool: 'lark-cli', appId: botConfig.larkAppId, userAccessToken: token };
+    // Strict boundary: trigger-user lark-cli accepts only the sender's personal
+    // app + login HOME. A bot-app token is per-user but still shares one OAuth
+    // application, which is the identity escape this mode must prevent.
+    return null;
+  }
+
+  if (tool === 'larkdev') {
+    // larkdev uses the same ByteCloud person as bytedcli, but receives
+    // site-specific short-lived JWTs. Its wrapper points LARKDEV_AUTH_DIR at a
+    // fresh directory, so an unavailable region cannot fall back to the
+    // operator's ~/.larkdev/auth state.
+    const cloudJwts = await mintByteCloudUserJwts(senderOpenId);
+    return cloudJwts ? { tool: 'larkdev', cloudJwts } : null;
   }
 
   // bytedcli authenticates against ByteCloud SSO, a different provider from

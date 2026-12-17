@@ -1,5 +1,7 @@
 # botmux
 
+> This repository is a business-maintained fork of botmux. See [CLAUDE.md](CLAUDE.md) for development, verification and deployment conventions, and [deepcoldy/botmux](https://github.com/deepcoldy/botmux) for the original upstream project.
+
 <p align="center">
   <img src="cover.svg" alt="botmux" width="760">
 </p>

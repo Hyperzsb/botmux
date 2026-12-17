@@ -21,7 +21,7 @@ import {
 } from './session-env.js';
 import { sanitizePerBotEnv } from './per-bot-env.js';
 import { sessionEnvFingerprint } from '../services/session-env-stamp.js';
-import { capabilityOn, type TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
+import { capabilityOn, larkToolBindingEnabled, type TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 
 /** The bot-config fields the overlay depends on. */
 export interface SessionEnvBotInput {
@@ -58,7 +58,7 @@ export interface SessionEnvLaunchFacts {
 export function sessionEnvLockContextForBot(bot: SessionEnvBotInput, facts: SessionEnvLaunchFacts = {}): SessionEnvLockContext {
   if (facts.unwrapped) return {};
   const trigger = bot.triggerUserAuth?.enabled === true;
-  const larkBinding = !facts.larkBindingOff && bot.larkToolBinding !== false && bot.apiOnly !== true
+  const larkBinding = !facts.larkBindingOff && larkToolBindingEnabled(bot) && bot.apiOnly !== true
     && !isRemoteBackendId(bot.backendType ?? 'pty');
   return { identityShell: trigger || larkBinding, identityGit: capabilityOn(bot.triggerUserAuth, 'bytecloud') };
 }

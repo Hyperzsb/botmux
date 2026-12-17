@@ -16,7 +16,7 @@ import type { CliLaunchMode } from '../core/cli-launch-mode.js';
 import { GRANT_DURATION_OPTIONS } from '../services/grant-policy.js';
 import { normalizeSparseReplyStyleConfig } from './reply-style.js';
 import { normalizeAskOptionLayout } from '../im/lark/ask-option-layout.js';
-import { parseTriggerUserAuthConfig, capabilitiesOf, type TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
+import { parseTriggerUserAuthConfig, capabilitiesOf, larkToolBindingEnabled, type TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 import type { NativeSubagentRuntimePolicy } from '../services/native-subagent-runtime-policy.js';
 import type { CodexServiceTier } from '../services/codex-service-tier.js';
 import { normalizeQuotaFallbackBotConfig } from '../services/quota-fallback.js';
@@ -479,7 +479,10 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     // malformed hand edit degrades to null (feature off) instead of reaching
     // form state as a half-shaped policy the toggle would misrender.
     triggerUserAuth: normalizeTriggerUserAuthForClient(j?.triggerUserAuth),
-    larkToolBinding: j?.larkToolBinding !== false,
+    larkToolBinding: larkToolBindingEnabled({
+      larkToolBinding: typeof j?.larkToolBinding === 'boolean' ? j.larkToolBinding : undefined,
+      triggerUserAuth: normalizeTriggerUserAuthForClient(j?.triggerUserAuth) ?? undefined,
+    }),
     larkBotDocumentDelivery: j?.larkBotDocumentDelivery === true,
     larkUserOwnerFallback: j?.larkUserOwnerFallback !== false,
     autoAvoidApproval: j?.autoAvoidApproval !== false,
@@ -575,7 +578,8 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): ReplyFooterPrefe
     quotaFallbackBot: rawEntry?.quotaFallbackBot,
     autoInviteOwnerOnGroupAdd: rawEntry?.autoInviteOwnerOnGroupAdd,
     apiOnly: rawEntry?.apiOnly === true,
-    larkToolBinding: typeof rawEntry?.larkToolBinding === 'boolean' ? rawEntry.larkToolBinding : undefined,
+    larkToolBinding: typeof rawEntry?.larkToolBinding === 'boolean' ? rawEntry.larkToolBinding
+      : larkToolBindingEnabled({ triggerUserAuth: normalizeTriggerUserAuthForClient(rawEntry?.triggerUserAuth) ?? undefined }) ? undefined : false,
     larkBotDocumentDelivery: typeof rawEntry?.larkBotDocumentDelivery === 'boolean' ? rawEntry.larkBotDocumentDelivery : undefined,
     // 默认开：显式 false 必须从这里带回，否则离线行会把已关闭的主人回退显示成开启。
     larkUserOwnerFallback: typeof rawEntry?.larkUserOwnerFallback === 'boolean' ? rawEntry.larkUserOwnerFallback : undefined,

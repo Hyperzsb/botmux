@@ -1,5 +1,7 @@
 # botmux
 
+> 本仓库是面向业务维护的 fork；开发、验证与部署约定见 [CLAUDE.md](CLAUDE.md)，上游说明见 [deepcoldy/botmux](https://github.com/deepcoldy/botmux)。
+
 <p align="center">
   <img src="cover.svg" alt="botmux" width="760">
 </p>

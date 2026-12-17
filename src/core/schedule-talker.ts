@@ -154,7 +154,7 @@ export function talkerScheduleChatType(task: Pick<ScheduledTask, 'chatType'>): '
  * reject the snapshot).
  */
 export function talkerAuthorityIdentityIntact(
-  task: Pick<ScheduledTask, 'ownerOpenId' | 'ownerUnionId' | 'runAsClaim'>,
+  task: Pick<ScheduledTask, 'ownerOpenId' | 'ownerUnionId' | 'runAsClaim' | 'runAsUser'>,
   authority: ScheduleAuthorityRecord,
 ): boolean {
   if (authority.kind !== 'direct' || !isTalkerScheduledTask(authority.task)) return false;
@@ -164,6 +164,7 @@ export function talkerAuthorityIdentityIntact(
   if (authority.task.ownerOpenId !== openId || authority.task.ownerUnionId !== unionId) return false;
   if (task.ownerOpenId !== openId || task.ownerUnionId !== unionId) return false;
   if (authority.task.runAsClaim !== undefined || task.runAsClaim !== undefined) return false;
+  if (authority.task.runAsUser !== undefined || task.runAsUser !== undefined) return false;
   if (authority.runScopes.length > 0 || authority.selfManage) return false;
   return true;
 }
@@ -199,6 +200,9 @@ export async function authorizeTalkerScheduleRun(
   // never post claim cards, so any claim on record is foreign state.
   if (authority.task.runAsClaim !== undefined || task.runAsClaim !== undefined) {
     throw new Error('talker schedule must run as its creator, not a claimant');
+  }
+  if (authority.task.runAsUser !== undefined || task.runAsUser !== undefined) {
+    throw new Error('talker schedule must run as its creator, not a selected execution user');
   }
   if (authority.runScopes.length > 0 || authority.selfManage) {
     throw new Error('talker schedule carries unexpected delegated authority');

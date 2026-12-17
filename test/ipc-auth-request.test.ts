@@ -1,8 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { startIpcServer, setIpcAuthSecret, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { daemonIpcAuthHeaders } from '../src/core/daemon-ipc-auth.js';
 import { readAttestedProcessStartIdentity } from '../src/utils/process-identity.js';
@@ -34,6 +34,7 @@ import { GRANT_WAIT_CAP_MS } from '../src/platform/credential-grant-budget.js';
 import * as credentialRequestClient from '../src/platform/credential-request-client.js';
 import * as turnCliIdentity from '../src/core/turn-cli-identity.js';
 import { parseTriggerUserAuthConfig, type TriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
+import { larkToolBindingPath } from '../src/core/lark-tool-binding.js';
 import { t } from '../src/i18n/index.js';
 import { syncHostedOAuthApp, setHostedOAuthTransport, type HostedOAuthTransport } from '../src/utils/hosted-oauth-transport.js';
 import {
@@ -45,10 +46,46 @@ import {
 const CAP = 'ab'.repeat(32);
 const SECRET = 'auth-request-test-secret';
 const AUTH_URL = 'https://accounts.feishu.cn/oauth/device?user_code=test';
+const BOUND_ACCESS_KEY = 'cd'.repeat(32);
+let boundAccessKey: string | undefined;
 let poll: ReturnType<typeof vi.fn>;
 let requestId: string;
 let ipc: IpcServerHandle;
 let session: any;
+
+function latestGrantValidity(): () => boolean {
+  return [...sessionAuthRequests.values()].at(-1)!.isValid;
+}
+
+function installPersonalLoginFixture(): void {
+  vi.spyOn(tokens, 'requestUserAuthorization').mockRejectedValue(
+    new Error('shared bot app must not authorize a personal tool'),
+  );
+  vi.spyOn(larkCliAuth, 'beginLarkCliLogin').mockResolvedValue({
+    authUrl: AUTH_URL, scopes: ['offline_access', 'im:chat:read'], stage: 'user-login',
+  });
+  vi.spyOn(larkCliAuth, 'completeLarkCliLogin').mockImplementation(async () => {
+    const result = await poll();
+    if (result.status === 'ready') return { state: 'authorized' as const };
+    if (result.status === 'failed') return { state: 'failed' as const, detail: result.error };
+    return { state: 'pending' as const };
+  });
+  vi.spyOn(larkCliAuth, 'larkCliHomeForTurn').mockImplementation(openId => openId ? `/homes/${openId}` : null);
+  vi.spyOn(larkCliAuth, 'materializeLarkCliHomeForSession').mockImplementation(async openId => `/session-homes/${openId}`);
+}
+
+function bindLarkToolSession(sessionId = 'auth-session'): void {
+  const bot = botRegistry.getBot('cli_test') as any;
+  bot.config.larkToolBinding = true;
+  const path = larkToolBindingPath(config.session.dataDir, sessionId);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeFileSync(path, JSON.stringify({
+    version: 2, sessionId, appId: bot.config.larkAppId ?? 'cli_test', brand: 'feishu', defaultAs: 'bot',
+    accessKey: BOUND_ACCESS_KEY, realBinary: '/usr/bin/true', configDir: '/tmp', dataDir: '/tmp',
+  }), { mode: 0o600 });
+  chmodSync(path, 0o600);
+  boundAccessKey = BOUND_ACCESS_KEY;
+}
 
 beforeEach(async () => {
   __resetPersonDirectoryForTest();
@@ -70,9 +107,7 @@ beforeEach(async () => {
   vi.spyOn(identities, 'getIdentity').mockReturnValue({ openId: 'ou_sender', type: 'user', source: 'sender', updatedAt: 0 });
   vi.spyOn(identities, 'resolveVerifiedUserIdentity').mockResolvedValue(undefined);
   poll = vi.fn().mockResolvedValue({ status: 'pending' });
-  vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
-    authUrl: AUTH_URL, scopes: ['offline_access', 'im:chat:read'], expiresIn: 600, flow: 'device_code' as const, poll,
-  });
+  installPersonalLoginFixture();
   vi.spyOn(cliIdentity, 'refreshSessionIdentity').mockReturnValue(true);
   vi.spyOn(cliIdentity, 'sessionIdentityMaterialPresent').mockReturnValue(true);
   vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_reply');
@@ -88,6 +123,9 @@ afterEach(async () => {
   __setPlatformCredentialDepsForTest(null);
   __resetPlatformScopeFallbackForTest();
   clearLarkToolDelegations(config.session.dataDir, 'auth-session');
+  rmSync(larkToolBindingPath(config.session.dataDir, 'auth-session'), { force: true });
+  rmSync(larkToolBindingPath(config.session.dataDir, 'host-session'), { force: true });
+  boundAccessKey = undefined;
   await ipc.close();
   __testOnly_resetUserAuthorizationCards();
   setIpcAuthSecret(null);
@@ -96,9 +134,11 @@ afterEach(async () => {
 
 function post(action = 'auth-request', overrides: Record<string, unknown> = {}, signed = false) {
   const path = `/api/sessions/auth-session/${action}`;
+  const baseHeaders: Record<string, string> = { 'content-type': 'application/json' };
+  if (boundAccessKey) baseHeaders['x-botmux-lark-session'] = boundAccessKey;
   const headers = signed
-    ? daemonIpcAuthHeaders({ secret: SECRET, port: ipc.port, method: 'POST', path, headers: { 'content-type': 'application/json' } })
-    : { 'content-type': 'application/json' };
+    ? daemonIpcAuthHeaders({ secret: SECRET, port: ipc.port, method: 'POST', path, headers: baseHeaders })
+    : baseHeaders;
   return fetch(`http://127.0.0.1:${ipc.port}${path}`, {
     method: 'POST', headers,
     body: JSON.stringify({ scopes: ['im:chat:read'], originCapability: CAP, originTurnId: 'om_turn', ...overrides }),
@@ -126,9 +166,10 @@ describe('legacy auto scope revalidation', () => {
   it('re-probes after memory loss and reuses a covering local grant without reauthorizing', async () => {
     const required = 'im:chat:read';
     vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
-      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret', larkToolBinding: true,
       triggerUserAuth: { enabled: true, tools: ['lark-cli'], credentialSource: 'auto' },
     } } as any);
+    bindLarkToolSession();
     __setPlatformCredentialDepsForTest({
       readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
       resolveUnionId: async () => 'on_sender',
@@ -148,48 +189,19 @@ describe('legacy auto scope revalidation', () => {
       sessionId: 'auth-session', turnId: 'om_turn', scopes: [required],
     });
     expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+    expect(larkCliAuth.beginLarkCliLogin).not.toHaveBeenCalled();
+    expect(cliIdentity.refreshSessionIdentity).not.toHaveBeenCalled();
     expect(activePlatformScopeFallback({
       platformUrl: 'https://platform.example.test', appId: 'cli_test', openId: 'ou_sender',
     })?.requestedScopes).toEqual([required]);
   });
 
-  it('adopts the covering local grant into the current turn snapshot before the immediate retry', async () => {
-    const required = 'im:message.group_msg:get_as_user';
-    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
-      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
-      triggerUserAuth: { enabled: true, tools: ['lark-cli'], credentialSource: 'auto' },
-    } } as any);
-    __setPlatformCredentialDepsForTest({
-      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
-      resolveUnionId: async () => 'on_sender',
-    });
-    vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization')
-      .mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] });
-    vi.spyOn(tokens, 'checkUserTokenScopes').mockReturnValue({
-      state: 'ready', grantedScopes: [required], missingScopes: [],
-    });
-    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
-      accessToken: 'local-covering-token', scopes: [required],
-    });
-    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
-    refresh.mockClear();
-
-    const response = await post('auth-request', { scopes: [required] });
-    expect(response.status).toBe(200);
-    expect(refresh).toHaveBeenCalledTimes(1);
-    expect(refresh.mock.calls[0]?.[1]).toBe('auth-session');
-    expect(refresh.mock.calls[0]?.[2]).toMatchObject({
-      tool: 'lark-cli', appId: 'cli_test', userAccessToken: 'local-covering-token',
-      turnId: 'om_turn', openId: 'ou_sender',
-    });
-    expect(refresh.mock.calls[0]?.[3]).toBe(process.platform === 'linux' ? 'proven' : 'single');
-  });
-
   const setupReuseReady = (required: string) => {
     vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
-      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret', larkToolBinding: true,
       triggerUserAuth: { enabled: true, tools: ['lark-cli'], credentialSource: 'auto' },
     } } as any);
+    bindLarkToolSession();
     __setPlatformCredentialDepsForTest({
       readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
       resolveUnionId: async () => 'on_sender',
@@ -201,127 +213,16 @@ describe('legacy auto scope revalidation', () => {
     });
   };
 
-  it('does not adopt a second snapshot whose scopes no longer cover the request', async () => {
-    const required = 'im:message.group_msg:get_as_user';
-    setupReuseReady(required);
-    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
-      accessToken: 'narrower-replacement-token', scopes: ['im:chat:read'],
-    });
-    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
-    refresh.mockClear();
-
-    const response = await post('auth-request', { scopes: [required] });
-    expect(response.status).toBe(200);
-    expect(refresh).not.toHaveBeenCalled();
-  });
-
-  it('aborts the adoption write when the principal auth epoch advances during token resolution', async () => {
-    const required = 'im:chat:read';
-    setupReuseReady(required);
-    let revoked = false;
-    const epochSpy = vi.spyOn(cliAuthEpoch, 'readCliAuthEpoch')
-      .mockImplementation((openId: string) => (openId === 'ou_sender' && revoked ? 1 : 0));
-    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockImplementation(async () => {
-      revoked = true; // epoch advances while the async token read is in flight
-      return { accessToken: 'revoked-token', scopes: [required] };
-    });
-    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
-    refresh.mockClear();
-
-    try {
-      const response = await post('auth-request', { scopes: [required] });
-      expect(response.status).toBe(200);
-      expect(refresh).not.toHaveBeenCalled();
-    } finally {
-      epochSpy.mockRestore();
-    }
-  });
-
-  it('passes a current-turn fence to the fallback republish and honors rotation', async () => {
-    const required = 'im:chat:read';
-    setupReuseReady(required);
-    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
-      accessToken: 'local-covering-token', scopes: [required],
-    });
-    vi.mocked(cliIdentity.refreshSessionIdentity).mockReturnValue(false);
-    const publish = vi.spyOn(turnCliIdentity, 'publishTurnCliIdentity').mockResolvedValue([] as any);
-
-    const response = await post('auth-request', { scopes: [required] });
-    expect(response.status).toBe(200);
-    expect(publish).toHaveBeenCalledTimes(1);
-    const args = publish.mock.calls[0]?.[0] as any;
-    expect(args?.turnId).toBe('om_turn');
-    expect(typeof args?.validateBeforeWrite).toBe('function');
-    expect(args.validateBeforeWrite()).toBe(true);
-    // A worker generation rotation moves the live turn away from this request.
-    session.workerGeneration = 99;
-    expect(args.validateBeforeWrite()).toBe(false);
-    session.workerGeneration = 4;
-    publish.mockRestore();
-  });
-
-  it('aborts the adoption write when only the union-id epoch advances', async () => {
-    const required = 'im:chat:read';
-    setupReuseReady(required);
-    const personSpy = vi.spyOn(personDirectory, 'personOf')
-      .mockReturnValue({ unionId: 'on_sender', appId: 'cli_test' } as any);
-    let revoked = false;
-    const epochSpy = vi.spyOn(cliAuthEpoch, 'readCliAuthEpoch')
-      .mockImplementation((id: string) => (id === 'on_sender' && revoked ? 1 : 0));
-    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockImplementation(async () => {
-      revoked = true;
-      return { accessToken: 'union-revoked-token', scopes: [required] };
-    });
-    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
-    refresh.mockClear();
-
-    try {
-      const response = await post('auth-request', { scopes: [required] });
-      expect(response.status).toBe(200);
-      expect(refresh).not.toHaveBeenCalled();
-    } finally {
-      epochSpy.mockRestore();
-      personSpy.mockRestore();
-    }
-  });
-
-  it('aborts the adoption write when the platform binding rotates during token resolution', async () => {
+  it('freezes fallback authority before the mixed-tool receipt await', async () => {
     const required = 'im:chat:read';
     let machineId = 'm-1';
     vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
-      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
-      triggerUserAuth: { enabled: true, tools: ['lark-cli'], credentialSource: 'auto' },
-    } } as any);
-    __setPlatformCredentialDepsForTest({
-      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId }),
-      resolveUnionId: async () => 'on_sender',
-    });
-    vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization')
-      .mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] });
-    vi.spyOn(tokens, 'checkUserTokenScopes').mockReturnValue({
-      state: 'ready', grantedScopes: [required], missingScopes: [],
-    });
-    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockImplementation(async () => {
-      machineId = 'm-2'; // binding rotates while the async token read is in flight
-      return { accessToken: 'old-binding-token', scopes: [required] };
-    });
-    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
-    refresh.mockClear();
-
-    const response = await post('auth-request', { scopes: [required] });
-    expect(response.status).toBe(200);
-    expect(refresh).not.toHaveBeenCalled();
-  });
-
-  it('freezes authority before the mixed-tool receipt await, not at adoption time', async () => {
-    const required = 'im:chat:read';
-    let machineId = 'm-1';
-    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
-      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret', larkToolBinding: true,
       triggerUserAuth: parseTriggerUserAuthConfig({
         enabled: true, capabilities: ['lark-user', 'bytecloud'], credentialSource: 'auto',
       }),
     } } as any);
+    bindLarkToolSession();
     __setPlatformCredentialDepsForTest({
       readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId }),
       resolveUnionId: async () => 'on_sender',
@@ -333,11 +234,8 @@ describe('legacy auto scope revalidation', () => {
     vi.spyOn(tokens, 'checkUserTokenScopes').mockReturnValue({
       state: 'ready', grantedScopes: [required], missingScopes: [],
     });
-    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
-      accessToken: 'local-covering-token', scopes: [required],
-    });
     // The mixed bytedcli 'sent' receipt is delivered via replyMessage; rotate
-    // the binding inside that awaited window (before the adoption helper runs).
+    // the binding inside that awaited window.
     const replySpy = vi.spyOn(larkClient, 'replyMessage').mockImplementation(async () => {
       machineId = 'm-2';
       return 'om_reply';
@@ -349,13 +247,13 @@ describe('legacy auto scope revalidation', () => {
 
     try {
       const response = await post('auth-request', { scopes: [required] });
-      // The mixed bytedcli card is still pending, so the combined request is 409;
-      // the Lark adoption nevertheless ran and must have been fenced by rotation.
       expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ ok: false, error: 'auth_request_expired' });
       expect(replySpy).toHaveBeenCalled();
       // Baseline was frozen at m-1 before the receipt await; the m-2 rotation
-      // must invalidate the adoption rather than become the new baseline.
+      // must invalidate the fallback rather than become the new baseline.
       expect(refresh).not.toHaveBeenCalled();
+      expect(larkCliAuth.beginLarkCliLogin).not.toHaveBeenCalled();
     } finally {
       replySpy.mockRestore();
       if (rootBefore === undefined) delete session.session.rootMessageId;
@@ -366,7 +264,7 @@ describe('legacy auto scope revalidation', () => {
     const required = 'im:chat:read';
     setupReuseReady(required);
     vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
-      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret', larkToolBinding: true,
       triggerUserAuth: parseTriggerUserAuthConfig({
         enabled: true, capabilities: ['lark-user', 'bytecloud'], credentialSource: 'auto',
       }),
@@ -393,12 +291,14 @@ describe('legacy auto scope revalidation', () => {
       return 'om_reply';
     });
     vi.mocked(tokens.requestUserAuthorization).mockClear();
+    vi.mocked(larkCliAuth.beginLarkCliLogin).mockClear();
 
     try {
       const response = await post('auth-request', { scopes: [required] });
       expect(response.status).toBe(409);
       expect(await response.json()).toMatchObject({ ok: false, error: 'auth_request_expired' });
       expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+      expect(larkCliAuth.beginLarkCliLogin).not.toHaveBeenCalled();
     } finally {
       epochSpy.mockRestore();
     }
@@ -414,6 +314,10 @@ describe('legacy auto scope revalidation', () => {
     });
     vi.mocked(tokens.checkUserTokenScopes).mockReturnValue({
       state: 'needs_login', grantedScopes: [], missingScopes: [required],
+    });
+    vi.mocked(tokens.requestUserAuthorization).mockResolvedValue({
+      authUrl: AUTH_URL, scopes: ['offline_access', 'im:chat:read'], expiresIn: 600,
+      flow: 'device_code' as const, poll,
     });
     const issued = await (await post('auth-request', { scopes: [required] })).json() as any;
     expect(issued).toMatchObject({ ok: true, delivery: 'inline' });
@@ -512,7 +416,7 @@ describe('agent authorization in a group chat', () => {
     expect(JSON.stringify(again)).not.toContain(AUTH_URL);
     expect(dm).toHaveBeenCalledTimes(1);
     expect(ephemeral).toHaveBeenCalledTimes(1);
-    expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(1);
+    expect(larkCliAuth.beginLarkCliLogin).toHaveBeenCalledTimes(1);
     expect(publicSend).not.toHaveBeenCalled();
     expect(publicReply).toHaveBeenCalledOnce();
     expect(publicReply.mock.calls[0]?.[2]).not.toContain(AUTH_URL);
@@ -535,7 +439,7 @@ describe('agent authorization in a group chat', () => {
       expect(response.status).toBe(409);
       expect(await response.json()).toMatchObject({ error: 'auth_link_delivery_pending' });
       expect(dm).toHaveBeenCalledTimes(1);
-      expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(1);
+      expect(larkCliAuth.beginLarkCliLogin).toHaveBeenCalledTimes(1);
     } finally { release('om_dm'); }
     expect(await (await first).json()).toMatchObject({ ok: true, delivery: 'dm' });
   });
@@ -614,7 +518,7 @@ describe('agent authorization in a group chat', () => {
     vi.mocked(larkClient.sendUserMessage).mockResolvedValue('om_dm');
     const retry = await (await post()).json() as Record<string, unknown>;
     expect(retry.delivery).toBe('dm');
-    expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(2);
+    expect(larkCliAuth.beginLarkCliLogin).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -632,14 +536,14 @@ describe('agent authorization', () => {
     const request = await (await post()).json();
     expect(request).toMatchObject({ ok: true, delivery: 'inline' });
     expect(request).not.toHaveProperty('authUrl');
-    expect(tokens.requestUserAuthorization).toHaveBeenCalledExactlyOnceWith(
-      'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_target_human', expect.any(Function), undefined,
+    expect(larkCliAuth.beginLarkCliLogin).toHaveBeenCalledExactlyOnceWith(
+      'ou_source_human', ['im:chat:read'],
     );
     expect(identities.resolveVerifiedUserIdentity).not.toHaveBeenCalled();
     poll.mockResolvedValue({ status: 'ready', token: 'target-app-grant' });
     expect(await (await post('auth-status', { requestId: request.requestId })).json()).toEqual({ ok: true, status: 'ready' });
     expect(cliIdentity.refreshSessionIdentity).toHaveBeenCalledWith(expect.any(String), 'auth-session', {
-      tool: 'lark-cli', appId: 'cli_test', userAccessToken: 'target-app-grant', turnId: 'om_turn', openId: 'ou_target_human',
+      tool: 'lark-cli', mode: 'user-home', home: '/homes/ou_source_human', turnId: 'om_turn', openId: 'ou_target_human',
     },
     process.platform === 'linux' ? 'proven' : 'single',
   );
@@ -653,11 +557,12 @@ describe('agent authorization', () => {
     const request = await (await post('auth-request', { originTurnId: 'om_envelope' })).json();
     expect(request).toMatchObject({ ok: true, delivery: 'inline' });
     expect(request).not.toHaveProperty('authUrl');
+    expect(larkCliAuth.beginLarkCliLogin).toHaveBeenCalledExactlyOnceWith('ou_source_human', ['im:chat:read']);
     poll.mockResolvedValue({ status: 'ready', token: 'target-app-grant' });
     expect(await (await post('auth-status', { requestId: request.requestId, originTurnId: 'om_envelope' })).json())
       .toEqual({ ok: true, status: 'ready' });
     expect(cliIdentity.refreshSessionIdentity).toHaveBeenCalledWith(expect.any(String), 'auth-session', {
-      tool: 'lark-cli', appId: 'cli_test', userAccessToken: 'target-app-grant', turnId: 'om_turn', openId: 'ou_target_human',
+      tool: 'lark-cli', mode: 'user-home', home: '/homes/ou_source_human', turnId: 'om_turn', openId: 'ou_target_human',
     },
     process.platform === 'linux' ? 'proven' : 'single',
   );
@@ -669,13 +574,13 @@ describe('agent authorization', () => {
   ])('does not request authorization for a denied delegation: %j', async overrides => {
     delegate('ou_target_human', 'om_turn', overrides);
     expect((await post()).status).toBe(403);
-    expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+    expect(larkCliAuth.beginLarkCliLogin).not.toHaveBeenCalled();
   });
 
   it('does not turn an ordinary bot message into an authorization request', async () => {
     session.managedTurnOrigin.callerOpenId = 'ou_dispatch_bot';
     expect((await post()).status).toBe(403);
-    expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+    expect(larkCliAuth.beginLarkCliLogin).not.toHaveBeenCalled();
   });
 
   it('delivers a promoted bot owner OAuth link privately on first request and pending reuse', async () => {
@@ -703,14 +608,14 @@ describe('agent authorization', () => {
       larkAppId: 'cli_test', larkAppSecret: 'test-secret', triggerUserAuth: { enabled: false, tools: ['lark-cli'] },
     } } as any);
     expect((await post()).status).toBe(403);
-    expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+    expect(larkCliAuth.beginLarkCliLogin).not.toHaveBeenCalled();
   });
 
   it('rejects a delegation replaced while the authorization link is being created', async () => {
     delegate();
-    vi.mocked(tokens.requestUserAuthorization).mockImplementation(async () => {
+    vi.mocked(larkCliAuth.beginLarkCliLogin).mockImplementation(async () => {
       delegate('ou_other_human');
-      return { authUrl: AUTH_URL, scopes: [], expiresIn: 600, flow: 'device_code' as const, poll };
+      return { authUrl: AUTH_URL, scopes: [], stage: 'user-login' as const };
     });
     expect((await post()).status).toBe(409);
   });
@@ -718,14 +623,14 @@ describe('agent authorization', () => {
   it('lets the same delegated human finish authorization in a later turn', async () => {
     delegate();
     const request = await (await post()).json();
-    const stillAuthorized = vi.mocked(tokens.requestUserAuthorization).mock.calls[0][5];
+    const stillAuthorized = latestGrantValidity();
     session.managedTurnOrigin.turnId = 'om_next';
     delegate('ou_target_human', 'om_next');
     expect(stillAuthorized()).toBe(true);
     poll.mockResolvedValue({ status: 'ready', token: 'target-app-grant' });
     expect((await post('auth-status', { requestId: request.requestId, originTurnId: 'om_next' })).status).toBe(200);
     expect(cliIdentity.refreshSessionIdentity).toHaveBeenCalledWith(expect.any(String), 'auth-session', {
-      tool: 'lark-cli', appId: 'cli_test', userAccessToken: 'target-app-grant', turnId: 'om_next', openId: 'ou_target_human',
+      tool: 'lark-cli', mode: 'user-home', home: '/homes/ou_source_human', turnId: 'om_next', openId: 'ou_target_human',
     },
     process.platform === 'linux' ? 'proven' : 'single',
   );
@@ -734,7 +639,7 @@ describe('agent authorization', () => {
   it('rejects another human behind the same dispatch bot before polling', async () => {
     delegate();
     const request = await (await post()).json();
-    const stillAuthorized = vi.mocked(tokens.requestUserAuthorization).mock.calls[0][5];
+    const stillAuthorized = latestGrantValidity();
     session.managedTurnOrigin.turnId = 'om_next';
     delegate('ou_other_human', 'om_next');
     expect(stillAuthorized()).toBe(false);
@@ -746,7 +651,7 @@ describe('agent authorization', () => {
   it('stops a pending authorization when the delegation is revoked', async () => {
     delegate();
     await post();
-    const stillAuthorized = vi.mocked(tokens.requestUserAuthorization).mock.calls[0][5];
+    const stillAuthorized = latestGrantValidity();
     clearLarkToolDelegations(config.session.dataDir, 'auth-session');
     expect(stillAuthorized()).toBe(false);
   });
@@ -761,6 +666,7 @@ describe('agent authorization', () => {
     };
     syncHostedOAuthApp('cli_test', true);
     setHostedOAuthTransport('cli_test', transport);
+    bindLarkToolSession();
     // Restore only this spy: the rest of the IPC/identity fixtures remain faked,
     // while user-token executes its real state, pending file and token storage.
     vi.mocked(tokens.requestUserAuthorization).mockRestore();
@@ -813,6 +719,7 @@ describe('agent authorization', () => {
     };
     syncHostedOAuthApp('cli_test', true);
     setHostedOAuthTransport('cli_test', transport);
+    bindLarkToolSession();
     vi.mocked(tokens.requestUserAuthorization).mockRestore();
     const realFetch = globalThis.fetch;
     let state = '';
@@ -870,12 +777,10 @@ describe('agent authorization', () => {
     expect(response.status).toBe(200);
     const body = await response.json();
     expect(body).toMatchObject({
-      ok: true, delivery: 'inline', requestId: expect.any(String), scopes: ['offline_access', 'im:chat:read'], expiresIn: 600, autoCallback: true,
+      ok: true, delivery: 'inline', requestId: expect.any(String), scopes: ['offline_access', 'im:chat:read'], expiresIn: 540, autoCallback: true,
     });
     expect(body).not.toHaveProperty('authUrl');
-    expect(tokens.requestUserAuthorization).toHaveBeenCalledWith(
-      'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_sender', expect.any(Function), undefined,
-    );
+    expect(larkCliAuth.beginLarkCliLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', ['im:chat:read']);
   });
 
   it.each([
@@ -884,21 +789,19 @@ describe('agent authorization', () => {
   ])('rejects incomplete or stale turn claims even with host authorization: %j', async fields => {
     const response = await post('auth-request', fields, true);
     expect(response.status).toBe(403);
-    expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+    expect(larkCliAuth.beginLarkCliLogin).not.toHaveBeenCalled();
   });
 
   it('rejects identity overrides and misspelled permissions', async () => {
     expect((await post('auth-request', { callerOpenId: 'ou_other' })).status).toBe(400);
     expect((await post('auth-request', { scopes: ['im:chat:raed'] })).status).toBe(400);
-    expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+    expect(larkCliAuth.beginLarkCliLogin).not.toHaveBeenCalled();
   });
 
   it('accepts the legacy chat permissions reported by the API', async () => {
     const scopes = ['im:chat', 'im:chat:readonly', 'im:chat:read'];
     expect((await post('auth-request', { scopes })).status).toBe(200);
-    expect(tokens.requestUserAuthorization).toHaveBeenCalledWith(
-      'cli_test', 'test-secret', 'feishu', scopes, 'ou_sender', expect.any(Function), undefined,
-    );
+    expect(larkCliAuth.beginLarkCliLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', scopes);
   });
 
   it.each([
@@ -912,7 +815,7 @@ describe('agent authorization', () => {
     const response = await post();
     expect(response.status).toBe(409);
     expect(await response.json()).toEqual({ ok: false, error: 'lark_user_auth_disabled' });
-    expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+    expect(larkCliAuth.beginLarkCliLogin).not.toHaveBeenCalled();
   });
 
   it('returns default scopes and waits for the device grant when no extra scope is requested', async () => {
@@ -933,18 +836,18 @@ describe('agent authorization', () => {
     expect(body).toMatchObject({ ok: true, delivery: 'dm' });
     expect(body.authUrl).toBeUndefined();
     expect(dm).toHaveBeenCalledWith('cli_test', 'ou_sender', expect.stringContaining(AUTH_URL), 'interactive');
-    expect(tokens.requestUserAuthorization).toHaveBeenCalledOnce();
+    expect(larkCliAuth.beginLarkCliLogin).toHaveBeenCalledOnce();
   });
 
   it('returns a safe error when creating the device grant fails', async () => {
-    vi.mocked(tokens.requestUserAuthorization).mockRejectedValue(new Error('secret-bearing upstream error'));
+    vi.mocked(larkCliAuth.beginLarkCliLogin).mockRejectedValue(new Error('secret-bearing upstream error'));
     const response = await post();
     expect(response.status).toBe(502);
     expect(await response.json()).toEqual({ ok: false, error: 'authorization_request_failed' });
   });
 
   it('returns an actionable authorization-code fallback when hosted device flow is unsupported', async () => {
-    vi.mocked(tokens.requestUserAuthorization).mockRejectedValue(new tokens.HostedDeviceFlowUnsupportedError());
+    vi.mocked(larkCliAuth.beginLarkCliLogin).mockRejectedValue(new tokens.HostedDeviceFlowUnsupportedError());
     const response = await post();
     expect(response.status).toBe(501);
     const body = await response.json();
@@ -954,9 +857,9 @@ describe('agent authorization', () => {
   });
 
   it('rejects a turn change while creating the device grant', async () => {
-    vi.mocked(tokens.requestUserAuthorization).mockImplementation(async () => {
+    vi.mocked(larkCliAuth.beginLarkCliLogin).mockImplementation(async () => {
       session.managedTurnOrigin.turnId = 'om_next';
-      return { authUrl: AUTH_URL, scopes: [], expiresIn: 600, flow: 'device_code' as const, poll };
+      return { authUrl: AUTH_URL, scopes: [], stage: 'user-login' as const };
     });
     const response = await post();
     expect(response.status).toBe(409);
@@ -966,9 +869,10 @@ describe('agent authorization', () => {
   it('rejects a Lark source change while creating the device grant', async () => {
     const source = { 'lark-user': 'local', bytecloud: 'platform' };
     vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
-      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret', larkToolBinding: true,
       triggerUserAuth: { enabled: true, tools: ['lark-cli', 'bytedcli'], credentialSource: source },
     } } as any);
+    bindLarkToolSession();
     vi.mocked(tokens.requestUserAuthorization).mockImplementation(async (...args) => {
       expect(args[5]()).toBe(true);
       source['lark-user'] = 'platform';
@@ -983,6 +887,7 @@ describe('agent authorization', () => {
   it('expires an in-flight hosted authorization when its credential binding changes', async () => {
     const botConfig = {
       larkAppId: 'cli_test', larkAppSecret: '',
+      larkToolBinding: true,
       larkTransport: {
         mode: 'hosted' as const, platformUrl: 'https://platform.example.test',
         credentialRef: '/private/hosted-old.json', hostedBotId: 'hb_test',
@@ -990,6 +895,7 @@ describe('agent authorization', () => {
       triggerUserAuth: { enabled: true, tools: ['lark-cli'] },
     };
     vi.mocked(botRegistry.getBot).mockReturnValue({ config: botConfig } as any);
+    bindLarkToolSession();
     vi.mocked(tokens.requestUserAuthorization).mockImplementation(async (...args) => {
       expect(args[5]()).toBe(true);
       botConfig.larkTransport = { ...botConfig.larkTransport, credentialRef: '/private/hosted-new.json' };
@@ -1039,6 +945,10 @@ describe('agent authorization', () => {
   });
 
   it('tells the agent which scopes the grant left out and that the app version awaits enterprise review', async () => {
+    bindLarkToolSession();
+    vi.mocked(tokens.requestUserAuthorization).mockResolvedValue({
+      authUrl: AUTH_URL, scopes: ['offline_access', 'im:chat:read'], expiresIn: 600, flow: 'device_code' as const, poll,
+    });
     requestId = (await (await post()).json()).requestId;
     const missingScopes = ['docs:document.comment:delete', 'im:feed.flag:read'];
     poll.mockResolvedValue({
@@ -1059,6 +969,10 @@ describe('agent authorization', () => {
   });
 
   it('only lists the missing scopes when the app version state is unknown', async () => {
+    bindLarkToolSession();
+    vi.mocked(tokens.requestUserAuthorization).mockResolvedValue({
+      authUrl: AUTH_URL, scopes: ['offline_access', 'im:chat:read'], expiresIn: 600, flow: 'device_code' as const, poll,
+    });
     requestId = (await (await post()).json()).requestId;
     poll.mockResolvedValue({
       status: 'failed', error: 'authorization_scope_missing', missingScopes: ['im:feed.flag:read'],
@@ -1082,7 +996,7 @@ describe('agent authorization', () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ ok: true, status: 'ready' });
     expect(cliIdentity.refreshSessionIdentity).toHaveBeenCalledWith(expect.any(String), 'auth-session', {
-      tool: 'lark-cli', appId: 'cli_test', userAccessToken: 'test-user-token',
+      tool: 'lark-cli', mode: 'user-home', home: '/homes/ou_sender',
       turnId: 'om_next', openId: 'ou_sender',
     },
     process.platform === 'linux' ? 'proven' : 'single',
@@ -1107,7 +1021,7 @@ describe('agent authorization', () => {
       return { openId: 'ou_sender', type: 'user' };
     });
     expect((await post()).status).toBe(403);
-    expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+    expect(larkCliAuth.beginLarkCliLogin).not.toHaveBeenCalled();
   });
 
   it('reports pending, then refreshes only the requesting turn after authorization', async () => {
@@ -1119,7 +1033,7 @@ describe('agent authorization', () => {
     const ready = await post('auth-status', { requestId });
     expect(await ready.json()).toEqual({ ok: true, status: 'ready' });
     expect(cliIdentity.refreshSessionIdentity).toHaveBeenCalledWith(expect.any(String), 'auth-session', {
-      tool: 'lark-cli', appId: 'cli_test', userAccessToken: 'test-user-token', turnId: 'om_turn',
+      tool: 'lark-cli', mode: 'user-home', home: '/homes/ou_sender', turnId: 'om_turn',
       openId: 'ou_sender',
     },
     process.platform === 'linux' ? 'proven' : 'single',
@@ -1172,7 +1086,7 @@ describe('agent authorization', () => {
     // The originating turn is gone; the daemon keeps polling but must not
     // publish credentials into any stale turn.
     session.managedTurnOrigin = undefined;
-    expect(tokens.requestUserAuthorization.mock.calls[0][5]()).toBe(true);
+    expect(latestGrantValidity()()).toBe(true);
     poll.mockResolvedValue({ status: 'ready', token: 'test-user-token' });
     await vi.waitFor(() => expect(poll).toHaveBeenCalled(), { timeout: 3_000 });
     expect(cliIdentity.refreshSessionIdentity).not.toHaveBeenCalled();
@@ -1181,7 +1095,7 @@ describe('agent authorization', () => {
     const response = await post('auth-status', { requestId, originTurnId: 'om_next' });
     expect(await response.json()).toEqual({ ok: true, status: 'ready' });
     expect(cliIdentity.refreshSessionIdentity).toHaveBeenCalledWith(expect.any(String), 'auth-session', {
-      tool: 'lark-cli', appId: 'cli_test', userAccessToken: 'test-user-token', turnId: 'om_next', openId: 'ou_sender',
+      tool: 'lark-cli', mode: 'user-home', home: '/homes/ou_sender', turnId: 'om_next', openId: 'ou_sender',
     },
     process.platform === 'linux' ? 'proven' : 'single',
   );
@@ -1194,14 +1108,15 @@ describe('agent authorization', () => {
       vi.setSystemTime(Date.now() + 30_000);
       session.managedTurnOrigin.turnId = 'om_next';
       const next = await (await post('auth-request', { originTurnId: 'om_next' })).json();
-      expect(next).toMatchObject({ requestId: first.requestId, delivery: 'inline', expiresIn: 570 });
+      expect(next).toMatchObject({ requestId: first.requestId, delivery: 'inline', expiresIn: 510 });
       expect(next).not.toHaveProperty('authUrl');
-      expect(tokens.requestUserAuthorization).toHaveBeenCalledOnce();
+      expect(larkCliAuth.beginLarkCliLogin).toHaveBeenCalledOnce();
     } finally { vi.useRealTimers(); }
   });
 
   it.each(['close', 'expiry'] as const)('restarts an expired authorization-code card under a fresh tracked request, revoked on %s', async teardown => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    bindLarkToolSession();
     const oldState = 'a'.repeat(64);
     const newState = 'b'.repeat(64);
     const oldPoll = vi.fn(async () => ({ status: 'failed' as const, error: 'expired_token' }));
@@ -1287,6 +1202,7 @@ describe('agent authorization', () => {
 
   it('shares one replacement across concurrent clicks on the same expired card', async () => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    bindLarkToolSession();
     const oldState = 'a'.repeat(64);
     const nextState = 'b'.repeat(64);
     const unusedState = 'c'.repeat(64);
@@ -1340,6 +1256,7 @@ describe('agent authorization', () => {
 
   it('does not install a replacement whose issuance finishes after IPC close', async () => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    bindLarkToolSession();
     const oldState = 'a'.repeat(64);
     const newState = 'b'.repeat(64);
     type Authorization = Awaited<ReturnType<typeof tokens.requestUserAuthorization>>;
@@ -1380,6 +1297,7 @@ describe('agent authorization', () => {
 
   it('rebinding a loopback state re-arms expiry instead of letting the old deadline delete it', async () => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    bindLarkToolSession();
     const oldState = 'a'.repeat(64);
     const newState = 'b'.repeat(64);
     try {
@@ -1406,6 +1324,7 @@ describe('agent authorization', () => {
   });
 
   it('ignores a late failure from the old state poll after rebinding', async () => {
+    bindLarkToolSession();
     const oldState = 'a'.repeat(64);
     const newState = 'b'.repeat(64);
     let finishOld!: (result: { status: 'failed'; error: string }) => void;
@@ -1449,7 +1368,7 @@ describe('agent authorization', () => {
 
   it.each(['closed', 'replaced', 'secret_changed'])('invalidates an issued grant when the session is %s', async change => {
     await post();
-    const isGrantValid = vi.mocked(tokens.requestUserAuthorization).mock.calls[0][5];
+    const isGrantValid = latestGrantValidity();
     if (change === 'closed') session.session.status = 'closed';
     if (change === 'replaced') session = { ...session };
     if (change === 'secret_changed') vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
@@ -1460,7 +1379,7 @@ describe('agent authorization', () => {
 
   it('stops grant completion when the IPC server closes', async () => {
     await post();
-    const isGrantValid = vi.mocked(tokens.requestUserAuthorization).mock.calls[0][5];
+    const isGrantValid = latestGrantValidity();
     await ipc.close();
     expect(isGrantValid()).toBe(false);
     expect(poll).not.toHaveBeenCalled();
@@ -1477,7 +1396,6 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
   const SECRET = 'auth-request-host-secret';
   let ipc: IpcServerHandle;
   let session: any;
-  let poll: ReturnType<typeof vi.fn>;
   let unrelatedProcess: ChildProcess | undefined;
 
   function hostSession(): any {
@@ -1508,9 +1426,6 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
     vi.spyOn(identities, 'getIdentity').mockReturnValue({ openId: 'ou_host', type: 'user', source: 'sender', updatedAt: 0 });
     vi.spyOn(identities, 'resolveVerifiedUserIdentity').mockResolvedValue(undefined);
     poll = vi.fn().mockResolvedValue({ status: 'pending' });
-    vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
-      authUrl: AUTH_URL, scopes: ['offline_access', 'im:chat:read'], expiresIn: 600, flow: 'device_code' as const, poll,
-    });
     vi.spyOn(cliIdentity, 'refreshSessionIdentity').mockReturnValue(true);
     setIpcAuthSecret(SECRET);
     ipc = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
@@ -1539,9 +1454,7 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
     const response = await hostPost('auth-request');
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ ok: true, delivery: 'inline', autoCallback: true });
-    expect(tokens.requestUserAuthorization).toHaveBeenCalledWith(
-      'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_host', expect.any(Function), undefined,
-    );
+    expect(larkCliAuth.beginLarkCliLogin).toHaveBeenCalledExactlyOnceWith('ou_host', ['im:chat:read']);
   });
 
   it('authorizes a delegated human through the managed host process proof', async () => {
@@ -1553,13 +1466,11 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
     const request = await (await hostPost('auth-request')).json();
     expect(request).toMatchObject({ ok: true, delivery: 'inline' });
     expect(request).not.toHaveProperty('authUrl');
-    expect(tokens.requestUserAuthorization).toHaveBeenCalledWith(
-      'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_target_human', expect.any(Function), undefined,
-    );
+    expect(larkCliAuth.beginLarkCliLogin).toHaveBeenCalledExactlyOnceWith('ou_source_human', ['im:chat:read']);
     poll.mockResolvedValue({ status: 'ready', token: 'target-app-grant' });
     expect(await (await hostPost('auth-status', { requestId: request.requestId })).json()).toEqual({ ok: true, status: 'ready' });
     expect(cliIdentity.refreshSessionIdentity).toHaveBeenCalledWith(expect.any(String), 'host-session', {
-      tool: 'lark-cli', appId: 'cli_test', userAccessToken: 'target-app-grant', turnId: 'om_host', openId: 'ou_target_human',
+      tool: 'lark-cli', mode: 'user-home', home: '/homes/ou_source_human', turnId: 'om_host', openId: 'ou_target_human',
     },
     process.platform === 'linux' ? 'proven' : 'single',
   );
@@ -1593,7 +1504,7 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
     const response = await hostPost('auth-request');
     expect(response.status).toBe(403);
     expect(await response.json()).toEqual({ ok: false, error: 'current_actor_unverified' });
-    expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+    expect(larkCliAuth.beginLarkCliLogin).not.toHaveBeenCalled();
   });
 
   it('refuses when the live turn lineage no longer contains the calling process', async () => {
@@ -1602,7 +1513,7 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
     const response = await hostPost('auth-request');
     expect(response.status).toBe(403);
     expect(await response.json()).toEqual({ ok: false, error: 'current_actor_unverified' });
-    expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+    expect(larkCliAuth.beginLarkCliLogin).not.toHaveBeenCalled();
   });
 
   it('refreshes the current turn identity after the host device grant completes', async () => {
@@ -1611,7 +1522,7 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
     const ready = await hostPost('auth-status', { requestId });
     expect(await ready.json()).toEqual({ ok: true, status: 'ready' });
     expect(cliIdentity.refreshSessionIdentity).toHaveBeenCalledWith(expect.any(String), 'host-session', {
-      tool: 'lark-cli', appId: 'cli_test', userAccessToken: 'host-user-token', turnId: 'om_host',
+      tool: 'lark-cli', mode: 'user-home', home: '/homes/ou_host', turnId: 'om_host',
       openId: 'ou_host',
     },
     process.platform === 'linux' ? 'proven' : 'single',
@@ -2582,7 +2493,7 @@ esac
       vi.spyOn(bytedcliAuth, 'describeBytedcliAuth').mockResolvedValue({ state: 'needs-login' });
       vi.spyOn(bytedcliAuth, 'beginBytedcliLogin').mockResolvedValue({ authUrl: 'https://cloud.example/device?code=B1' } as any);
       vi.spyOn(larkCliAuth, 'describeLarkCliAuth').mockReturnValue({ state: 'needs-login' });
-      vi.spyOn(larkCliAuth, 'beginLarkCliLogin').mockResolvedValue({ authUrl: 'https://lark.example/device?code=L1' } as any);
+      vi.mocked(larkCliAuth.beginLarkCliLogin).mockResolvedValue({ authUrl: 'https://lark.example/device?code=L1' } as any);
     });
     afterEach(() => { delete session.managedTurnOrigin.identityTurnId; });
 
@@ -2803,14 +2714,14 @@ describe('internal parent original authorization projection',()=>{
    origin:{appId:'cli_test',userOpenId:'ou_original',sessionId:'origin',turnId:'original-turn',chatId:'original-chat'},purpose:'execute',liveness:'active',expiresAt:Date.now()+60000}));
   try{
    const response=await post();expect(response.status).toBe(200);const body=await response.json();expect(body.ok).toBe(true);
-   expect(tokens.requestUserAuthorization).toHaveBeenCalled();
-   expect(JSON.stringify(vi.mocked(tokens.requestUserAuthorization).mock.calls)).toContain('ou_original');
-   expect(JSON.stringify(vi.mocked(tokens.requestUserAuthorization).mock.calls)).not.toContain('ou_boundowner');
+   expect(larkCliAuth.beginLarkCliLogin).toHaveBeenCalled();
+   expect(JSON.stringify(vi.mocked(larkCliAuth.beginLarkCliLogin).mock.calls)).toContain('ou_original');
+   expect(JSON.stringify(vi.mocked(larkCliAuth.beginLarkCliLogin).mock.calls)).not.toContain('ou_boundowner');
    expect(originalConfig.triggerUserAuth?.enabled).toBe(false);
   }finally{setInternalTaskAuthorityResolver('cli_test',undefined);}
  });
  it('an internal proof missing on auth route refuses before owner/native fallback',async()=>{
   promoteBotOwnerAuth({enabled:false,tools:[]});session.initConfig={internalTaskExecution:true};
-  const response=await post();expect(response.status).toBe(403);expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+  const response=await post();expect(response.status).toBe(403);expect(larkCliAuth.beginLarkCliLogin).not.toHaveBeenCalled();
  });
 });

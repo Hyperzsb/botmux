@@ -9206,6 +9206,9 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
           {capabilities.includes('bytecloud') && !strict ? (
             <p className="bd-section-note">{tr('botDefaults.triggerUserAuthBytedcliNote')}</p>
           ) : null}
+          {capabilities.includes('bytecloud') ? (
+            <p className="bd-section-note" data-action="trigger-user-auth-larkdev-note">{tr('botDefaults.triggerUserAuthLarkdevNote')}</p>
+          ) : null}
           {typeof info?.authorizedCount === 'number' ? (
             <p className="bd-section-note" data-trigger-user-auth-authorized="">
               {tr('botDefaults.triggerUserAuthAuthorized', { count: String(info.authorizedCount) })}

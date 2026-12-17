@@ -27,16 +27,18 @@ import {
 } from '../platform/credential-grant-client.js';
 import { hostedTurnProvenance } from './hosted-turn-provenance.js';
 import { resolveUnionIdFromOpenId } from '../im/lark/client.js';
+import { recordIdentity } from '../im/lark/identity-cache.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
+import { BYTECLOUD_USER_JWT_ENV_BY_SITE, type ByteCloudUserSite } from '../utils/bytecloud-sites.js';
 import { logger } from '../utils/logger.js';
 import { recordPerson, personOf } from '../services/person-directory.js';
 import { revokeLegacyCredentialsBeforePersonRecord } from './person-legacy-revocation.js';
 import type { BotConfig } from '../bot-registry.js';
 import type { TriggerUserAuthTool } from '../services/trigger-user-auth.js';
-import type { LarkCliIdentity, BytedCliIdentity, BytedcliRegion } from './cli-identity.js';
+import type { LarkCliIdentity, BytedCliIdentity, BytedcliRegion, LarkdevIdentity } from './cli-identity.js';
 
 export type PlatformIdentityResolution =
-  | { state: 'granted'; identity: LarkCliIdentity | BytedCliIdentity; expiresAt: number; unionId: string; bindingKey: string; grantedScopes?:string[] }
+  | { state: 'granted'; identity: LarkCliIdentity | BytedCliIdentity | LarkdevIdentity; expiresAt: number; unionId: string; bindingKey: string; grantedScopes?:string[] }
   /** This machine is not bound to a platform; nothing was asked. */
   | { state: 'unbound' }
   /** The platform knows the person but has no usable credential for this tool
@@ -159,6 +161,12 @@ export function noteInboundSenderUnionId(larkAppId: string, data: unknown): void
   const sender = (data as { sender?: { sender_type?: unknown; sender_id?: { open_id?: unknown; union_id?: unknown } } } | null)?.sender;
   if (!sender || sender.sender_type !== 'user') return;
   noteSenderUnionId(larkAppId, sender.sender_id?.open_id, sender.sender_id?.union_id);
+  const openId = sender.sender_id?.open_id;
+  const unionId = sender.sender_id?.union_id;
+  if (typeof openId === 'string' && OPEN_ID_RE.test(openId)) {
+    recordIdentity(larkAppId, { openId, type: 'user', source: 'sender', interactedAt: Date.now(),
+      ...(typeof unionId === 'string' && unionId.startsWith('on_') && UNION_ID_RE.test(unionId) ? { unionId } : {}) });
+  }
 }
 
 /** Same as {@link noteInboundSenderUnionId} for a pair the daemon already holds
@@ -240,7 +248,7 @@ function toIdentity(
   grant: Pick<CredentialGrant, 'variables' | 'cloudJwtRegions' | 'cloudJwtRegionStates'>,
   now: number,
   credentialsUrl?: string,
-): LarkCliIdentity | BytedCliIdentity | null {
+): LarkCliIdentity | BytedCliIdentity | LarkdevIdentity | null {
   const { variables } = grant;
   const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
   if (tool === 'lark-cli') {
@@ -248,6 +256,14 @@ function toIdentity(
     const userAccessToken = variables.LARKSUITE_CLI_USER_ACCESS_TOKEN;
     if (!nonEmpty(appId) || !nonEmpty(userAccessToken)) return null;
     return { tool, appId, userAccessToken };
+  }
+  if (tool === 'larkdev') {
+    const cloudJwts: LarkdevIdentity['cloudJwts'] = {};
+    for (const site of Object.keys(BYTECLOUD_USER_JWT_ENV_BY_SITE) as ByteCloudUserSite[]) {
+      const jwt = variables[BYTECLOUD_USER_JWT_ENV_BY_SITE[site]];
+      if (nonEmpty(jwt)) cloudJwts[site] = jwt;
+    }
+    return Object.keys(cloudJwts).length ? { tool, cloudJwts } : null;
   }
   const cloudJwt = variables.BYTEDCLI_USER_CLOUD_JWT;
   if (!nonEmpty(cloudJwt)) return null;

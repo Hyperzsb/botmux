@@ -218,7 +218,7 @@ export async function resolveDetachedScheduledExecutionIdentity(input: {
           const safeConfig = strict() ? {...ctx.botConfig,triggerUserAuth:{...ctx.botConfig.triggerUserAuth,
             enabled:true,tools:['lark-cli' as const],capabilities:['lark-user' as const]}} : ctx.botConfig;
           if(input.tool!=='lark-cli' && strict())return;
-          const outcomes = await publishTurnCliIdentity({ currentPolicy: () => getBot(ctx.larkAppId).config.triggerUserAuth, botConfig: safeConfig, sessionDataDir: input.sessionDataDir,
+          const outcomes = await publishTurnCliIdentity({ currentPolicy: () => getBot(ctx.larkAppId).config.triggerUserAuth, botConfig: safeConfig, sessionSandbox: ctx.session.sandbox, sessionDataDir: input.sessionDataDir,
             sessionId: input.sessionId, senderOpenId: ctx.job.openId,
             locale: localeForBot(ctx.larkAppId), turnId, storageModel: 'proven' });
           clearRestoredLapses({ appId: ctx.larkAppId, taskId: ctx.taskId, openId: ctx.job.openId, outcomes });

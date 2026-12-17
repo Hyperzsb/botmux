@@ -211,7 +211,7 @@ describe('wrapper rendering model (review gate: no resolver argv on legacy paths
     expect(text).toContain('.data"');
   });
 
-  it('renders the runner argv and eval block for the proven model', () => {
+  it.skipIf(process.platform !== 'linux')('renders the runner argv and eval block for the proven model', () => {
     const text = install('proven', { appId: 'cli_app', ipcPort: 12345 });
     expect(text).toContain('cli-identity-runner');
     expect(text).toContain('--ipc-port');
@@ -267,7 +267,7 @@ describe.each([
         env, encoding: 'utf8', timeout: 5_000,
       });
       const publish = (token: string, turnId: string) => {
-        writeSessionIdentity(dataDir, 'botmux-session', { tool: 'bytedcli', cloudJwt: token, turnId });
+        writeSessionIdentity(dataDir, 'botmux-session', { tool: 'bytedcli', cloudJwt: token, turnId }, 'single');
         publishActiveTurn(dataDir, 'botmux-session', turnId);
       };
       publish('test-alice', 'turn-a');

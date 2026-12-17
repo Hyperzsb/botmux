@@ -30,10 +30,11 @@
  * itself, so whatever later appears beneath it on the host stays hidden.
  */
 import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from 'node:fs';
-import { join, dirname, basename, resolve } from 'node:path';
+import { join, dirname, basename, resolve, sep } from 'node:path';
 import { homedir as osHomedir } from 'node:os';
 import { hostBytedcliCredentialMask, hostBytedcliNativeCarvesForDenyPaths, resolveLarkCliLinuxStoreDir, type HostBytedcliMaskOptions } from '../cli/fs-policy.js';
 import { BACKGROUND_JOBS_HOME_ROOT, MEEGO_HOME_ROOT } from '../../services/bytedcli-home.js';
+import { hasSessionTmpRootMarker } from '../../core/session-temp-config.js';
 
 export interface ScratchSecretInput {
   /** All botmux authority homes (~/.botmux + custom BOTMUX_HOME variants). */
@@ -52,6 +53,9 @@ export interface ScratchSecretInput {
    *  <sid>.<tool>.env/.bin/.turn files are returned as read-only carve paths
    *  (the governed CLI + `botmux send` need them). */
   sessionId?: string;
+  /** Current session's private scratch tree (its TMPDIR). It is the only
+   *  writable carve under the otherwise sealed shared session-temp parent. */
+  sessionScratchDir?: string;
   /** When triggerUserAuth governs bytecloud and/or meego, mask host owner's
    *  bytedcli credential stores (e.g. `~/.local/share/bytedcli/data`). */
   maskHostBytedcliCredentials?: boolean | HostBytedcliMaskOptions;
@@ -68,6 +72,9 @@ export interface ScratchSecrets {
   /** Native bytedcli paths re-opened from the merged COW view (NOT host-ro),
    *  preserving scratch's isolated-write semantics below a data-root mask. */
   nativeReadWriteCarvePaths?: string[];
+  /** This session's own scratch tree, re-opened READ+WRITE inside the
+   *  otherwise sealed shared session-temp parent. */
+  writableCarvePaths: string[];
 }
 
 // Trigger-user CLI identity lives in ONE per-session directory
@@ -79,7 +86,7 @@ export interface ScratchSecrets {
 //      files in place, and a directory bind resolves names live so a persistent
 //      tmux pane reads the refreshed identity each turn.
 const CLI_IDENTITY_DIR = 'cli-identity';
-const PER_PERSON_SECRET_DIRS = ['vc-meeting-daemon-auth', 'bytedcli-home', 'oauth-pending', 'oauth-claims', '.dashboard-secret.dispatch-launch-keys', 'session-turns'];
+const PER_PERSON_SECRET_DIRS = ['vc-meeting-daemon-auth', 'bytedcli-home', 'lark-cli-home', 'oauth-pending', 'oauth-claims', '.dashboard-secret.dispatch-launch-keys', 'session-turns'];
 function sessionIdentityDirName(sessionId: string): string {
   return `${sessionId}.bin`;
 }
@@ -110,6 +117,7 @@ export function enumerateScratchSecretPaths(input: ScratchSecretInput): ScratchS
   out.add(MEEGO_HOME_ROOT);
   const readOnlyCarve = new Set<string>();
   const nativeReadWriteCarve = new Set<string>();
+  const writableCarve = new Set<string>();
   const homeDir = input.homeDir || osHomedir();
   // Bind numeric revocation metadata from the live host read-only, so a COW
   // snapshot or another daemon cannot retain or rewrite an earlier epoch.
@@ -181,6 +189,40 @@ export function enumerateScratchSecretPaths(input: ScratchSecretInput): ScratchS
       throw error;
     }
   };
+
+  // Session-local lark-cli HOME snapshots live below one shared cache parent.
+  // Scratch mounts the REAL tree for reads, so seal the whole parent (the
+  // default cache root and any configured sessionTmpRoot) and re-open only
+  // this session's own scratch tree. Independent of triggerUserAuth: a
+  // non-participating session must not read a sibling's snapshot created by a
+  // participating bot.
+  const defaultSessionTempRoot = resolve(homeDir, '.cache', 'botmux', 'session-tmp');
+  const addSessionTempRoot = (root: string | undefined): void => {
+    if (!root) return;
+    const resolved = resolve(root);
+    if (resolved === dirname(resolved) || resolved === resolve(homeDir)) return;
+    if (resolved !== defaultSessionTempRoot && !hasSessionTmpRootMarker(resolved)) return;
+    if (isDir(resolved)) out.add(resolved);
+  };
+  addSessionTempRoot(defaultSessionTempRoot);
+  if (input.sessionScratchDir) {
+    const ownScratch = resolve(input.sessionScratchDir);
+    let realOwnScratch = ownScratch;
+    try { realOwnScratch = realpathSync(ownScratch); } catch { /* keep lexical */ }
+    // Merged layout: <cacheRoot>/<profile8>/<key16>; a short /tmp alias
+    // resolves to the same backing path through realpath.
+    const derivedRoot = dirname(dirname(realOwnScratch));
+    const rootAllowed = resolve(derivedRoot) === defaultSessionTempRoot
+      || hasSessionTmpRootMarker(derivedRoot);
+    if (rootAllowed && isDir(derivedRoot)) {
+      out.add(resolve(derivedRoot));
+      if (isDir(realOwnScratch)) writableCarve.add(realOwnScratch);
+    } else if (ownScratch.startsWith(`${defaultSessionTempRoot}${sep}`) && isDir(ownScratch)) {
+      // Flat layout directly under the default root.
+      if (isDir(defaultSessionTempRoot)) out.add(defaultSessionTempRoot);
+      writableCarve.add(ownScratch);
+    }
+  }
 
   for (const home of input.botmuxHomes) {
     let entries: string[];
@@ -297,6 +339,19 @@ export function enumerateScratchSecretPaths(input: ScratchSecretInput): ScratchS
     }
   }
 
+  // larkdev's ByteCloud SDK keeps refresh/login state here. A governed wrapper
+  // always overrides LARKDEV_AUTH_DIR with an empty per-invocation directory,
+  // but scratch exposes the host tree for reads; mask both the default and an
+  // operator-configured auth root so the agent cannot bypass the wrapper by
+  // reading or invoking against the machine login directly.
+  const larkdevAuthPaths = new Set<string>([join(homeDir, '.larkdev', 'auth')]);
+  const configuredLarkdevAuth = process.env.LARKDEV_AUTH_DIR?.trim();
+  if (configuredLarkdevAuth?.startsWith('/')) {
+    const resolved = resolve(configuredLarkdevAuth);
+    if (resolved !== dirname(resolved)) larkdevAuthPaths.add(resolved);
+  }
+  for (const p of larkdevAuthPaths) addCredentialMask(p);
+
   // Host bytedcli / ByteCloud / Meego credential stores. A ByteCloud data-root
   // mask covers dynamic JWT names; only exact native-Meego paths may be carved
   // back out. Meego-only governance masks files/directories individually so
@@ -322,6 +377,7 @@ export function enumerateScratchSecretPaths(input: ScratchSecretInput): ScratchS
   return {
     denyPaths: [...out],
     readOnlyCarvePaths: [...readOnlyCarve],
+    writableCarvePaths: [...writableCarve],
     ...(nativeReadWriteCarve.size ? { nativeReadWriteCarvePaths: [...nativeReadWriteCarve] } : {}),
   };
 }

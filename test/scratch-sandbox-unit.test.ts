@@ -4,6 +4,7 @@ import {
   remapIntoMerged,
   attachScratchSession,
   canonicalAllowMissing,
+  compileScratchWritableCarveArgs,
 } from '../src/adapters/backend/scratch-sandbox.js';
 import {
   scratchViewPath,
@@ -263,7 +264,73 @@ try {
   });
 });
 
+describe('compileScratchWritableCarveArgs', () => {
+  it('compiles a trusted session as a later-wins writable carve below the shared root', () => {
+    const shared = '/home/u/.cache/botmux/session-tmp';
+    const own = `${shared}/profile/session-own`;
+    const sibling = `${shared}/profile/session-sibling`;
+    const args = compileScratchWritableCarveArgs([shared], [own]);
+    expect(args).toEqual([
+      '--bind', own, own,
+    ]);
+    expect(args).not.toContain(sibling);
+    expect(compileScratchWritableCarveArgs([shared], ['/home/u/unrelated'])).toEqual([]);
+  });
+});
+
 describe('prepareScratchSandbox native COW carves', () => {
+  it.skipIf(!diskScratchInPrivateNs)('seals sibling session-tmp reads while keeping this session writable on the host', () => {
+    const root = realpathSync(mkdtempSync('/tmp/scratch-carve-'));
+    try {
+      const run = runInPrivateMountNs(`
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { prepareScratchSandbox } from './src/adapters/backend/scratch-sandbox.js';
+const root = ${JSON.stringify(root)};
+const shared = join(root, 'home', '.cache', 'botmux', 'session-tmp');
+const own = join(shared, 'profile', 'session-own');
+const sibling = join(shared, 'profile', 'session-sibling');
+mkdirSync(own, { recursive: true });
+mkdirSync(sibling, { recursive: true });
+writeFileSync(join(own, 'own.txt'), 'OWN_TOKEN');
+writeFileSync(join(sibling, 'sibling.txt'), 'SIBLING_TOKEN');
+const script = [
+  'cat "$1"',
+  'printf written > "$2"',
+  'cat "$3" 2>/dev/null || echo SIBLING_HIDDEN',
+  'printf tamper > "$4" 2>/dev/null || echo SIBLING_RO',
+].join('; ');
+const plan = prepareScratchSandbox({ sessionId: 'scratch-writable-carve', dataDir: join(root, 'data'),
+  storage: 'disk', chdir: root, home: join(root, 'home'), cliBin: '/bin/sh',
+  cliArgs: ['-c', script, 'sh', join(own, 'own.txt'), join(own, 'new.txt'),
+    join(sibling, 'sibling.txt'), join(sibling, 'tampered')],
+  denyPaths: [shared], writableCarvePaths: [own] });
+if (!plan) throw new Error('scratch preparation failed');
+try {
+  const child = spawnSync(plan.bin, plan.args, {
+    env: { ...process.env, ...plan.env }, encoding: 'utf8', timeout: 20_000 });
+  console.log(JSON.stringify({ status: child.status, output: child.stdout,
+    stderr: child.stderr, hostOwnWritten: existsSync(join(own, 'new.txt')),
+    hostSiblingTampered: existsSync(join(sibling, 'tampered')) }));
+} finally { plan.cleanup(); }
+`);
+      const result = lastJsonLine<{
+        status: number | null; output: string; stderr: string;
+        hostOwnWritten: boolean; hostSiblingTampered: boolean;
+      }>(run);
+      expect(run.status, run.stderr).toBe(0);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.output).toContain('OWN_TOKEN');
+      expect(result.output).toContain('written');
+      expect(result.output).toContain('SIBLING_HIDDEN');
+      expect(result.output).toContain('SIBLING_RO');
+      expect(result.output).not.toContain('SIBLING_TOKEN');
+      expect(result.hostOwnWritten).toBe(true);
+      expect(result.hostSiblingTampered).toBe(false);
+    } finally { rmSandboxScratch(root); }
+  });
+
   it.skipIf(!diskScratchInPrivateNs)('writes native files through merged COW while sibling secrets stay masked', () => {
     const root = realpathSync(mkdtempSync('/tmp/scratch-native-cow-'));
     try {

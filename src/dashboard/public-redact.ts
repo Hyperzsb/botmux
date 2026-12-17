@@ -153,6 +153,7 @@ export function redactSchedulesForPublic(schedules: unknown[]): unknown[] {
     const {
       prompt: _prompt,
       workingDir: _workingDir,
+      runAsUser: _runAsUser,
       // Who a task runs as is personal data. Rows never carry it; strip it from
       // event patches too in case a write path ever includes it.
       ownerOpenId: _ownerOpenId,

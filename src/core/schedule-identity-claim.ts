@@ -56,7 +56,7 @@ const AUTHORIZATION_REV = /^[A-Za-z0-9_-]{43}$/;
 export type HostedScheduleRegistrationOutcome = 'registered' | 'not_required' | 'failed';
 
 export type ScheduledRunIdentity =
-  | { ok: true; openId: string; unionId: string; source: 'claim' | 'creator' }
+  | { ok: true; openId: string; unionId: string; source: 'automation' | 'claim' | 'creator' }
   | { ok: false; reason: ScheduleIdentityGapReason; lapsedOpenId?: string };
 
 /**
@@ -104,7 +104,7 @@ export async function backfillOwnerUnionId(input: {
   record(taskId: string, appId: string, openId: string, unionId: string): ScheduledTask | undefined;
 }): Promise<ScheduledTask> {
   const { task, larkAppId } = input;
-  if (!task.ownerOpenId || task.ownerUnionId || parseScheduleRunAsClaim(task.runAsClaim)) return task;
+  if (!task.ownerOpenId || task.ownerUnionId || parseScheduleRunAsClaim(task.runAsClaim) || task.runAsUser) return task;
   if (task.creatorLarkAppId !== larkAppId) return task;
   const unionId = await input.lookupUnionId(larkAppId, task.ownerOpenId);
   if (!unionId) return task;
@@ -409,7 +409,7 @@ export function createScheduleIdentityClaims(deps: ScheduleIdentityClaimDeps) {
   }): Promise<void> {
     const { appId, task, turnId, identity } = input;
     const stale = (record: ScheduleClaimCardRecord | undefined): record is ScheduleClaimCardRecord =>
-      record?.status === 'pending' || (record?.status === 'claimed' && identity.source === 'creator');
+      record?.status === 'pending' || (record?.status === 'claimed' && identity.source !== 'claim');
     if (!stale(deps.getCard(appId, task.id))) return;
     return serialized(`${appId}:${task.id}`, async () => {
       const record = deps.getCard(appId, task.id);

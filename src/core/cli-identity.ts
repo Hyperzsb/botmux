@@ -40,6 +40,7 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
+import { BYTECLOUD_USER_JWT_ENV_BY_SITE, type ByteCloudUserSite } from '../utils/bytecloud-sites.js';
 import type { BytedcliGrantRegion, BytedcliPublishedRegionState, BytedcliPublishedRegionStates } from '../platform/bytedcli-grant-regions.js';
 import { clearLarkToolDelegations } from './lark-tool-delegation.js';
 import { GIT_CONFIG_PAIR_ENV_KEY, isCliIdentityPath, ONCALL_BYTEDCLI_TRACE_BIN_ENV } from '../utils/child-env.js';
@@ -624,6 +625,9 @@ export const IDENTITY_ENV_KEYS: Record<IdentityTool, readonly string[]> = {
   // CODEBASE_CLI_USER_JWT. All three are injected, and the exec runs under the
   // person's scratch HOME so no machine config file can supply another one.
   bitscli: ['AIME_USER_CLOUD_JWT', 'CLOUD_JWT', 'CODEBASE_CLI_USER_JWT', 'BYTEDCLI_USER_CLOUD_JWT'],
+  // larkdev's ByteCloud SDK selects a site-specific JWT before consulting its
+  // on-disk auth directory. BOE aliases CN, so no separate BOE value exists.
+  larkdev: [...Object.values(BYTECLOUD_USER_JWT_ENV_BY_SITE), 'BYTECLOUD_AUTH_AS'],
 };
 
 /** Extra command names a tool's wrapper is also installed under (same package, second bin). */
@@ -721,6 +725,13 @@ export interface BytedCliIdentity extends TurnBound {
   meegoOnly?: true;
 }
 
+export interface LarkdevIdentity extends TurnBound {
+  openId?: string;
+  tool: 'larkdev';
+  /** Site keys use bytedcli spelling; BOE intentionally reuses `cn`. */
+  cloudJwts: Partial<Record<ByteCloudUserSite, string>>;
+}
+
 /**
  * Run as the bot, explicitly.
  *
@@ -781,7 +792,7 @@ export interface BitscliIdentity extends TurnBound {
   openId?: string;
 }
 
-export type CliIdentity = LarkCliIdentity | LarkCliHomeIdentity | BytedCliIdentity | CodebaseCliIdentity | BitscliIdentity | BotIdentity | DeniedIdentity;
+export type CliIdentity = LarkCliIdentity | LarkCliHomeIdentity | BytedCliIdentity | CodebaseCliIdentity | BitscliIdentity | LarkdevIdentity | BotIdentity | DeniedIdentity;
 
 /** Exit code for a command refused for want of authorization. Distinct from the
  *  tool's own failures so callers can tell "not allowed" from "did not work".
@@ -1123,6 +1134,14 @@ export function renderIdentityEnv(identity: CliIdentity): string {
     if (identity.codeJwt) pairs.push(['CODEBASE_CLI_USER_JWT', identity.codeJwt]);
     if (identity.webhookUsername) pairs.push(['USER', identity.webhookUsername], ['USERNAME', identity.webhookUsername]);
     if (identity.home) pairs.push([HOME_VAR, identity.home]);
+  } else if (identity.tool === 'larkdev') {
+    pairs.push([MODE_VAR, 'larkdev-user'], ['BYTECLOUD_AUTH_AS', 'user']);
+    for (const [site, key] of Object.entries(BYTECLOUD_USER_JWT_ENV_BY_SITE) as Array<
+      [ByteCloudUserSite, typeof BYTECLOUD_USER_JWT_ENV_BY_SITE[ByteCloudUserSite]]
+    >) {
+      const jwt = identity.cloudJwts?.[site];
+      if (jwt) pairs.push([key, jwt]);
+    }
   } else {
     pairs.push([MODE_VAR, 'user']);
     if (identity.cloudJwt) pairs.push(['BYTEDCLI_USER_CLOUD_JWT', identity.cloudJwt]);
@@ -1598,6 +1617,91 @@ const IDENTITY_WRAPPER_MARKER = '# botmux trigger-user identity wrapper — gene
 const ALL_IDENTITY_TOOLS = Object.keys(IDENTITY_ENV_KEYS) as IdentityTool[];
 
 /**
+ * Identity-bearing variables that a governed wrapper must clear before it
+ * sources the current turn file. The parent agent can carry per-bot env added
+ * after daemon boot scrubbing, and both lark-cli and ByteCloud prefer env over
+ * their isolated on-disk state. An absent key in this turn must therefore mean
+ * absent, not "reuse whatever the parent happened to export".
+ *
+ * BYTEDCLI_CLOUD_SITE is deliberately NOT cleared here: bytedcli reads it as
+ * the session-wide site selector, and upstream regional selection tests drive
+ * that behavior through the inherited value.
+ */
+const WRAPPER_IDENTITY_OVERRIDE_ENV_KEYS = [
+  ...new Set(Object.values(IDENTITY_ENV_KEYS).flat()),
+  // Pre-fix bytedcli values carry only one region. Scrub them so a stale
+  // parent/session cannot override the site-specific identity below or become
+  // an accidental fallback source.
+  'BYTEDCLI_USER_CLOUD_JWT',
+  'BYTEDCLI_USER_CODE_JWT',
+  'BYTEDCLI_USER_CB_OAUTH_AT',
+  'BYTEDCLI_PROFILE',
+  'BYTEDCLI_CODEBASE_APP_ID',
+  'BYTEDCLI_CODEBASE_APP_SECRET',
+  'BYTEDCLI_AUTH_SITE',
+  'BYTEDCLI_AI_AUTH_APP_KEY',
+  'BYTEDCLI_AI_AUTH_SUBJECT',
+  'BYTEDCLI_BYTECLOUD_AUTH_FALLBACK',
+  'BYTEDCLI_OCEANUS_AUTH',
+  'BYTEDCLI_USE_ZTI_JWT',
+  'LARKSUITE_CLI_CONFIG_DIR',
+  'LARKSUITE_CLI_DATA_DIR',
+  'LARKSUITE_CLI_TENANT_ACCESS_TOKEN',
+  'LARKSUITE_CLI_TENANT_ACCESS_TOKEN_SOURCE',
+  'LARKSUITE_CLI_TOKEN_ONLY__',
+  'LARKSUITE_CLI_PROFILE',
+  'LARKSUITE_CLI_DEFAULT_AS',
+  'FEISHU_USER_ACCESS_TOKEN',
+  'LARKDEV_AUTH_DIR',
+  // The ByteCloud SDK treats this marker as an environment-managed ByteClaw
+  // identity even when LARKDEV_AUTH_DIR is empty. It must not bypass the
+  // current sender's injected JWTs (or supply a missing regional JWT).
+  'AIPAAS_BYTECLAW',
+  'BYTECLOUD_CLI_API_JWT_TOKEN',
+  'BYTECLOUD_CLI_JWT_TOKEN',
+  'AIME_USER_CLOUD_JWT',
+  'AIME_USER_CODE_JWT',
+  'AIME_WORKSPACE_PATH',
+  'AIME_CURRENT_USER',
+  'BYTECLOUD_AUTH_ACCESS_KEY_ID',
+  'BYTECLOUD_AUTH_SECRET_ACCESS_KEY',
+  'BYTECLOUD_ACCESS_KEY_ID',
+  'BYTECLOUD_SECRET_ACCESS_KEY',
+] as const;
+
+/**
+ * Shell fragment that removes ambient credentials by family rather than by a
+ * hard-coded list. The installed bytedcli is a toolbox: besides ByteCloud it
+ * accepts domain-specific tokens, cookies, passwords and AK/SK pairs. A new
+ * site or subcommand credential must fail closed until Botmux deliberately
+ * publishes a current-turn value for it.
+ *
+ * Use POSIX `command -p` so an agent-controlled PATH cannot replace `env` or
+ * `sed` with a helper that observes the turn JWT or skips the scrub.
+ */
+const DYNAMIC_BYTECLOUD_IDENTITY_SCRUB = [
+  '__botmux_identity_env="$(command -p env)" || {',
+  `  printf '%s\\n' 'botmux: ByteCloud 身份环境清理工具缺失，命令未执行。' >&2`,
+  `  exit ${IDENTITY_DENIED_EXIT_CODE}`,
+  '}',
+  '__botmux_identity_keys="$(printf \'%s\\n\' "$__botmux_identity_env" | command -p sed -n \\',
+  "  -e 's/^\\([A-Z0-9_]*TOKEN[A-Z0-9_]*\\)=.*/\\1/p' \\",
+  "  -e 's/^\\([A-Z0-9_]*JWT[A-Z0-9_]*\\)=.*/\\1/p' \\",
+  "  -e 's/^\\([A-Z0-9_]*COOKIE[A-Z0-9_]*\\)=.*/\\1/p' \\",
+  "  -e 's/^\\([A-Z0-9_]*PASSWORD[A-Z0-9_]*\\)=.*/\\1/p' \\",
+  "  -e 's/^\\([A-Z0-9_]*SECRET[A-Z0-9_]*\\)=.*/\\1/p' \\",
+  "  -e 's/^\\([A-Z0-9_]*ACCESS_KEY[A-Z0-9_]*\\)=.*/\\1/p' \\",
+  "  -e 's/^\\([A-Z0-9_]*AUTHORIZATION[A-Z0-9_]*\\)=.*/\\1/p')\" || {",
+  `  printf '%s\\n' 'botmux: ByteCloud 身份环境清理失败，命令未执行。' >&2`,
+  `  exit ${IDENTITY_DENIED_EXIT_CODE}`,
+  '}',
+  'for __botmux_identity_key in $__botmux_identity_keys; do',
+  '  unset "$__botmux_identity_key"',
+  'done',
+  'unset __botmux_identity_env __botmux_identity_key __botmux_identity_keys',
+] as const;
+
+/**
  * The wrapper script for one tool.
  *
  * Design constraints, each learned the hard way elsewhere in this codebase:
@@ -1680,7 +1784,7 @@ const BYTECLOUD_CLEAN_RUN_FN: readonly string[] = [
   '__botmux_run_clean() {',
   '  export HOME="$1" XDG_CONFIG_HOME="$1/.config" XDG_DATA_HOME="$1/.local/share" XDG_CACHE_HOME="$1/.cache" XDG_STATE_HOME="$1/.local/state"',
   '  __bc_keep=" HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME PATH LANG LC_ALL LC_CTYPE LC_MESSAGES LC_COLLATE LC_NUMERIC LC_TIME LC_MONETARY TERM TZ TMPDIR COLUMNS LINES USER USERNAME NO_COLOR FORCE_COLOR http_proxy https_proxy no_proxy all_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY NODE_EXTRA_CA_CERTS SSL_CERT_FILE SSL_CERT_DIR $2 "; __bc_mode=$3; shift 3',
-  `  for __bc_v in $(env | sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p'); do`,
+  `  for __bc_v in $(command -p env | command -p sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p'); do`,
   '    case "$__bc_keep" in *" $__bc_v "*) ;; *) command unset "$__bc_v" 2>/dev/null ;; esac',
   '  done',
   '  if [ "$__bc_mode" = exec ]; then exec "$@"; fi',
@@ -1954,6 +2058,44 @@ export function renderIdentityWrapper(
   const demandArgs = requestsBytedcliGrant ? ' ${1:+--region} ${1:+"$1"} ${2:+--codebase}' : '';
   const resolveInitial = requestsBytedcliGrant ? '__botmux_resolve "$__botmux_requested_region" "$__botmux_codebase"' : '__botmux_resolve';
   const webhookCodebaseArg = isBytecloudFamily ? ' ${__botmux_needs_codebase:+--codebase-jwt}' : '';
+  const dynamicByteCloudScrub = tool === 'lark-cli' ? [] : DYNAMIC_BYTECLOUD_IDENTITY_SCRUB;
+  const larkdevSiteGuard = tool === 'larkdev'
+    ? [
+        '    __botmux_site=cn',
+        '    __botmux_site_next=',
+        '    for __botmux_site_arg in "$@"; do',
+        '      if [ -n "$__botmux_site_next" ]; then',
+        '        __botmux_site="$__botmux_site_arg"',
+        '        __botmux_site_next=',
+        '        continue',
+        '      fi',
+        '      case "$__botmux_site_arg" in',
+        '        --control-plane|--plane) __botmux_site_next=1 ;;',
+        '        --control-plane=*|--plane=*) __botmux_site="${__botmux_site_arg#*=}" ;;',
+        '      esac',
+        '    done',
+        '    if [ -n "$__botmux_site_next" ]; then',
+        `      printf '%s\\n' 'botmux: larkdev 的 control plane 参数缺少值，命令未执行。' >&2`,
+        `      exit ${IDENTITY_DENIED_EXIT_CODE}`,
+        '    fi',
+        '    case "$__botmux_site" in',
+        '      cn|CN|boe|BOE) __botmux_site=cn; __botmux_site_jwt="$BYTECLOUD_CLI_API_JWT_TOKEN_CN" ;;',
+        '      i18n|I18N|i18n-bd|I18N_BD) __botmux_site=i18n-bd; __botmux_site_jwt="$BYTECLOUD_CLI_API_JWT_TOKEN_I18N_BD" ;;',
+        '      i18n-tt|I18N_TT) __botmux_site=i18n-tt; __botmux_site_jwt="$BYTECLOUD_CLI_API_JWT_TOKEN_I18N_TT" ;;',
+        '      eu-ttp|EU_TTP) __botmux_site=eu-ttp; __botmux_site_jwt="$BYTECLOUD_CLI_API_JWT_TOKEN_EU_TTP" ;;',
+        '      us-ttp|US_TTP) __botmux_site=us-ttp; __botmux_site_jwt="$BYTECLOUD_CLI_API_JWT_TOKEN_US_TTP" ;;',
+        '      *)',
+        `        printf '%s\\n' "botmux: 不支持为 larkdev control plane $__botmux_site 注入按人身份；命令未执行。支持：CN|BOE|I18N_BD|I18N_TT|EU_TTP|US_TTP。" >&2`,
+        `        exit ${IDENTITY_DENIED_EXIT_CODE}`,
+        '        ;;',
+        '    esac',
+        '    if [ -z "$__botmux_site_jwt" ]; then',
+        `      printf '%s\\n' "botmux: 当前消息发起人没有站点 $__botmux_site 的 ByteCloud 凭证，larkdev 命令未执行。请发送 /login bytedcli $__botmux_site 完成授权后重试。" >&2`,
+        `      exit ${IDENTITY_DENIED_EXIT_CODE}`,
+        '    fi',
+        '    unset __botmux_site_arg __botmux_site_next __botmux_site_jwt __botmux_site',
+      ]
+    : [];
   const resolveBlock = model === 'proven' ? [
     // The runner proves this process tree over the daemon loopback channel and
     // prints the identity env ASSIGNMENTS, never a path. eval consumes that
@@ -1967,7 +2109,7 @@ export function renderIdentityWrapper(
     // Defense in depth: the served body must name the mode we know how to
     // dispatch. The daemon already whitelists these keys, but a wrapper must
     // not eval a body that hands it an unrecognized mode either.
-    `case "$BOTMUX_IDENTITY_MODE" in user|bot|user-home|turn-mismatch|denied) ;; *) return ${IDENTITY_DENIED_EXIT_CODE} ;; esac`,
+    `case "$BOTMUX_IDENTITY_MODE" in user|bot|user-home|larkdev-user|turn-mismatch|denied) ;; *) return ${IDENTITY_DENIED_EXIT_CODE} ;; esac`,
     'unset __botmux_cred_body',
   ] : [
     // The file-based wrapper never asks the daemon, so it cannot run a call as another speaker.
@@ -1991,7 +2133,7 @@ export function renderIdentityWrapper(
     ] : []),
     // Every identified personal file must carry a readable live revocation
     // stamp. Pre-upgrade snapshots are refreshed by the next personal turn.
-    `case "$${MODE_VAR}" in user|user-home)`,
+    `case "$${MODE_VAR}" in user|user-home|larkdev-user)`,
     `  if [ -n "$${OPEN_ID_VAR}" ]; then`,
     '    __botmux_epoch_current "$BOTMUX_IDENTITY_AUTH_EPOCH_PATH" "$BOTMUX_IDENTITY_AUTH_EPOCH" || return 77',
     '    if [ -n "$BOTMUX_IDENTITY_PERSON_EPOCH_PATH" ]; then',
@@ -2064,6 +2206,8 @@ export function renderIdentityWrapper(
     `  ${OPEN_ID_VAR}=`,
     ...SNAPSHOT_EPOCH_KEYS.map(key => `  ${key}=`),
     `  ${UNATTENDED_VAR}=`,
+    `  unset ${WRAPPER_IDENTITY_OVERRIDE_ENV_KEYS.join(' ')}`,
+    ...dynamicByteCloudScrub.map(line => `  ${line}`),
     ...(tool === 'bytedcli'
       ? [...Object.values(BYTEDCLI_REGIONAL_JWT_VARS), ...Object.values(BYTEDCLI_REGIONAL_STATE_VARS),
         BYTEDCLI_REGIONAL_SOURCE_VAR, BYTEDCLI_REGIONAL_RETRY_VAR,
@@ -2099,8 +2243,8 @@ export function renderIdentityWrapper(
         // `auth login --help` only prints help too; a Meego login with a help flag is the Meego block's.
         '[ -z "$__botmux_sc_login" ] || [ -z "$__botmux_sc_help" ] || [ "$__botmux_sc_w1" = meego ] || __botmux_hp=1',
         'if [ -n "$__botmux_hp" ]; then',
-        '  __botmux_h=$(mktemp -d 2>/dev/null) || { printf \'%s\\n\' \'botmux: 无法创建临时目录，命令未执行。\' >&2; exit 77; }',
-        '  trap \'rm -rf "${__botmux_h:?}"\' EXIT',
+        '  __botmux_h=$(command -p mktemp -d 2>/dev/null) || { printf \'%s\\n\' \'botmux: 无法创建临时目录，命令未执行。\' >&2; exit 77; }',
+        '  trap \'command -p rm -rf "${__botmux_h:?}"\' EXIT',
         `  __botmux_run_clean "$__botmux_h" "" run ${shellSingleQuote(realBinaryPath)} "$@"`,
         '  exit $?',
         'fi',
@@ -2240,6 +2384,19 @@ export function renderIdentityWrapper(
     `case "$${MODE_VAR}" in`,
     '  user|bot)',
     ...(tool === 'bytedcli' ? [
+      // BYTECLOUD_AUTH_AS=user is a default, not a policy boundary: bytedcli's
+      // global --as option writes a higher-priority runtime override. Likewise a
+      // request-scoped JWT is consulted before the selected auth identity. Refuse
+      // both override channels so this wrapper can only act as the published turn.
+      '    for __botmux_arg in "$@"; do',
+      '      case "$__botmux_arg" in',
+      '        --as|--as=*|--bytecloud-user-jwt-file|--bytecloud-user-jwt-file=*)',
+      `          printf '%s\\n' 'botmux: bytedcli 身份由当前消息发起人固定，不能通过命令参数覆盖；命令未执行。' >&2`,
+      `          exit ${IDENTITY_DENIED_EXIT_CODE}`,
+      '          ;;',
+      '      esac',
+      '    done',
+      '    unset __botmux_arg',
       `  case "$${TURN_VAR}:$__botmux_sc_w1:$__botmux_sc_w2" in`,
       `    ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*:auth:get-codebase-jwt-token)`,
       '      [ "${BOTMUX_MANAGED_CODEBASE_GIT_TURN:-}" = "$BOTMUX_IDENTITY_TURN" ] && [ -n "$BYTEDCLI_USER_CODE_JWT" ] || exit 77',
@@ -2266,9 +2423,76 @@ export function renderIdentityWrapper(
     `      printf '%s\\n' 'botmux: ${tool} 的按人身份目录缺失，命令未执行。请重新发送 /login 完成授权后重试。' >&2`,
     `      exit ${IDENTITY_DENIED_EXIT_CODE}`,
     '    fi',
-    `    unset ${SNAPSHOT_EPOCH_KEYS.join(' ')} ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR}`,
-    `    HOME="$${HOME_VAR}" exec ${shellSingleQuote(realBinaryPath)} "$@"`,
+    `    __botmux_home="$${HOME_VAR}"`,
+    `    unset ${SNAPSHOT_EPOCH_KEYS.join(' ')} ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}`,
+    `    HOME="$__botmux_home" \\`,
+    '      XDG_CONFIG_HOME="$__botmux_home/.config" \\',
+    '      XDG_DATA_HOME="$__botmux_home/.local/share" \\',
+    '      XDG_STATE_HOME="$__botmux_home/.local/state" \\',
+    '      XDG_CACHE_HOME="$__botmux_home/.cache" \\',
+    ...(tool === 'lark-cli' ? ['      LARKSUITE_CLI_LOG_DIR="$__botmux_home/.local/state/lark-cli/logs" \\'] : []),
+    `      exec ${shellSingleQuote(realBinaryPath)} "$@"`,
     '    ;;',
+    ...(tool === 'larkdev' ? [
+      '  larkdev-user)',
+      ...larkdevSiteGuard,
+      // A fresh auth directory per invocation makes every non-injected site fail
+      // closed instead of consulting ~/.larkdev/auth or state left by another
+      // turn. Injected SDK JWTs are not persisted as login credentials.
+      '    __botmux_larkdev_base="${TMPDIR:-/tmp}/botmux-larkdev-auth"',
+      '    umask 077',
+      '    command -p mkdir -p "$__botmux_larkdev_base" || {',
+      `      printf '%s\\n' 'botmux: larkdev 隔离认证目录创建失败，命令未执行。' >&2`,
+      `      exit ${IDENTITY_DENIED_EXIT_CODE}`,
+      '    }',
+      '    __botmux_larkdev_auth="$(command -p mktemp -d "$__botmux_larkdev_base/invocation.XXXXXX")" || {',
+      `      printf '%s\\n' 'botmux: larkdev 隔离认证目录创建失败，命令未执行。' >&2`,
+      `      exit ${IDENTITY_DENIED_EXIT_CODE}`,
+      '    }',
+      `    export ${exportKeys}`,
+      `    unset ${SNAPSHOT_EPOCH_KEYS.join(' ')} ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}`,
+      '    __botmux_larkdev_child=',
+      '    __botmux_larkdev_forwarded=',
+      '    __botmux_larkdev_cleanup() { command -p rm -rf -- "$__botmux_larkdev_auth"; }',
+      '    __botmux_larkdev_forward() {',
+      '      __botmux_larkdev_forwarded="$1"',
+      '      if [ -n "$__botmux_larkdev_child" ]; then',
+      '        command -p kill -s "$1" "$__botmux_larkdev_child" 2>/dev/null || :',
+      '      fi',
+      '    }',
+      "    trap '__botmux_larkdev_forward HUP' HUP",
+      "    trap '__botmux_larkdev_forward INT' INT",
+      "    trap '__botmux_larkdev_forward TERM' TERM",
+      '    trap __botmux_larkdev_cleanup EXIT',
+      '    exec 9<&0',
+      '    (',
+      '      trap - HUP INT TERM',
+      `      LARKDEV_AUTH_DIR="$__botmux_larkdev_auth" BYTECLOUD_AUTH_AS=user exec ${shellSingleQuote(realBinaryPath)} "$@"`,
+      '    ) <&9 9<&- &',
+      '    __botmux_larkdev_child=$!',
+      '    exec 9<&-',
+      // A signal can land after the async child exists but before `$!` is stored.
+      // The trap records it even when no PID is available; replay it now so that
+      // narrow launch window cannot turn cancellation into an indefinite wait.
+      '    if [ -n "$__botmux_larkdev_forwarded" ]; then',
+      '      command -p kill -s "$__botmux_larkdev_forwarded" "$__botmux_larkdev_child" 2>/dev/null || :',
+      '    fi',
+      '    while :; do',
+      '      wait "$__botmux_larkdev_child"',
+      '      __botmux_larkdev_status=$?',
+      // A caught signal may interrupt wait before the forwarded signal has made
+      // the child exit. Keep its auth directory intact and wait again until reaped.
+      '      if [ -n "$__botmux_larkdev_forwarded" ] \\',
+      '         && command -p kill -0 "$__botmux_larkdev_child" 2>/dev/null; then',
+      '        continue',
+      '      fi',
+      '      break',
+      '    done',
+      '    trap - EXIT HUP INT TERM',
+      '    __botmux_larkdev_cleanup',
+      '    exit "$__botmux_larkdev_status"',
+      '    ;;',
+    ] : []),
     '  turn-mismatch)',
     `    printf '%s\\n' 'botmux: 当前执行的身份材料缺失或与执行主体不匹配，命令未执行。请检查任务执行状态后重试。' >&2`,
     `    exit ${IDENTITY_DENIED_EXIT_CODE}`,
@@ -2306,7 +2530,7 @@ export function renderIdentityWrapper(
     // and every later session on this host would fail its private-owner check
     // until someone fixed the mode by hand. Creating under its own umask 077
     // makes every level this creates private, and leaves existing ones alone.
-    '  (umask 077; mkdir -p -m 700 "$__botmux_home") 2>/dev/null || true',
+    '  (umask 077; command -p mkdir -p -m 700 "$__botmux_home") 2>/dev/null || true',
     '  if [ ! -d "$__botmux_home" ]; then',
     `    printf '%s\\n' 'botmux: ${tool} 的按人目录无法创建，命令未执行。' >&2`,
     `    exit ${IDENTITY_DENIED_EXIT_CODE}`,
@@ -2951,16 +3175,22 @@ export function installIdentityWrapper(
 export function renderGitAskpassScript(bytedcliPath: string, exchangeUrl?: string): string {
   const fallback = exchangeUrl
     ? [
-        // Second source: exchange the ByteCloud JWT the wrapper already exported
-        // for a Codebase JWT over HTTP. Without it a bytedcli that is missing or
-        // mid-upgrade turns every push into an unexplained auth failure.
-        '  if [ -z "$__botmux_token" ] && [ -n "$BYTEDCLI_USER_CLOUD_JWT" ]; then',
+        // Second source: ask the SAME wrapped bytedcli for the current turn's
+        // ByteCloud JWT, then exchange it. A child wrapper cannot export a value
+        // back into this parent askpass process, so reading BYTEDCLI_USER_* here
+        // never worked and could only pick up an unrelated ambient value.
+        '  if [ -z "$__botmux_token" ]; then',
+        `    __botmux_cloud="$(GIT_CONFIG_COUNT=0 GIT_SSH_COMMAND=false ${shellSingleQuote(bytedcliPath)} \\`,
+        '      auth get-bytecloud-jwt-token 2>/dev/null | tr -d \'\\r\\n\')"',
+        '  fi',
+        '  if [ -z "$__botmux_token" ] && [ -n "$__botmux_cloud" ]; then',
         `    __botmux_token="$(curl -fsS --max-time 10 -X POST ${shellSingleQuote(exchangeUrl)} \\`,
         '      -H "Content-Type: application/json" -H "domain: tenant;v1" \\',
-        '      -H "x-jwt-token: $BYTEDCLI_USER_CLOUD_JWT" \\',
-        '      --data-binary "$(printf \'{"jwt_token":"%s"}\' "$BYTEDCLI_USER_CLOUD_JWT")" 2>/dev/null \\',
+        '      -H "x-jwt-token: $__botmux_cloud" \\',
+        '      --data-binary "$(printf \'{"jwt_token":"%s"}\' "$__botmux_cloud")" 2>/dev/null \\',
         '      | sed -n \'s/.*"code_base_token"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p\')"',
         '  fi',
+        '  unset __botmux_cloud',
       ]
     : [];
   return [

@@ -41,6 +41,13 @@ export function sessionTempCacheRoot(): string {
   return sessionTempLocation().cacheRoot;
 }
 
+/** Shared backing cache root holding every session's scratch tree (and the
+ *  per-session credential HOME snapshots stored inside them). Sandboxes seal
+ *  this parent and re-open only the current session's own scratch. */
+export function sessionTempRootDir(): string {
+  return sessionTempCacheRoot();
+}
+
 interface SessionTempLocation {
   cacheRoot: string;
   root: string;

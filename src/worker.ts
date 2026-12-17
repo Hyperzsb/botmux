@@ -135,7 +135,7 @@ import { workerCliExecutionReport } from './core/cli-execution-mode.js';
 import { prepareLarkToolEnv, usesLarkToolBinding, cleanupLarkToolBinding, larkToolBindingPath, resolveLarkToolDataDir, resolveIdentityStorageModel, larkToolLoopbackService, type WorkflowLarkBindingMode } from './core/lark-tool-binding.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { protectedResultProfileAvailable } from './services/protected-result-delivery.js';
-import { tokenStoreProtection, capabilityOn, larkUserNative } from './services/trigger-user-auth.js';
+import { tokenStoreProtection, capabilityOn, larkUserNative, triggerUserAuthApplies } from './services/trigger-user-auth.js';
 import { installAidenCodexShim, writeAidenCodexShellConfigs } from './services/aiden-codex-shim.js';
 import { scanCredentialBearingMcpServers, credentialBearingMcpAdvisory } from './services/credential-bearing-mcp.js';
 import { homedir, tmpdir, userInfo } from 'node:os';
@@ -259,7 +259,7 @@ import { CodexAppEngineRootWaitCancelled, parseCodexAppEngineIdentityClaim, veri
 import { cliSurvivesWorkerExit, handsCliPidMarkerToSuccessor } from './core/cli-pid-marker-handoff.js';
 import { assertWorkingDirStaysInRoleLibrary, roleLibraryRoot, roleLibrarySubtree } from './core/role-library.js';
 import { assistantAttachmentsBucket, assistantUserHome, assistantWorkDir, isValidAssistantOpenId, removeTopLevelSymlinks, stripRefreshToken, syncAssistantTemplate } from './core/assistant-mode.js';
-import { applySessionTempEnv, ensureSessionTempDir, setWorkerSessionTempRoot } from './core/session-temp.js';
+import { applySessionTempEnv, ensureSessionTempDir, sessionTempRootDir, setWorkerSessionTempRoot } from './core/session-temp.js';
 // Central no-transport predicate. Aliased because a local `const larkTransportEnabled`
 // (the role-library gate) already binds that name in one function scope.
 import { isHttpVirtualSession, larkTransportEnabled as sessionLarkTransportEnabled } from './core/types.js';
@@ -2428,7 +2428,9 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     // RPC shell tools execute here, before the viewer CLI is even spawned.
     const boundLark = !!process.env.SESSION_DATA_DIR && usesLarkToolBinding(cfg, process.env.SESSION_DATA_DIR, workflowLarkBindingMode(cfg));
     if (!boundLark && process.env.SESSION_DATA_DIR) {
-      cleanupLarkToolBinding(process.env.SESSION_DATA_DIR, cfg.sessionId);
+      cleanupLarkToolBinding(process.env.SESSION_DATA_DIR, cfg.sessionId, {
+        preserveDelegations: triggerUserAuthApplies(cfg.triggerUserAuth, 'lark-cli'),
+      });
       delete engineEnv.BOTMUX_LARK_TOOL_BINDING;
     }
     const identityPolicy = boundLark && cfg.triggerUserAuth
@@ -2439,7 +2441,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     // This decision is the single source the daemon publishes identity from;
     // it is re-sent on every engagement.
     const engineIdentityBinding = !!process.env.SESSION_DATA_DIR
-      && usesLarkToolBinding({ ...cfg, larkToolBinding: true }, process.env.SESSION_DATA_DIR, workflowLarkBindingMode(cfg));
+      && usesLarkToolBinding({ ...cfg, larkToolBinding: true, triggerUserAuth: undefined }, process.env.SESSION_DATA_DIR, workflowLarkBindingMode(cfg));
     const engineIdentityModel = resolveIdentityStorageModel({
       platform: process.platform, binding: engineIdentityBinding,
       sandboxEngaged: false, loopbackShared: true,
@@ -50560,7 +50562,9 @@ async function spawnCliBody(
   if (cfg.bytedcliContainment) scrubBytedcliBrokerEnv(perBotInjectEnv);
   const boundLark = !!process.env.SESSION_DATA_DIR && usesLarkToolBinding(cfg, process.env.SESSION_DATA_DIR, workflowLarkBindingMode(cfg));
   if (!boundLark && process.env.SESSION_DATA_DIR) {
-    cleanupLarkToolBinding(process.env.SESSION_DATA_DIR, cfg.sessionId);
+    cleanupLarkToolBinding(process.env.SESSION_DATA_DIR, cfg.sessionId, {
+      preserveDelegations: triggerUserAuthApplies(cfg.triggerUserAuth, 'lark-cli'),
+    });
   }
   // A bwrap sandbox only mounts canonical paths: on a symlinked home/data root
   // (`/home/u` -> `/data00/home/u`) a lexical helper path (GIT_ASKPASS, git
@@ -51149,7 +51153,7 @@ async function spawnCliBody(
   // never derives sandbox/network facts itself.
   const childWorkflowBinding = workflowLarkBindingMode(cfg);
   const childIdentityBinding = !!process.env.SESSION_DATA_DIR
-    && usesLarkToolBinding({ ...cfg, larkToolBinding: true }, process.env.SESSION_DATA_DIR, childWorkflowBinding);
+    && usesLarkToolBinding({ ...cfg, larkToolBinding: true, triggerUserAuth: undefined }, process.env.SESSION_DATA_DIR, childWorkflowBinding);
   const attestedLoopback = !!cfg.bytedcliContainment && !!sessionProtectedHttpEgressHost
     && cfg.protectedLoopbackProxyAttestation?.workerGeneration === cfg.bytedcliContainment.workerGeneration
     && childIdentityBinding && boundLark
@@ -52359,6 +52363,20 @@ async function spawnCliBody(
     ]))];
     const mandatoryDenyRegexes: string[] = [];
     const mandatoryReadOnlyPaths: string[] = [];
+    // Every bot/session for this OS account shares this cache parent. Seal it
+    // unconditionally: a session with trigger-user auth disabled must still be
+    // unable to read a credential snapshot left by another session. This
+    // session's own deeper sessionScratchDir grant is re-opened below.
+    mandatoryDenyPaths.push(canonical(sessionTempRootDir()));
+    if (cfg.triggerUserAuth?.enabled && cfg.triggerUserAuth.tools.includes('larkdev')) {
+      // The wrapper injects sender JWTs and uses a fresh LARKDEV_AUTH_DIR. Keep
+      // the machine SDK login outside the sandbox even when workingDir=HOME or
+      // sandboxPaths grants a parent of ~/.larkdev.
+      hostOnlyDenyPaths.push(canonical(join(hostHomeDir, '.larkdev', 'auth')));
+      if (process.env.LARKDEV_AUTH_DIR?.startsWith('/')) {
+        hostOnlyDenyPaths.push(canonical(process.env.LARKDEV_AUTH_DIR));
+      }
+    }
     if (cfg.protectedResults === true) {
       // Materialize before the policy existence filter. buildFsPolicy adds the
       // read-only directory grant for this exact frozen session decision.
@@ -53133,6 +53151,7 @@ async function spawnCliBody(
       botsConfigPath: cfg.loadedBotsConfigPath ? scratchCanonical(cfg.loadedBotsConfigPath) : undefined,
       homeDir: scratchHome,
       sessionId: cfg.sessionId,
+      sessionScratchDir,
       // On Linux scratch, overlay masks apply per-path without sealing ~/.local.
       // On macOS scratch, nested home subpaths go through subpathDenyPaths below.
       ...(process.platform !== 'darwin' && scratchBytedcliMask ? {
@@ -53170,6 +53189,7 @@ async function spawnCliBody(
     // including operator scratchDenyPaths and botmux authority roots.
     const scratchReadOnlyCarves = scratchSecrets.readOnlyCarvePaths.map(scratchCanonical)
       .filter(p => !scratchNativeCandidateSet.has(p) || scratchNativeCarveSet.has(p));
+    const scratchWritableCarves = scratchSecrets.writableCarvePaths.map(scratchCanonical);
     const scratchNativeCowCarves = (scratchSecrets.nativeReadWriteCarvePaths ?? [])
       .map(scratchCanonical)
       .filter(p => scratchNativeCarveSet.has(p));
@@ -53249,6 +53269,7 @@ async function spawnCliBody(
         cliBin: sandboxWrapperLaunch?.bin ?? cliAdapter.resolvedBin,
         cliArgs: sandboxWrapperLaunch?.args ?? args,
         denyPaths: scratchDeny,
+        writableCarvePaths: scratchWritableCarves,
         subpathDenyPaths: scratchBytedcliDenyPaths,
         subpathNativeReadOnlyPaths: scratchBytedcliNativeCarves,
         mcpGatewaySocketPath: sessionMcpGatewayHost?.socketPath,
@@ -53307,6 +53328,7 @@ async function spawnCliBody(
         childEnvForce: { CODEX_HOME: nativeCodexHome, TRAE_HOME: nativeTraeHome },
         readOnlyCarvePaths: scratchReadOnlyCarves,
         readWriteCarvePaths: scratchReadWriteCarves,
+        writableCarvePaths: scratchWritableCarves,
         useBwrapArgsFile: effectiveBackendType === 'tmux' || effectiveBackendType === 'hc',
       });
       if (!prepared.ok) {

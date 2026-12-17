@@ -195,6 +195,20 @@ describe('current execution proof', () => {
   });
 });
 
+describe('regional identity protocol compatibility', () => {
+  it('accepts a proven larkdev identity and preserves its site-scoped payload', async () => {
+    const identity = {
+      schema: CURRENT_EXECUTION_IDENTITY_SCHEMA, status: 'verified',
+      larkAppId: 'cli_a', sessionId: 'session-a', tool: 'larkdev', identityTurnId: 'turn-a',
+      env: "BOTMUX_IDENTITY_MODE='larkdev-user'\nBYTECLOUD_CLI_API_JWT_TOKEN_I18N_BD='alice-bd'\n",
+    };
+    expect(await resolveCurrentExecutionIdentity({
+      ipcPort: 12345, sessionId: 'session-a', larkAppId: 'cli_a', tool: 'larkdev',
+      fetchImpl: async () => new Response(JSON.stringify(identity), { status: 200 }),
+    })).toEqual(identity);
+  });
+});
+
 describe('current execution origin', () => {
   const SCHEDULE_TURN = 'schedule:abcdef12:12345678-1234-1234-1234-123456789abc';
   const withOrigin = (ds: any, input: any) => resolveDaemonCurrentExecution(input, { includeOrigin: true });

@@ -1,3 +1,4 @@
+import { assertAutomationSession, freezeAutomationTurnUser } from '../services/automation-identity.js';
 import { isTMatesSelection, remoteRunnerForLaunch, sessionWrapperCli } from '../adapters/tmates/selection.js';
 import { isDutyTurn } from '../utils/duty-turn.js';
 import { cancelTerminalWakeHoldForFork } from './terminal-viewer-presence.js';
@@ -1472,6 +1473,7 @@ function managedLarkToolAppIdForPrompt(
       existingAppServerEndpoint: session?.existingAppServerEndpoint,
       backendType: session?.backendType ?? botConfig.backendType ?? config.daemon.backendType,
       larkToolBinding: botConfig.larkToolBinding,
+      triggerUserAuth: botConfig.triggerUserAuth,
     }, config.session.dataDir, process.env.BOTMUX_WORKFLOW === '1')
       ? larkAppId
       : undefined;
@@ -6207,6 +6209,7 @@ export async function executeScheduledTask(
   // Every fire gets a stable identity before it enters a worker queue. Besides
   // silent-output suppression, this identifies the exact shared-topic reply target.
   const scheduledTurnId = runtime?.turnId ?? `schedule:${task.id}:${randomUUID()}`;
+  if (task.runAsUser) task = { ...task, ownerOpenId: task.runAsUser.openId, ownerUnionId: task.runAsUser.unionId };
   let resultDelivery = await resolveScheduleResultDelivery(task.resultDelivery, larkAppId,
     larkClient.resolveAllowedUsersWithMap);
   // 成员/路由查询之后、任何可见通知之前的轻量暂停/撤销 fence；完整身份检查仍在实际投递前执行。
@@ -6297,6 +6300,10 @@ export async function executeScheduledTask(
           );
         }
         try {
+          freezeAutomationTurnUser(staged, scheduledTurnId, task.runAsUser ?? null);
+          sessionStore.updateSession(staged.session);
+          const stagedAutomationUser = staged.session.replyTargets?.[scheduledTurnId]?.automationUser;
+          if (stagedAutomationUser) assertAutomationSession(stagedAutomationUser, staged);
           await runtime.prepareTurnIdentity?.(staged, scheduledTurnId);
         } catch (err) {
           // The authority was revoked between attempts; this staged session
@@ -6317,7 +6324,9 @@ export async function executeScheduledTask(
           // in-memory copy, so rebuild it from the frozen task identity instead
           // of degrading to the stored text (which drops trustedCaller).
           const rebuildStagedInput = () => {
-            const trusted = trustedCallerForScheduledTask(task, larkAppId);
+            const trusted = trustedCallerForScheduledTask(
+              task, larkAppId, staged.session.replyTargets?.[scheduledTurnId]?.automationUser,
+            );
             const effective = additionalPrompt === undefined
               ? task.prompt
               : `${task.prompt}\n\n${additionalPrompt}`;
@@ -6759,7 +6768,15 @@ export async function executeScheduledTask(
         noteTurnStarted(existing, scheduledTurnId);
         // Identity preparation may reject after a concurrent pause/revocation.
         // Run it before changing the retained conversation's routing or prompt.
-        await runtime?.prepareTurnIdentity?.(existing, scheduledTurnId);
+        const rollbackIdentitySnapshot = freezeAutomationTurnUser(existing, scheduledTurnId, task.runAsUser ?? null);
+        try {
+          if (task.runAsUser) assertAutomationSession(task.runAsUser, existing);
+          await runtime?.prepareTurnIdentity?.(existing, scheduledTurnId);
+        } catch (error) {
+          rollbackIdentitySnapshot();
+          throw error;
+        }
+        sessionStore.updateSession(existing.session);
         // 身份准备后、live 注入或 cold-resume 前复核 owner；authority 是投递前最后一次 await。
         await assertScheduledTargetCurrent(false);
         await runtime?.assertExecutionCurrent?.(task, scheduledTurnId);
@@ -6942,6 +6959,9 @@ export async function executeScheduledTask(
     // On rejection there is no worker or activation journal to recover: close
     // its durable row so the next fire can create a fresh candidate.
     try {
+      freezeAutomationTurnUser(ds, scheduledTurnId, task.runAsUser ?? null);
+      sessionStore.updateSession(ds.session);
+      if (task.runAsUser) assertAutomationSession(task.runAsUser, ds);
       await runtime?.prepareTurnIdentity?.(ds, scheduledTurnId);
       // 新会话尚未注册；最终复查失败走同一 catch 关闭 durable candidate，不留半建状态。
       await assertScheduledTargetCurrent(false);

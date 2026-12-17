@@ -144,7 +144,12 @@ setInterval(()=>{},1000);
   }
 }, WORKER_RESULT_WAIT_MS + 15_000);
 
-it.each([false, true])('aligns a real worker system prompt with the managed bot-default lark identity (headless=%s)', async headless => {
+it.each([
+  { headless: false, personal: false },
+  { headless: true, personal: false },
+  { headless: false, personal: true },
+  { headless: true, personal: true },
+])('aligns a real worker system prompt with the selected Lark identity (headless=$headless, personal=$personal)', async ({ headless, personal }) => {
   const root = mkdtempSync(join(tmpdir(), 'worker-lark-prompt-'));
   const dataDir = join(root, 'data'); mkdirSync(dataDir);
   const output = join(root, 'prompt-result.json');
@@ -170,25 +175,41 @@ setInterval(()=>{},1000);
       rootMessageId: headless ? headlessChat : 'om_root',
       headless: headless ? { id: headlessId, source: 'cli' } : undefined,
       workingDir: dataDir, cliId: 'pi', cliPathOverride: fakeCli, backendType: 'pty', prompt: '',
-      larkAppId: 'cli_current_app', larkAppSecret: headless ? '' : 'test-only-secret', locale: 'zh', larkToolBinding: true,
-      triggerUserAuth: { enabled: true, tools: ['lark-cli', 'bytedcli'] },
+      larkAppId: 'cli_current_app', larkAppSecret: headless ? '' : 'test-only-secret', locale: 'zh',
+      larkToolBinding: personal ? undefined : true,
+      triggerUserAuth: {
+        enabled: true,
+        tools: personal ? ['lark-cli', 'bytedcli'] : ['bytedcli'],
+      },
       env: { PATH: `${botBin}:${process.env.PATH}` } });
     const deadline = Date.now() + WORKER_RESULT_WAIT_MS;
     while (!existsSync(output) && child.exitCode === null && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
     expect(existsSync(output), logs).toBe(true);
     const { prompt } = JSON.parse(readFileSync(output, 'utf8'));
-    expect(prompt).toContain('lark-cli 固定使用当前机器人的应用 cli_current_app');
-    expect(prompt).toContain('默认以 bot 身份调用');
-    expect(prompt).toContain('--as user');
-    if (headless) {
-      const expectedPolicy = larkToolPrompt('cli_current_app', 'zh', true);
-      const interactivePolicy = larkToolPrompt('cli_current_app', 'zh', false);
-      expect(expectedPolicy).not.toBe(interactivePolicy);
-      expect(prompt).toContain(`<botmux_lark_tool>\n  ${expectedPolicy}\n</botmux_lark_tool>`);
-      expect(prompt).not.toContain(interactivePolicy);
+    if (personal) {
+      expect(prompt).toContain('<botmux_credentials>');
+      expect(prompt).toContain('遇到飞书鉴权失败');
+      expect(prompt).toContain('遇到 ByteCloud 鉴权失败');
+      expect(prompt).toContain('个人飞书应用首次使用分两步');
+      expect(prompt).toContain('遇到 missing_scope 时不要重跑普通 /login');
+      expect(prompt).not.toContain('<botmux_lark_tool>');
+      expect(prompt).not.toContain('lark-cli 固定使用当前机器人的应用');
+      expect(prompt).not.toContain('默认以 bot 身份调用');
+    } else {
+      expect(prompt).toContain('lark-cli 固定使用当前机器人的应用 cli_current_app');
+      expect(prompt).toContain('默认以 bot 身份调用');
+      expect(prompt).toContain('--as user');
+      if (headless) {
+        const expectedPolicy = larkToolPrompt('cli_current_app', 'zh', true);
+        const interactivePolicy = larkToolPrompt('cli_current_app', 'zh', false);
+        expect(expectedPolicy).not.toBe(interactivePolicy);
+        expect(prompt).toContain(`<botmux_lark_tool>\n  ${expectedPolicy}\n</botmux_lark_tool>`);
+        expect(prompt).not.toContain(interactivePolicy);
+      }
+      expect(prompt).toContain('<botmux_credentials>');
+      expect(prompt).not.toContain('遇到飞书鉴权失败');
+      expect(prompt).not.toContain('遇到 missing_scope 时不要重跑普通 /login');
     }
-    expect(prompt).toContain('<botmux_credentials>');
-    expect(prompt).not.toContain('启用按当前消息发起人身份注入授权');
   } finally {
     if (child.connected) child.send!({ type: 'close' });
     const timer = setTimeout(() => child.kill('SIGKILL'), 5000);

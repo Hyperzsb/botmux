@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, chmodSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { larkToolBindingPath, larkToolChildEnv, larkToolPrompt, larkToolPromptFromEnv, parseLarkToolInvocation as parseInvocation, prepareLarkToolEnv, readLarkToolBinding, usesLarkToolBinding, hasLarkToolBinding, cleanupLarkToolBinding, larkToolLoopbackService, sessionLarkToolBound } from '../src/core/lark-tool-binding.js';
+import { larkToolBindingPath, larkToolChildEnv, larkToolPrompt, larkToolPromptFromEnv, parseLarkToolInvocation as parseInvocation, prepareLarkToolEnv, readLarkToolBinding, usesLarkToolBinding, hasLarkToolBinding, cleanupLarkToolBinding, isLarkToolBound, identityBindingAllowsProven, larkToolLoopbackService, sessionLarkToolBound } from '../src/core/lark-tool-binding.js';
 import { sessionIdentityBinDir, sessionIdentityDataDir } from '../src/core/cli-identity.js';
 import { LARK_DOCUMENT_CLIENT_TIMEOUT_MS } from '../src/core/lark-document-budget.js';
 import { GRANT_ROUTE_CLIENT_TIMEOUT_MS, TOTAL_BUDGET_MS } from '../src/platform/credential-grant-budget.js';
@@ -54,6 +54,31 @@ describe('managed lark-cli binding', () => {
     expect(usesLarkToolBinding(config, dir, true)).toBe(false);
     expect(usesLarkToolBinding(config, dir, 'v3-ephemeral')).toBe(true);
     expect(usesLarkToolBinding({ ...config, larkToolBinding: false }, dir, 'v3-ephemeral')).toBe(false);
+  });
+
+  it('gives the release personal-app policy precedence over the default bot binding', () => {
+    const config = { sessionId: 'personal-session', larkAppId: 'cli_current', chatId: 'oc_chat', backendType: 'pty' as const };
+    const policy = { enabled: true, tools: ['lark-cli'] as const, fallback: 'none' as const };
+    const governed = { ...config, triggerUserAuth: { ...policy, tools: [...policy.tools] } };
+    expect(usesLarkToolBinding(governed, dir)).toBe(false);
+    // Explicit opt-in still provides the upstream bot-app mode.
+    expect(usesLarkToolBinding({ ...governed, larkToolBinding: true }, dir)).toBe(true);
+    expect(usesLarkToolBinding({ ...governed, triggerUserAuth: { ...governed.triggerUserAuth, enabled: false } }, dir)).toBe(true);
+    expect(usesLarkToolBinding({ ...governed, triggerUserAuth: { ...governed.triggerUserAuth, tools: ['bytedcli'] } }, dir)).toBe(true);
+    // Proof of the executing process remains available independently of which
+    // application supplies Lark credentials.
+    expect(identityBindingAllowsProven({ ...config, platform: 'linux', larkToolBinding: true })).toBe(true);
+    prepareLarkToolEnv({ env: { PATH: '/usr/bin:/bin' }, dataDir: dir, sessionId: config.sessionId, appId: config.larkAppId });
+    expect(isLarkToolBound(governed, dir, config.sessionId)).toBe(false);
+  });
+
+  it('preserves authenticated delegations when replacing a bot binding with personal wrappers', async () => {
+    const { rememberLarkToolDelegation, getLarkToolDelegation } = await import('../src/core/lark-tool-delegation.js');
+    prepareLarkToolEnv({ env: { PATH: '/usr/bin:/bin' }, dataDir: dir, sessionId: 'personal-session', appId: defaults.appId });
+    rememberLarkToolDelegation(dir, 'personal-session', 'turn-a', { tools: ['lark-cli'], credentialOpenId: 'ou_source' });
+    cleanupLarkToolBinding(dir, 'personal-session', { preserveDelegations: true });
+    expect(hasLarkToolBinding(dir, 'personal-session')).toBe(false);
+    expect(getLarkToolDelegation(dir, 'personal-session', 'turn-a')?.credentialOpenId).toBe('ou_source');
   });
 
   it('/login routing: decided from configuration before the first spawn, from the file once a worker runs', () => {

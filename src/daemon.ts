@@ -1,3 +1,4 @@
+import { assertAutomationSession, assertAutomationUserAllowed } from './services/automation-identity.js';
 import { isTMatesSelection, remoteRunnerForLaunch, sessionWrapperCli } from './adapters/tmates/selection.js';
 import { recoverInternalParentWakeActions } from './services/internal-parent-recovery.js';
 import { sessionContractPrimary } from './core/session-contract-primary.js';
@@ -1062,7 +1063,7 @@ import { offerAuthorizationAtCreation, clearRestoredLapses, privateNoticeSender,
 import { stopAllMeegoPollers } from './services/meego-auth.js';
 import { allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId, isUnattendedIdentityTurnId } from './core/workflow-event-turn.js';
 import { resolveRunAs, resolveWebhookUserIdentity } from './core/run-as.js';
-import { capabilityOn, delegatesOnMention, dispatchOnlyToolsForTurn, TRIGGER_USER_AUTH_TOOLS } from './services/trigger-user-auth.js';
+import { capabilityOn, delegatesOnMention, dispatchOnlyToolsForTurn, larkToolBindingEnabled, TRIGGER_USER_AUTH_TOOLS } from './services/trigger-user-auth.js';
 import { capabilityOfTool, bytecloudBrokerEnabled } from './core/identity-policy.js';
 import { triggerSessionTurn, reconcileIdempotencyLeasesOnBoot, convergeIdempotentAsyncTurnOnWorkerExit, externalEventOpensOwnTopic } from './core/trigger-session.js';
 import {
@@ -5856,7 +5857,10 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
   // only talker tasks need the independent post-wait admission fence.
   if (reauthorizeTalkerOnly && !isTalkerScheduledTask(authority?.task)) return;
   if (!authority) throw new Error('schedule authority record missing');
-  const task = authority.task;
+  const snapshot = ds.session.replyTargets?.[turnId]?.automationUser;
+  if (authority.task.runAsUser && snapshot === undefined) throw new Error('schedule_execution_identity_snapshot_missing');
+  const task = snapshot !== undefined ? { ...authority.task, runAsUser: snapshot ?? undefined } : authority.task;
+  if (task.runAsUser) assertAutomationUserAllowed(task.runAsUser, ds.larkAppId, ds.chatId);
   // Read the host authority, never the CLI-writable schedules.json projection
   // or the session's last sender. A completed one-shot may still have an
   // admitted turn to restore/continue; manual disables and revocations cannot.
@@ -5904,6 +5908,7 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
   const outcomes = await publishTurnCliIdentity({
     currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
     botConfig: getBot(ds.larkAppId).config,
+    sessionSandbox: ds.session.sandbox,
     sessionDataDir: config.session.dataDir,
     sessionId: ds.session.sessionId,
     senderOpenId,
@@ -6080,6 +6085,7 @@ async function prepareDelegatedScheduledTurnIdentity(
     await publishTurnCliIdentity({
       currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
       botConfig: getBot(ds.larkAppId).config,
+      sessionSandbox: ds.session.sandbox,
       sessionDataDir: config.session.dataDir,
       sessionId: ds.session.sessionId,
       senderOpenId: identity.openId,
@@ -6099,6 +6105,7 @@ async function prepareDelegatedScheduledTurnIdentity(
     await publishTurnCliIdentity({
       currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
       botConfig: getBot(ds.larkAppId).config,
+      sessionSandbox: ds.session.sandbox,
       sessionDataDir: config.session.dataDir,
       sessionId: ds.session.sessionId,
       senderOpenId: undefined,
@@ -6121,6 +6128,12 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
   if (identityPublicationConflicted(ds)) return;
 
   const reply = pickTurnReplyTarget(ds.session, turnId);
+  const automationUser = reply?.automationUser ?? undefined;
+  if (automationUser) {
+    assertAutomationUserAllowed(automationUser, ds.larkAppId, ds.chatId);
+    noteSenderUnionId(ds.larkAppId, automationUser.openId, automationUser.unionId);
+  }
+  const automationWorkerGeneration = ds.workerGeneration;
   let delegatedIdentity: import('./core/turn-cli-identity.js').DelegatedCliIdentity | undefined;
   let delegationBlocked = false;
   let delegationRecord: Awaited<ReturnType<typeof dispatchUserForTurn>>;
@@ -6204,11 +6217,11 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
   // identity of the person already bound to their per-turn reply target. Read
   // the origin from that same captured record as the sender; the separately
   // bounded context map can be pruned or rebound while delegation is awaited.
-  const directTurnSenderOpenId = delegationBlocked
+  const directTurnSenderOpenId = automationUser?.openId ?? (delegationBlocked
     || reply?.crossChatOrigin
     || reply?.participants?.some(p => p.openId === reply.senderOpenId && p.isBot === true)
     || (ds.session.quoteTargetId === turnId && ds.session.quoteTargetSenderIsBot === true)
-    ? undefined : reply?.senderOpenId;
+    ? undefined : reply?.senderOpenId);
   const botActorOwnerEvidence = (policy: BotConfig['triggerUserAuth']) => {
     const origin = ds.managedTurnOrigin?.turnId === turnId || ds.managedTurnOrigin?.identityTurnId === turnId
       ? ds.managedTurnOrigin : undefined;
@@ -6248,7 +6261,7 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
       turnId, owner: botActorOwnerForTurn,
     }));
   }
-  const turnSenderOpenId = directTurnSenderOpenId ?? botActorOwnerForTurn?.openId;
+  const turnSenderOpenId = automationUser?.openId ?? directTurnSenderOpenId ?? botActorOwnerForTurn?.openId;
   const personActor = isPersonActorTurnId(turnId);
   const ownerPersonalAllowedAtStart = personActor && allowsPersonalIdentityForTurn(turnId, botConfig.triggerUserAuth);
   const ownerOrigin = personActor && ds.managedTurnOrigin?.turnId === turnId
@@ -6258,7 +6271,23 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
   // be minutes old); the union id is fetched here because the write fence is synchronous.
   const runAsUnionId = isRunAsTurnId(turnId) && turnSenderOpenId
     ? await resolveUnionIdFromOpenId(ds.larkAppId, turnSenderOpenId) : null;
-  const validateBeforeWrite = personActor || botActorOwnerForTurn ? (): boolean => {
+  const validateBeforeWrite = personActor || botActorOwnerForTurn || automationUser ? (): boolean => {
+    if (automationUser) {
+      const currentReply = pickTurnReplyTarget(ds.session, turnId);
+      if (!currentReply?.automationUser
+        || currentReply.automationUser.larkAppId !== automationUser.larkAppId
+        || currentReply.automationUser.openId !== automationUser.openId
+        || currentReply.automationUser.unionId !== automationUser.unionId
+        || ds.workerGeneration !== automationWorkerGeneration) return false;
+      try {
+        assertAutomationUserAllowed(automationUser, ds.larkAppId, ds.chatId);
+        assertAutomationSession(automationUser, ds);
+      } catch { return false; }
+      const turnIsLive = ds.worker
+        ? identityDecisionTurnIsLive(ds, turnId)
+        : ds.session.status === 'active' && !ds.terminalIdentityTurnIds?.has(turnId);
+      return turnIsLive;
+    }
     if (botActorOwnerForTurn && botActorOwnerWriteOrigin) {
       let currentBotConfig;
       try { currentBotConfig = getBot(ds.larkAppId).config; } catch { return false; }
@@ -6309,6 +6338,7 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
   const outcomes = await publishTurnCliIdentity({
     currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
     botConfig,
+    sessionSandbox: ds.session.sandbox,
     sessionDataDir: config.session.dataDir,
     sessionId: ds.session.sessionId,
     senderOpenId: turnSenderOpenId,
@@ -9318,6 +9348,7 @@ async function withdrawWorkflowHandoffIdentity(ds: DaemonSession, turnId: string
   await publishTurnCliIdentity({
     currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
     botConfig: getBot(ds.larkAppId).config,
+    sessionSandbox: ds.session.sandbox,
     sessionDataDir: config.session.dataDir,
     sessionId: ds.session.sessionId,
     senderOpenId: undefined,
@@ -11877,6 +11908,7 @@ ipcRoute('POST', SECRETARY_V2_ROUTE, async (req, res) => {
         const task = taskId ? readScheduledTaskFromAuthority(scheduleAuthorityStore, current.larkAppId, taskId) : undefined;
         const auth = authorizeScheduledTurn({
           turnId,
+          executionUser: current.session.replyTargets?.[turnId]?.automationUser,
           sessionLarkAppId: current.larkAppId,
           sessionChatId: current.chatId,
           executionSession: current.session,
@@ -12781,6 +12813,7 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
       }
       const parentAuth = authorizeScheduledTurn({
         turnId,
+        executionUser: ds.session.replyTargets?.[turnId]?.automationUser,
         sessionLarkAppId: ds.larkAppId,
         sessionChatId: ds.chatId,
         executionSession: ds.session,
@@ -14117,6 +14150,8 @@ function v3RelaySessionView(ds: DaemonSession): import('./workflows/v3/session-r
   const rootMessageId = ds.session.rootMessageId ?? replyTarget?.rootMessageId;
   return {
     receiver: !!ds.session.vcMeetingReceiver,
+    scheduledExecutionUser: ds.managedTurnOrigin?.turnId
+      ? ds.session.replyTargets?.[ds.managedTurnOrigin.turnId]?.automationUser : undefined,
     ...(ds.managedTurnOrigin ? { liveOrigin: ds.managedTurnOrigin } : {}),
     ...(ds.session.lastCallerOpenId ? { callerOpenId: ds.session.lastCallerOpenId } : {}),
     ...(ds.chatId ? { chatId: ds.chatId } : {}),
@@ -31516,7 +31551,7 @@ export async function runProtectedHumanInboundRead<T>(data: any, ctx: RoutingCon
   const key = sessionKey(ctx.runtimeRoutingAnchor ?? ctx.anchor, ctx.larkAppId);
   const ds = activeSessions.get(key);
   const bot = getBot(ctx.larkAppId).config;
-  const staged = !ds && bot.protectedResults === true && bot.larkToolBinding !== false
+  const staged = !ds && bot.protectedResults === true && larkToolBindingEnabled(bot)
     && (bot.sandbox === true || bot.sandbox === 'oncall');
   if ((!ds && !staged) || ds && (ds.session.protectedResults !== true || ds.session.status !== 'active' || ds.chatId !== ctx.chatId)
     || sender?.sender_type !== 'user' || !/^ou_[A-Za-z0-9_-]{1,200}$/.test(sender?.sender_id?.open_id ?? '')
@@ -31542,7 +31577,7 @@ export async function runProtectedHumanInboundRead<T>(data: any, ctx: RoutingCon
   const current = () => {
     if (staged) {
       const valid = !stagedRevoked && !activeSessions.has(key) && getBot(ctx.larkAppId).config === bot
-    && bot.protectedResults === true && bot.larkToolBinding !== false && (bot.sandbox === true || bot.sandbox === 'oncall')
+    && bot.protectedResults === true && larkToolBindingEnabled(bot) && (bot.sandbox === true || bot.sandbox === 'oncall')
     && data.message === message && data.sender === sender && message.message_id === original.messageId
     && message.chat_id === original.chatId && message.message_type === 'text'
     && message.content === sourceContent && message.parent_id === sourceParent
@@ -32020,8 +32055,16 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
 
   const followupContent = parsed.content.trim();
   let content = composeForwardFollowupContent(forwardSeedContent, followupContent);
-  // Strip leading @<bot> mentions so "@bot /oncall bind" is recognized as a command.
-  let cmdContent = stripLeadingMentions(newTopicCommandLane, followupMentions);
+  // Strip leading @ mentions and any @ of this bot so both "@bot /oncall bind"
+  // and "/login bytedcli eu-ttp @bot" reach the command parser without treating
+  // the bot address as a command argument. Other people/bots' @ mentions stay
+  // in the command lane because they may be meaningful arguments.
+  const selfBotForCommand = getBot(larkAppId);
+  let cmdContent = stripBotMentions(
+    stripLeadingMentions(newTopicCommandLane, followupMentions),
+    followupMentions,
+    { botOpenId: selfBotForCommand.botOpenId, larkAppId },
+  );
 
   // `/t` / `/topic` — force the bot to reply in a thread, even in 普通群.
   // In 普通群 the inbound message is chat-scope by default; override to
@@ -32036,7 +32079,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 解析出的规格在建会话时逐项落到 workingDir / title / modelPin /
   // reasoningEffort（仅 effort 的既有路径）。任一项校验失败就在**改 scope 之前**回一句用法错误并返回——
   // 于是拒绝路径不开新话题、不发选仓卡、不留会话记录（fail closed，D5）。
-  const selfBotForHeader = getBot(larkAppId);
+  const selfBotForHeader = selfBotForCommand;
   const strippedTopicHeader = stripBotMentions(
     cmdContent,
     followupMentions,
@@ -35054,10 +35097,16 @@ async function handleThreadReplyAdmittedInner(
   };
 
   let content = parsed.content.trim();
-  // Strip leading @<bot> mentions so "@bot /restart" is recognized as a command.
+  // Strip leading @ mentions and any @ of this bot so a trailing address does
+  // not become an extra daemon-command argument. Other mentions are preserved.
   // threadCommandLane 是免@ 命令模板改写**之前**的正文；没有模板时与 content
   // 逐字相同（见上方 threadCommandPrompt 处的说明）。
-  let cmdContent = stripLeadingMentions(threadCommandLane, followupMentions);
+  const selfBotForCommand = getBot(larkAppId);
+  let cmdContent = stripBotMentions(
+    stripLeadingMentions(threadCommandLane, followupMentions),
+    followupMentions,
+    { botOpenId: selfBotForCommand.botOpenId, larkAppId },
+  );
   // The administrative effort prefix was already consumed. Its attached task
   // remains literal model text while quota/resources/principal admission run.
   // Cross-chat thread follow-up replies from another group are also literal
@@ -44386,6 +44435,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       && (executionContext.trigger === 'dashboard' || executionContext.trigger === 'message')
       && isManualScheduleRun(authority.task, executionContext.runId))) {
       throw new Error(`schedule authority state is ${authority.state}; refusing run`);
+    }
+    if (task.runAsUser) {
+      for (const chatId of scheduleStore.effectiveScheduleChatIds(task)) {
+        assertAutomationUserAllowed(task.runAsUser, effectiveAppId, chatId);
+      }
     }
     if (authority.kind === 'delegated') {
       // Every identity entry is governed. Empty runScopes therefore publishes

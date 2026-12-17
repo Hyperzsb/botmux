@@ -33,6 +33,13 @@ function layout() {
   writeFileSync(join(data(), 'vc-meeting-daemon-auth', '57'), 't');
   mkdirSync(join(data(), 'bytedcli-home', 'ou_p'), { recursive: true });
   writeFileSync(join(data(), 'bytedcli-home', 'ou_p', 'login.json'), '{}');
+  mkdirSync(join(data(), 'lark-cli-home', 'ou_p'), { recursive: true });
+  writeFileSync(join(data(), 'lark-cli-home', 'ou_p', 'token.enc'), 'personal');
+  mkdirSync(join(home(), '.larkdev', 'auth'), { recursive: true });
+  writeFileSync(join(home(), '.larkdev', 'auth', 'refresh.json'), 'bytecloud');
+  // Shared session-temp parent: merged layout <cacheRoot>/<profile>/<key>.
+  mkdirSync(join(home(), '.cache', 'botmux', 'session-tmp', 'profile1', 'sess-1'), { recursive: true });
+  mkdirSync(join(home(), '.cache', 'botmux', 'session-tmp', 'profile1', 'sess-OTHER'), { recursive: true });
   // trigger-user identity (#1543 layout): <sid>.bin/ wrapper dir containing
   // .data/<tool>.env + turn; another person's session sits in a sibling .bin dir.
   mkdirSync(join(data(), 'cli-identity', 'sess-1.bin', '.data'), { recursive: true });
@@ -60,10 +67,13 @@ describe('enumerateScratchSecretPaths', () => {
       botmuxHomes: [home()],
       dataDirs: [data()],
       botsConfigPath: join(home(), 'bots.json'),
+      homeDir: home(),
       sessionId: 'sess-1',
+      sessionScratchDir: join(home(), '.cache', 'botmux', 'session-tmp', 'profile1', 'sess-1'),
     });
     const got = new Set(secret.denyPaths);
     const carve = new Set(secret.readOnlyCarvePaths);
+    const writableCarve = new Set(secret.writableCarvePaths);
     expect(got.has(join(home(), 'bots.json'))).toBe(true);
     expect(got.has(`${join(home(), 'bots.json')}.bak-2`)).toBe(true);
     expect(got.has(join(home(), '.dashboard-secret'))).toBe(true);
@@ -78,6 +88,12 @@ describe('enumerateScratchSecretPaths', () => {
     // per-person secret dirs enclosed wholesale
     expect(got.has(join(data(), 'vc-meeting-daemon-auth'))).toBe(true);
     expect(got.has(join(data(), 'bytedcli-home'))).toBe(true);
+    expect(got.has(join(data(), 'lark-cli-home'))).toBe(true);
+    expect(got.has(join(home(), '.larkdev', 'auth'))).toBe(true);
+    // Shared session-temp parent sealed; only this session's scratch is writable.
+    expect(got.has(join(home(), '.cache', 'botmux', 'session-tmp'))).toBe(true);
+    expect(writableCarve.has(join(home(), '.cache', 'botmux', 'session-tmp', 'profile1', 'sess-1'))).toBe(true);
+    expect(writableCarve.has(join(home(), '.cache', 'botmux', 'session-tmp', 'profile1', 'sess-OTHER'))).toBe(false);
     // cli-identity/ whole dir sealed, own session's <sid>.bin/ dir carved ro
     expect(got.has(join(data(), 'cli-identity'))).toBe(true);
     expect(carve.has(join(data(), 'cli-identity', 'sess-1.bin'))).toBe(true);
@@ -95,7 +111,7 @@ describe('enumerateScratchSecretPaths', () => {
   it('masks the per-person secret dirs even before they exist, so later tokens inside stay hidden', () => {
     mkdirSync(data(), { recursive: true });
     const got = new Set(enumerateScratchSecretPaths({ botmuxHomes: [home()], dataDirs: [data()], sessionId: 'sess-1' }).denyPaths);
-    for (const dir of ['vc-meeting-daemon-auth', 'bytedcli-home', 'oauth-pending', 'oauth-claims', '.dashboard-secret.dispatch-launch-keys', 'session-turns', 'cli-identity']) {
+    for (const dir of ['vc-meeting-daemon-auth', 'bytedcli-home', 'lark-cli-home', 'oauth-pending', 'oauth-claims', '.dashboard-secret.dispatch-launch-keys', 'session-turns', 'cli-identity']) {
       expect(got.has(join(data(), dir)), dir).toBe(true);
     }
   });
@@ -162,9 +178,9 @@ describe('enumerateScratchSecretPaths', () => {
     // unconditionally, independent of SESSION_DATA_DIR), the enumerator returns
     // at most the HOST's own lark-cli keystores (a real secret it must never
     // un-mask), no file from the absent fake homes.
-    const fixedDirs = ['vc-meeting-daemon-auth', 'bytedcli-home', 'oauth-pending', 'oauth-claims', '.dashboard-secret.dispatch-launch-keys', 'session-turns', 'cli-identity'].map(d => join(data(), d));
-    fixedDirs.push(BACKGROUND_JOBS_HOME_ROOT, MEEGO_HOME_ROOT);
-    const got = enumerateScratchSecretPaths({ botmuxHomes: [home(), join(root, 'nope')], dataDirs: [data()] }).denyPaths;
+    const fixedDirs = ['vc-meeting-daemon-auth', 'bytedcli-home', 'lark-cli-home', 'oauth-pending', 'oauth-claims', '.dashboard-secret.dispatch-launch-keys', 'session-turns', 'cli-identity'].map(d => join(data(), d));
+    fixedDirs.push(BACKGROUND_JOBS_HOME_ROOT, MEEGO_HOME_ROOT, join(home(), '.larkdev', 'auth'));
+    const got = enumerateScratchSecretPaths({ botmuxHomes: [home(), join(root, 'nope')], dataDirs: [data()], homeDir: home() }).denyPaths;
     // The detached-job host root is sealed even though it lives outside the
     // fake botmux home and no job directory exists yet.
     expect(got).toContain(BACKGROUND_JOBS_HOME_ROOT);
@@ -191,9 +207,58 @@ describe('enumerateScratchSecretPaths', () => {
     // login, which may happen while a scratch session runs.
     const customData = join(root, 'custom-state', 'data');
     const got = new Set(enumerateScratchSecretPaths({ botmuxHomes: [], dataDirs: [customData, data()], sessionId: 'sess-1' }).denyPaths);
-    for (const dir of ['vc-meeting-daemon-auth', 'bytedcli-home', 'oauth-pending', 'oauth-claims', '.dashboard-secret.dispatch-launch-keys', 'session-turns', 'cli-identity']) {
+    for (const dir of ['vc-meeting-daemon-auth', 'bytedcli-home', 'lark-cli-home', 'oauth-pending', 'oauth-claims', '.dashboard-secret.dispatch-launch-keys', 'session-turns', 'cli-identity']) {
       expect(got.has(join(data(), dir)), dir).toBe(true);
       expect(got.has(join(customData, dir)), `custom:${dir}`).toBe(true);
+    }
+  });
+
+  it('seals a marked custom session-temp root and carves only this session tree', () => {
+    const customRoot = join(root, 'custom-session-tmp');
+    const own = join(customRoot, 'profile1', 'sess-1');
+    const sibling = join(customRoot, 'profile1', 'sess-OTHER');
+    mkdirSync(own, { recursive: true });
+    mkdirSync(sibling, { recursive: true });
+    writeFileSync(join(customRoot, '.botmux-session-tmp-root'), 'botmux-session-tmp-v1\n');
+    const secret = enumerateScratchSecretPaths({
+      botmuxHomes: [],
+      dataDirs: [],
+      homeDir: home(),
+      sessionScratchDir: own,
+    });
+    expect(secret.denyPaths).toContain(realpathSync(customRoot));
+    expect(secret.writableCarvePaths).toEqual([realpathSync(own)]);
+    expect(secret.writableCarvePaths).not.toContain(realpathSync(sibling));
+  });
+
+  it('refuses to seal an unmarked directory as a session-temp root', () => {
+    const untrustedRoot = join(root, 'untrusted-session-tmp');
+    const own = join(untrustedRoot, 'profile1', 'sess-1');
+    mkdirSync(own, { recursive: true });
+    const secret = enumerateScratchSecretPaths({
+      botmuxHomes: [],
+      dataDirs: [],
+      homeDir: home(),
+      sessionScratchDir: own,
+    });
+    expect(secret.denyPaths).not.toContain(untrustedRoot);
+    expect(secret.writableCarvePaths).toEqual([]);
+  });
+
+  it('masks an operator-configured LARKDEV_AUTH_DIR in addition to the default login root', () => {
+    const configured = join(root, 'larkdev-auth');
+    mkdirSync(configured, { recursive: true });
+    process.env.LARKDEV_AUTH_DIR = configured;
+    try {
+      const got = new Set(enumerateScratchSecretPaths({
+        botmuxHomes: [],
+        dataDirs: [],
+        homeDir: home(),
+      }).denyPaths);
+      expect(got.has(join(home(), '.larkdev', 'auth'))).toBe(true);
+      expect(got.has(configured)).toBe(true);
+    } finally {
+      delete process.env.LARKDEV_AUTH_DIR;
     }
   });
 

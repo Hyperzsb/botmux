@@ -246,6 +246,38 @@ describe('publishTurnCliIdentity — the sender acts as themselves', () => {
     expect(body).toContain('tok-bob');
     expect(body).not.toContain('tok-alice');
   });
+
+  it.each(['lark-cli', 'bytedcli'] as const)('keeps %s on the selected user and denies missing credentials under legacy bot-identity fallback', async tool => {
+    const config = botConfig({ enabled: true, tools: [tool], fallback: 'bot-identity' });
+    const home = join(dir, 'selected-home');
+    mkdirSync(home);
+    larkHomes.set(ALICE, '/homes/machine-owner');
+    larkHomes.set(BOB, home);
+    bytedcliJwts.set(ALICE, { cloudJwt: 'owner-cloud' });
+    bytedcliJwts.set(BOB, { cloudJwt: 'selected-cloud' });
+    const runner = join(dir, `selected-runner-${tool}`);
+    const proof = join(dir, `selected-proof-${tool}`);
+    writeFileSync(runner, '#!/bin/sh\ncat "$BOTMUX_TEST_PROOF_FILE"\n', { mode: 0o755 });
+    const wrapper = join(dir, `selected-wrapper-${tool}`);
+    writeFileSync(wrapper, renderIdentityWrapper(tool, '/usr/bin/printenv', 'proven', [runner]));
+    const env = { PATH: '/usr/bin:/bin', SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION, BOTMUX_TEST_PROOF_FILE: proof };
+    const execute = () => spawnSync('/bin/sh', [wrapper, tool === 'bytedcli' ? 'BYTEDCLI_USER_CLOUD_JWT' : 'HOME'], { env, encoding: 'utf8' });
+    await publish(config, BOB);
+    const { publishActiveTurn } = await import('../src/core/cli-identity.js');
+    publishActiveTurn(dir, SESSION, 'turn-default');
+    writeFileSync(proof, identityBody(tool));
+    const selected = execute();
+    expect(selected.status, selected.stderr).toBe(0);
+    expect(selected.stdout.trim()).toBe(tool === 'bytedcli' ? 'selected-cloud' : home);
+    larkHomes.delete(BOB);
+    bytedcliJwts.delete(BOB);
+    await publish(config, BOB);
+    writeFileSync(proof, identityBody(tool));
+    const refused = execute();
+    expect(refused.status).toBe(77);
+    expect(refused.stdout).not.toContain('owner-cloud');
+    expect(refused.stdout).not.toContain('/homes/machine-owner');
+  });
 });
 
 // These are the ones that matter. Each scenario must DELETE the file, because a
@@ -311,8 +343,8 @@ describe('publishTurnCliIdentity — withholding removes, never inherits', () =>
     expect(identityBody('lark-cli')).toContain('[reason=no_sender]');
   });
 
-  it('reports needs-authorization instead of degrading under fallback: none', async () => {
-    const config = botConfig({ enabled: true, tools: ['lark-cli'] });
+  it.each(['none', 'bot-identity'] as const)('reports needs-authorization instead of degrading under fallback: %s', async fallback => {
+    const config = botConfig({ enabled: true, tools: ['lark-cli'], fallback });
     const outcomes = await publish(config, BOB);
     expect(identityBody('lark-cli')).toContain('飞书');
     expect(outcomes.find(o => o.tool === 'lark-cli')?.state).toBe('needs-authorization');
