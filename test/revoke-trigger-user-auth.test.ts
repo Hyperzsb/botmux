@@ -619,8 +619,8 @@ describe('cli epoch gates', () => {
   });
   const LARK_LOGIN = JSON.stringify({ verification_url: 'https://example.test/lark', device_code: 'dc' });
 
-  function plantIssuer(openId: string) {
-    const root = join(dataDir(), `lark-cli-issuer-${openId}`);
+  function plantPersonalApp(openId: string) {
+    const root = join(dataDir(), 'lark-cli-home', openId);
     mkdirSync(join(root, '.lark-cli'), { recursive: true });
     mkdirSync(join(root, '.local', 'share', 'lark-cli'), { recursive: true });
     writeFileSync(join(root, '.lark-cli', 'config.json'), JSON.stringify({
@@ -669,7 +669,7 @@ describe('cli epoch gates', () => {
 
   it('drops a lark-cli login whose CLI returns after revoke, and a later login stamps the new epoch', async () => {
     const { lark, epoch } = await loadRevoke();
-    plantIssuer(ALICE);
+    plantPersonalApp(ALICE);
     scriptSpawn = (args, home) => {
       if (!args.includes('--no-wait') || !home) return undefined;
       writeLarkToken(home, ALICE);
@@ -678,6 +678,29 @@ describe('cli epoch gates', () => {
     };
     expect(await lark.beginLarkCliLogin(ALICE)).toBeNull();
     expect(lark.hasLarkCliHome(ALICE)).toBe(false);
+    // Revocation also retires the app selected in this HOME; a later login must
+    // reselect one through config init before user authorization can start.
+    expect(lark.hasPersonalLarkCliApp(ALICE)).toBe(false);
+
+    lark.__setLarkCliAppSetupRunnerForTest(async (home) => {
+      mkdirSync(join(home, '.lark-cli'), { recursive: true });
+      writeFileSync(join(home, '.lark-cli', 'config.json'), JSON.stringify({
+        apps: [{ appId: APP, brand: 'feishu', lang: 'zh', users: [] }],
+      }));
+      return {
+        ok: true,
+        stdout: 'https://open.feishu.cn/page/cli?user_code=RESELECT',
+        stderr: '',
+      };
+    });
+    const setup = await lark.beginLarkCliLogin(ALICE);
+    lark.__setLarkCliAppSetupRunnerForTest(null);
+    expect(setup).toMatchObject({
+      stage: 'app-setup',
+      authUrl: 'https://open.feishu.cn/page/cli?user_code=RESELECT',
+    });
+    const home = lark.larkCliHomeFor(ALICE);
+    expect(readFileSync(join(home, '.botmux-auth-epoch'), 'utf8').trim()).toBe('1');
 
     scriptSpawn = (args, home) => {
       if (!args.includes('--no-wait') || !home) return undefined;
@@ -686,7 +709,6 @@ describe('cli epoch gates', () => {
     };
     const again = await lark.beginLarkCliLogin(ALICE);
     expect(again?.authUrl).toBe('https://example.test/lark');
-    const home = lark.larkCliHomeFor(ALICE);
     expect(readFileSync(join(home, '.botmux-auth-epoch'), 'utf8').trim()).toBe('1');
     expect(lark.hasLarkCliHome(ALICE)).toBe(true);
   });
