@@ -499,12 +499,25 @@ export function credentialSourceOf(
   return (capability ? source[capability] : undefined) ?? source.default ?? 'auto';
 }
 
+/** The governed tools of this policy right now. Parsed configs always carry
+ *  `tools` (derived from `capabilities` when that is set); hand-built configs
+ *  may omit it, in which case `capabilities` is expanded or the historical
+ *  default applies. */
+export function governedTriggerUserAuthTools(
+  config: Pick<TriggerUserAuthConfig, 'enabled' | 'tools' | 'capabilities'> | null | undefined,
+): TriggerUserAuthTool[] {
+  if (!config?.enabled) return [];
+  if (Array.isArray(config.tools)) return config.tools;
+  if (Array.isArray(config.capabilities)) return toolsForCapabilities(config.capabilities);
+  return [...TRIGGER_USER_AUTH_DEFAULT_TOOLS];
+}
+
 /** Whether this policy governs `tool` right now. */
 export function triggerUserAuthApplies(
   config: TriggerUserAuthConfig | null | undefined,
   tool: TriggerUserAuthTool,
 ): boolean {
-  return !!config?.enabled && config.tools.includes(tool);
+  return governedTriggerUserAuthTools(config).includes(tool);
 }
 
 /** Whether a `--mention` handoff from this bot can carry the turn's sender to

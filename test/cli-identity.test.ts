@@ -2098,7 +2098,7 @@ printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
     });
     publishActiveTurn(dir, SESSION, 'turn-a');
 
-    const out = execFileSync(wrapper, [], {
+    const out = execFileSync(wrapper, ['userinfo'], {
       encoding: 'utf8', input: 'from-stdin\n',
       env: {
         PATH: `${attacker}:/usr/bin:/bin`, MARKER: marker, TMPDIR: dir,

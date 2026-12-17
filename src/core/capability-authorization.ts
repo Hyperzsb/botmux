@@ -143,7 +143,8 @@ export async function missingAuthorizationEntries(botConfig: BotConfig, openId: 
   const policy = policyFromConfig(botConfig.triggerUserAuth);
   const entries: AuthorizationEntry[] = [];
   for (const tool of TRIGGER_USER_AUTH_TOOLS) {
-    if (tool === except || skipProviders?.has(tool) || !policy.capabilities.has(capabilityOfTool(tool))) continue;
+    if (tool === except || skipProviders?.has(tool) || !policy.tools.has(tool)
+      || !policy.capabilities.has(capabilityOfTool(tool))) continue;
     if (known?.provider !== tool) {
       // A session bound to the lark tool resolves lark-cli itself.
       if (tool === 'lark-cli' && larkToolBindingEnabled(botConfig)) continue;

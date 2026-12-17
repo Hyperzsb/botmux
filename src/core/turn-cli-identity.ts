@@ -317,6 +317,7 @@ async function publishToolIdentity(
   }
   if (isByteCloudTool(tool) && bytecloudExportBlocked(sessionDataDir, sessionId, botConfig.triggerUserAuth)) return { tool, state: 'off' };
   const policy = policyFromConfig(botConfig.triggerUserAuth);
+  if (!policy.tools.has(tool)) return { tool, state: 'off' };
   const delegated = args.delegatedIdentity;
   const principal = delegated ? { openId: delegated.credentialOpenId } : senderOpenId ? { openId: senderOpenId } : null;
   try {
@@ -504,7 +505,8 @@ function credentialRouteStillCurrent(
   try {
     const current = policyFromConfig(live);
     const capability = capabilityOfTool(tool);
-    return current.capabilities.has(capability) === captured.capabilities.has(capability)
+    return current.tools.has(tool) === captured.tools.has(tool)
+      && current.capabilities.has(capability) === captured.capabilities.has(capability)
       && current.credentialSources[capability] === captured.credentialSources[capability];
   } catch { return false; }
 }
@@ -722,7 +724,8 @@ function platformPublicationStillAllowed(entry: PlatformBytedcliPublication, arg
     || !publicationValid(entry.validateBeforeWrite) || !args.executionStillCurrent()) return false;
   const policy = args.currentPolicy();
   const effective = policyFromConfig(policy);
-  return effective.capabilities.has('bytecloud') && effective.credentialSources.bytecloud !== 'local'
+  return effective.tools.has('bytedcli') && effective.capabilities.has('bytecloud')
+    && effective.credentialSources.bytecloud !== 'local'
     && allowsPersonalIdentityForTurn(turnId, policy);
 }
 
@@ -1205,7 +1208,7 @@ function policyStillWants(
   if (isByteCloudTool(entry.tool) && bytecloudExportBlocked(entry.sessionDataDir, entry.sessionId, policy)) return undefined;
   const current = policyFromConfig(policy);
   const capability = capabilityOfTool(entry.tool);
-  if (!current.capabilities.has(capability)) return undefined;
+  if (!current.tools.has(entry.tool) || !current.capabilities.has(capability)) return undefined;
   const platformUrl = platformBindingUrlForTransport((fallbackConfig ?? entry.botConfig).larkTransport);
   return entry.source === 'local'
     ? (localCredentialSourceAllowed(current, entry.tool, platformUrl) ? current : undefined)

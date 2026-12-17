@@ -47,6 +47,7 @@ const bytedcliJwts = new Map<string, { cloudJwt: string; codeJwt?: string }>();
 vi.mock('../src/services/bytedcli-auth.js', () => ({
   renewBytedcliJwts: vi.fn(async () => null),
   mintBytedcliJwts: vi.fn(async (openId: string) => bytedcliJwts.get(openId) ?? null),
+  mintByteCloudUserJwts: vi.fn(async () => null),
   beginBytedcliLogin: vi.fn(async () => ({
     authUrl: 'https://cloud.example.com/auth?state=auto',
     completeToken: 'tok-auto',
@@ -65,6 +66,7 @@ const pendingChallenges = new Set<string>();
 const resolveLarkCliHomeForTurn = vi.fn(async (openId: string) => larkHomes.get(openId) ?? null);
 vi.mock('../src/services/lark-cli-auth.js', () => ({
   resolveLarkCliHomeForTurn: (openId: string) => resolveLarkCliHomeForTurn(openId),
+  materializeLarkCliHomeForSession: (openId: string) => resolveLarkCliHomeForTurn(openId),
   pendingLarkCliChallenge: vi.fn((openId: string) => pendingChallenges.has(openId) ? { deviceCode: 'dc' } : null),
   beginLarkCliLogin: vi.fn(async () => ({ authUrl: 'https://example.com/lark-device' })),
   // capability-authorization 的本地登录态检查拉入此命名导出；vitest 容忍缺导出、bun link 期拒绝，本测试不走该路径。
@@ -228,23 +230,24 @@ it('builds separate platform and local entries when an unattended run needs both
 });
 
 describe('publishTurnCliIdentity — the sender acts as themselves', () => {
-  it('publishes the sender\'s own token', async () => {
-    tokens.set(`${APP}|${ALICE}`, 'tok-alice');
+  it('publishes the sender\'s own personal HOME', async () => {
+    larkHomes.set(ALICE, '/homes/alice-personal-app');
     const outcomes = await publish(botConfig(), ALICE);
     expect(outcomes.find(o => o.tool === 'lark-cli')?.state).toBe('user');
     const body = identityBody('lark-cli');
-    expect(body).toContain('tok-alice');
-    expect(body).toContain(APP);
+    expect(body).toContain("BOTMUX_IDENTITY_HOME='/homes/alice-personal-app'");
+    expect(body).not.toContain('LARKSUITE_CLI_USER_ACCESS_TOKEN');
+    expect(body).not.toContain(APP);
   });
 
   it('swaps the acting identity when a different person speaks next', async () => {
-    tokens.set(`${APP}|${ALICE}`, 'tok-alice');
-    tokens.set(`${APP}|${BOB}`, 'tok-bob');
+    larkHomes.set(ALICE, '/homes/alice-personal-app');
+    larkHomes.set(BOB, '/homes/bob-personal-app');
     await publish(botConfig(), ALICE);
     await publish(botConfig(), BOB);
     const body = identityBody('lark-cli');
-    expect(body).toContain('tok-bob');
-    expect(body).not.toContain('tok-alice');
+    expect(body).toContain('/homes/bob-personal-app');
+    expect(body).not.toContain('/homes/alice-personal-app');
   });
 
   it.each(['lark-cli', 'bytedcli'] as const)('keeps %s on the selected user and denies missing credentials under legacy bot-identity fallback', async tool => {
@@ -285,7 +288,7 @@ describe('publishTurnCliIdentity — the sender acts as themselves', () => {
 // and with the wrong name in the audit trail.
 describe('publishTurnCliIdentity — withholding removes, never inherits', () => {
   it('denies with a device link when the new sender has not authorized', async () => {
-    tokens.set(`${APP}|${ALICE}`, 'tok-alice');
+    larkHomes.set(ALICE, '/homes/alice-personal-app');
     await publish(botConfig(), ALICE);
     expect(published('lark-cli')).toBe(true);
 
@@ -295,7 +298,7 @@ describe('publishTurnCliIdentity — withholding removes, never inherits', () =>
     const outcomes = await publish(botConfig(), BOB);
     expect(outcomes.find(o => o.tool === 'lark-cli')?.state).toBe('needs-authorization');
     const body = identityBody('lark-cli');
-    expect(body).not.toContain('tok-alice');
+    expect(body).not.toContain('/homes/alice-personal-app');
     expect(body).toContain("BOTMUX_IDENTITY_MODE='denied'");
     expect(body).toContain('https://example.com/lark-device');
     expect(body).toContain('[reason=not_authorized]');
@@ -335,11 +338,11 @@ describe('publishTurnCliIdentity — withholding removes, never inherits', () =>
   // trigger user. Reaching for the session creator's or owner's credentials to
   // fill that gap is exactly the borrowing this feature removes.
   it('denies (no link) when the turn has no human sender', async () => {
-    tokens.set(`${APP}|${ALICE}`, 'tok-alice');
+    larkHomes.set(ALICE, '/homes/alice-personal-app');
     await publish(botConfig(), ALICE);
     const outcomes = await publish(botConfig(), undefined);
     expect(outcomes.find(o => o.tool === 'lark-cli')?.state).toBe('needs-authorization');
-    expect(identityBody('lark-cli')).not.toContain('tok-alice');
+    expect(identityBody('lark-cli')).not.toContain('/homes/alice-personal-app');
     expect(identityBody('lark-cli')).toContain('[reason=no_sender]');
   });
 
@@ -360,10 +363,10 @@ describe('publishTurnCliIdentity — withholding removes, never inherits', () =>
   // bytedcli authenticates against ByteCloud SSO, a different provider from Lark
   // OAuth — a Lark token cannot become a ByteCloud JWT. It must report "not
   // authorized" rather than quietly using the machine's own SSO session.
-  it('never fabricates a bytedcli identity from a Lark token', async () => {
+  it('never fabricates a bytedcli identity from a personal Lark HOME', async () => {
     // Authorized for Feishu, NOT for ByteCloud — a real and common state, since
     // they are different identity providers with no conversion between them.
-    tokens.set(`${APP}|${ALICE}`, 'tok-alice');
+    larkHomes.set(ALICE, '/homes/alice-personal-app');
     const config = botConfig({ enabled: true, tools: ['lark-cli', 'bytedcli'] });
     const outcomes = await publish(config, ALICE);
     expect(outcomes.find(o => o.tool === 'lark-cli')?.state).toBe('user');
@@ -378,10 +381,13 @@ describe('publishTurnCliIdentity — withholding removes, never inherits', () =>
     // authorize the other provider and hit this same refusal again.
     expect(body).toContain('ByteCloud');
     expect(body).not.toContain('飞书');
-    expect(body).toContain('https://cloud.example.com/auth?state=auto');
-    // Friendly one-time framing: it names the tool/provider and says authorize once.
+    // ByteCloud login cannot be started safely until the caller supplies the
+    // concrete credential site; the refusal therefore gives the site-aware
+    // command instead of minting a default-CN link.
+    expect(body).not.toContain('https://cloud.example.com/auth?state=auto');
     expect(body).toContain('bytedcli');
-    expect(body).toMatch(/只需授权这一次|authorize just once/i);
+    expect(body).toContain('/login bytedcli <site>');
+    expect(body).toContain('/login status <site>');
     // Someone refused for lack of authorization usually has no stored name, so
     // the nameless path is the common one — it must read as a sentence, not
     // print a raw open_id back at the person.
@@ -427,7 +433,7 @@ describe('publishTurnCliIdentity — withholding removes, never inherits', () =>
 // cli-identity.test.ts for what it does with this.
 describe('publishTurnCliIdentity — turn stamping', () => {
   it('stamps the turn on published credentials', async () => {
-    tokens.set(`${APP}|${ALICE}`, 'tok-alice');
+    larkHomes.set(ALICE, '/homes/alice-personal-app');
     await publish(botConfig(), ALICE, 'turn-A');
     expect(identityBody('lark-cli', 'turn-A')).toContain("BOTMUX_IDENTITY_TURN='turn-A'");
   });
@@ -453,7 +459,7 @@ describe('publishTurnCliIdentity — an off policy touches nothing', () => {
   });
 
   it('reports off for a tool outside the selected set', async () => {
-    tokens.set(`${APP}|${ALICE}`, 'tok-alice');
+    larkHomes.set(ALICE, '/homes/alice-personal-app');
     const outcomes = await publish(botConfig({ enabled: true, tools: ['lark-cli'] }), ALICE);
     expect(outcomes.find(o => o.tool === 'bytedcli')?.state).toBe('off');
   });
@@ -465,38 +471,36 @@ describe('publishTurnCliIdentity — an off policy touches nothing', () => {
 });
 
 describe('publishTurnCliIdentity — failures fail closed', () => {
-  it('withholds rather than propagating when the token store throws', async () => {
-    const { resolveUserToken } = await import('../src/utils/user-token.js');
-    tokens.set(`${APP}|${ALICE}`, 'tok-alice');
+  it('withholds rather than propagating when the personal HOME resolver throws', async () => {
+    larkHomes.set(ALICE, '/homes/alice-personal-app');
     await publish(botConfig(), ALICE);
     expect(published('lark-cli')).toBe(true);
 
-    vi.mocked(resolveUserToken).mockRejectedValueOnce(new Error('keychain unavailable'));
+    resolveLarkCliHomeForTurn.mockRejectedValueOnce(new Error('personal credential store unavailable'));
     const outcomes = await publish(botConfig(), ALICE);
     // The turn survives, and the stale identity is gone. A store outage lands on
     // the same policy as "never authorized" — a refusal with a link, never a
     // borrowed or machine identity.
     expect(outcomes.find(o => o.tool === 'lark-cli')?.state).toBe('needs-authorization');
-    expect(identityBody('lark-cli')).not.toContain('tok-alice');
+    expect(identityBody('lark-cli')).not.toContain('/homes/alice-personal-app');
   });
 
-  it('uses a hosted bot legacy user token without requiring an AppSecret', async () => {
-    tokens.set(`${APP}|${ALICE}`, 'hosted-legacy-token');
-    const outcomes = await publish({
-      ...botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'local' }),
-      larkAppSecret: '',
-      larkTransport: { mode: 'hosted', platformUrl: 'https://platform.example.test', credentialRef: '/private/hosted.json' },
-    }, ALICE);
-    expect(outcomes.find(o => o.tool === 'lark-cli')?.state).toBe('user');
-    expect(identityBody('lark-cli')).toContain('hosted-legacy-token');
-    expect(identityBody('lark-cli')).not.toContain("BOTMUX_IDENTITY_MODE='denied'");
+  it('automatically embeds the first-use personal-app link without requiring /login', async () => {
+    vi.mocked(beginLarkCliLogin).mockResolvedValueOnce({
+      authUrl: 'https://open.feishu.cn/page/cli?user_code=PERSONAL',
+      stage: 'app-setup',
+    });
+    const outcomes = await publish(botConfig(), ALICE);
+    expect(outcomes.find(o => o.tool === 'lark-cli')?.state).toBe('needs-authorization');
+    const body = identityBody('lark-cli');
+    expect(body).toContain('https://open.feishu.cn/page/cli?user_code=PERSONAL');
+    expect(body).toContain('选择之前已经创建的应用');
+    expect(body).not.toContain('发一条 /login');
   });
 
-  // Without app credentials there is no bot identity to fall back to either —
-  // running as the bot needs the very app id and secret that are missing. So
-  // this degrades to a refusal, not to "run it and see".
-  it('refuses when the bot has no app credentials to pair with the token', async () => {
-    tokens.set(`|${ALICE}`, 'tok');
+  // Missing Bot app credentials must not resurrect the legacy Bot-app token
+  // fallback. With no personal HOME, lark-cli stays denied.
+  it('refuses when the bot has no app credentials and no personal HOME', async () => {
     const outcomes = await publish(
       { larkAppId: '', larkAppSecret: '', brand: 'feishu', triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, tools: ['lark-cli'] }) } as any,
       ALICE,
@@ -520,7 +524,11 @@ describe('verified cross-bot delegation', () => {
     bytedcliJwts.set(ALICE, { cloudJwt: 'alice-cloud' });
     bytedcliJwts.set('ou_source_bot', { cloudJwt: 'wrong-bot' });
     larkHomes.set(ALICE, '/isolated/alice');
-    expect(await delegated()).toEqual([{ tool: 'lark-cli', state: 'user' }, { tool: 'bytedcli', state: 'user' }]);
+    expect(await delegated()).toEqual([
+      { tool: 'lark-cli', state: 'user' },
+      { tool: 'bytedcli', state: 'user' },
+      { tool: 'larkdev', state: 'off' },
+    ]);
     expect(identityBody('lark-cli', 'om_delegated')).toContain('/isolated/alice');
     const env = identityBody('bytedcli', 'om_delegated');
     expect(env).toContain('alice-cloud');
@@ -537,16 +545,17 @@ describe('verified cross-bot delegation', () => {
     expect(env).toContain('report --dispatch-root om_dispatch');
     expect(env).toContain('Do not ask a bot to log in');
   });
-  it('does not forward source-app OAuth as a target-app token', async () => {
-    tokens.set(`cli_source|${ALICE}`, 'source-oauth');
+  it('accepts only the original user\'s personal HOME across apps', async () => {
     await delegated();
-    expect(identityBody('lark-cli', 'om_delegated')).not.toContain('source-oauth');
-    tokens.set(`${APP}|ou_alice_target`, 'target-oauth');
+    expect(identityBody('lark-cli', 'om_delegated')).toContain("BOTMUX_IDENTITY_MODE='denied'");
+    larkHomes.set(ALICE, '/isolated/alice-personal-app');
     await delegated();
-    expect(identityBody('lark-cli', 'om_delegated')).toContain('target-oauth');
+    const body = identityBody('lark-cli', 'om_delegated');
+    expect(body).toContain('/isolated/alice-personal-app');
+    expect(body).not.toContain(APP);
   });
-  it('uses target-app legacy OAuth for a hosted receiver without an AppSecret', async () => {
-    tokens.set(`${APP}|ou_alice_target`, 'hosted-target-oauth');
+  it('uses the original user\'s personal HOME for a hosted receiver without an AppSecret', async () => {
+    larkHomes.set(ALICE, '/isolated/alice-personal-app');
     const out = await publishTurnCliIdentity({
       botConfig: {
         ...botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'local' }),
@@ -557,14 +566,16 @@ describe('verified cross-bot delegation', () => {
       delegatedIdentity: { ...delegatedIdentity, tools: ['lark-cli'] },
     });
     expect(out.find(outcome => outcome.tool === 'lark-cli')?.state).toBe('user');
-    expect(identityBody('lark-cli', 'om_hosted_delegated')).toContain('hosted-target-oauth');
+    expect(identityBody('lark-cli', 'om_hosted_delegated')).toContain('/isolated/alice-personal-app');
   });
 
   it('target cannot widen delegated tool permissions', async () => {
     bytedcliJwts.set(ALICE, { cloudJwt: 'alice-cloud' });
     larkHomes.set(ALICE, '/isolated/alice');
     expect(await delegated('om_narrow', ['bytedcli'])).toEqual([
-      { tool: 'lark-cli', state: 'needs-authorization' }, { tool: 'bytedcli', state: 'user' },
+      { tool: 'lark-cli', state: 'needs-authorization' },
+      { tool: 'bytedcli', state: 'user' },
+      { tool: 'larkdev', state: 'off' },
     ]);
     expect(identityBody('lark-cli', 'om_narrow')).not.toContain('/isolated/alice');
   });
@@ -612,7 +623,7 @@ describe('queued identities stay separate from the executing task', () => {
       } } : {}),
     });
     const run = () => spawnSync('/bin/sh', [wrapper,
-      tool === 'bytedcli' ? 'BYTEDCLI_USER_CLOUD_JWT' : 'LARKSUITE_CLI_USER_ACCESS_TOKEN'], {
+      tool === 'bytedcli' ? 'BYTEDCLI_USER_CLOUD_JWT' : 'HOME'], {
       env: { PATH: '/usr/bin:/bin', SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION, BOTMUX_TEST_PROOF_FILE: proofFile },
       encoding: 'utf8',
     });
@@ -623,24 +634,27 @@ describe('queued identities stay separate from the executing task', () => {
       writeFileSync(proofFile, recallProvenIdentityContent(dir, SESSION, `turn-${user}`, tool)!);
     };
     for (const user of users) {
-      tokens.set(`${APP}|${targetId(user)}`, `credential-${user}`);
+      const home = join(dir, `credential-${user}`);
+      mkdirSync(home);
+      larkHomes.set(user, home);
       bytedcliJwts.set(user, { cloudJwt: `credential-${user}` });
     }
+    const expected = (user: string) => tool === 'lark-cli' ? join(dir, `credential-${user}`) : `credential-${user}`;
     await prepare(ALICE);
     beginExecuting(ALICE);
     await prepare(BOB);
     await prepare('ou_charlie');
-    expect(run().stdout.trim()).toBe(`credential-${ALICE}`);
+    expect(run().stdout.trim()).toBe(expected(ALICE));
     for (const user of users.slice(1)) {
       beginExecuting(user);
       const result = run();
       expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout.trim()).toBe(`credential-${user}`);
+      expect(result.stdout.trim()).toBe(expected(user));
     }
     bytedcliJwts.delete(BOB);
-    tokens.delete(`${APP}|${targetId(BOB)}`);
+    larkHomes.delete(BOB);
     await prepare(BOB);
-    expect(run().stdout.trim()).toBe('credential-ou_charlie');
+    expect(run().stdout.trim()).toBe(expected('ou_charlie'));
     beginExecuting(BOB);
     expect(run().status).toBe(77);
   });
@@ -2007,7 +2021,11 @@ describe('publishTurnCliIdentity — tools are prepared concurrently', () => {
     const run = publish(both(), ALICE, 'turn-par');
     await vi.waitFor(() => expect(minted.mock.calls.length).toBe(before + 1));
     lark.resolve('/isolated/alice');
-    expect(await run).toEqual([{ tool: 'lark-cli', state: 'user' }, { tool: 'bytedcli', state: 'user' }]);
+    expect(await run).toEqual([
+      { tool: 'lark-cli', state: 'user' },
+      { tool: 'bytedcli', state: 'user' },
+      { tool: 'larkdev', state: 'off' },
+    ]);
     expect(identityBody('lark-cli', 'turn-par')).toContain('/isolated/alice');
     expect(identityBody('bytedcli', 'turn-par')).toContain('alice-cloud');
   });
@@ -2032,7 +2050,9 @@ describe('publishTurnCliIdentity — tools are prepared concurrently', () => {
     vi.mocked(provider.mintBytedcliJwts).mockRejectedValueOnce(new Error('provider unavailable'));
     larkHomes.set(ALICE, '/isolated/alice');
     expect(await publish(both(), ALICE, 'turn-iso')).toEqual([
-      { tool: 'lark-cli', state: 'user' }, { tool: 'bytedcli', state: 'unavailable' },
+      { tool: 'lark-cli', state: 'user' },
+      { tool: 'bytedcli', state: 'unavailable' },
+      { tool: 'larkdev', state: 'off' },
     ]);
     expect(identityBody('lark-cli', 'turn-iso')).toContain('/isolated/alice');
     expect(identityBody('bytedcli', 'turn-iso')).toContain('[reason=provider_unavailable]');

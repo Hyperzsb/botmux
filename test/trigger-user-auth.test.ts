@@ -16,6 +16,7 @@ import {
   triggerUserAuthApplies,
   TriggerUserAuthConfigError,
   TRIGGER_USER_AUTH_TOOLS,
+  TRIGGER_USER_AUTH_DEFAULT_TOOLS,
   tokenStoreProtection, credentialSourceOf, delegatesOnMention, dispatchOnlyToolsForTurn } from '../src/services/trigger-user-auth.js';
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 import { BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION } from '../src/core/bytedcli-operation-catalog.js';
@@ -74,15 +75,15 @@ describe('parseTriggerUserAuthConfig', () => {
     expect(parseTriggerUserAuthConfig({})).toEqual({
       enabled: false,
       credentialSource: 'auto',
-      tools: [...TRIGGER_USER_AUTH_TOOLS],
+      tools: [...TRIGGER_USER_AUTH_DEFAULT_TOOLS],
     });
   });
 
-  // Enabling without naming tools means the operator asked for the boundary —
-  // apply it everywhere rather than nowhere.
-  it('enabling without `tools` covers every supported tool', () => {
+  // Omitting `tools` keeps the historical lark-cli + bytedcli default; larkdev
+  // stays explicit opt-in so upgrading cannot silently wrap it.
+  it('enabling without `tools` keeps the historical two-tool default', () => {
     const config = parseTriggerUserAuthConfig({ enabled: true });
-    expect(config?.tools).toEqual([...TRIGGER_USER_AUTH_TOOLS]);
+    expect(config?.tools).toEqual([...TRIGGER_USER_AUTH_DEFAULT_TOOLS]);
   });
 
   it('keeps an explicit single-tool selection and de-duplicates', () => {

@@ -146,10 +146,10 @@ function asRepeat(answer: PlatformAuthorizationRequestResult): PlatformAuthoriza
 
 /** Every platform-backed tool the bot runs as the person: one card covers all of them. */
 function platformTools(botConfig: Pick<BotConfig, 'triggerUserAuth'>): TriggerUserAuthTool[] {
-  const { capabilities, credentialSources } = policyFromConfig(botConfig.triggerUserAuth);
+  const { capabilities, tools, credentialSources } = policyFromConfig(botConfig.triggerUserAuth);
   return TRIGGER_USER_AUTH_TOOLS.filter(tool => {
     const capability = capabilityOfTool(tool);
-    return capabilities.has(capability) && credentialSources[capability] !== 'local';
+    return tools.has(tool) && capabilities.has(capability) && credentialSources[capability] !== 'local';
   });
 }
 
