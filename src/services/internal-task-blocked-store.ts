@@ -7,7 +7,7 @@ import { withFileLockSync } from '../utils/file-lock.js';
 import { canonicalJson } from '../utils/canonical-input-hash.js';
 import type { PlatformAuthorizationReadyReceipt } from '../core/platform-authorization-request.js';
 import type { InternalTaskExecutor } from './internal-task-authority.js';
-export interface InternalTaskBlockRequest { kind:'authentication'|'confirmation'; provider?:'lark-cli'|'bytedcli'|'meego'|'codebase'|'bitscli'; scopes?:string[]; tenant?:string; question?:string }
+export interface InternalTaskBlockRequest { kind:'authentication'|'confirmation'; provider?:'lark-cli'|'bytedcli'|'larkdev'|'meego'|'codebase'|'bitscli'; scopes?:string[]; tenant?:string; question?:string }
 export interface InternalTaskBlockRecord {
  version:1;id:string;parentTaskId:string;taskId:string;planRevision:number;attempt:number;
  executor:InternalTaskExecutor; request:InternalTaskBlockRequest;
@@ -20,7 +20,7 @@ export function validateInternalTaskBlockRequest(v:unknown):asserts v is Interna
  if(!v||typeof v!=='object'||Array.isArray(v))throw new Error('invalid_internal_block');
  const r=v as Record<string,unknown>;
  if(Object.keys(r).some(k=>!['kind','provider','scopes','tenant','question'].includes(k))||!['authentication','confirmation'].includes(String(r.kind)))throw new Error('invalid_internal_block');
- if(r.kind==='authentication'&&(!['lark-cli','bytedcli','meego','codebase','bitscli'].includes(String(r.provider))||r.question!==undefined))throw new Error('invalid_internal_auth_block');
+ if(r.kind==='authentication'&&(!['lark-cli','bytedcli','larkdev','meego','codebase','bitscli'].includes(String(r.provider))||r.question!==undefined))throw new Error('invalid_internal_auth_block');
  if(r.kind==='confirmation'&&(typeof r.question!=='string'||!r.question.trim()||r.question.length>4000||r.provider!==undefined||r.scopes!==undefined||r.tenant!==undefined))throw new Error('invalid_internal_confirmation_block');
  if(r.scopes!==undefined&&(!Array.isArray(r.scopes)||r.scopes.length>128||r.scopes.some(s=>typeof s!=='string'||!/^[A-Za-z0-9_.:-]{1,256}$/.test(s))))throw new Error('invalid_internal_auth_scopes');
  if(r.tenant!==undefined&&(r.provider!=='meego'||typeof r.tenant!=='string'||!/^[a-z0-9_-]{1,64}$/.test(r.tenant)))throw new Error('invalid_internal_auth_tenant');

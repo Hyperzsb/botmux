@@ -28590,7 +28590,7 @@ export function internalTaskWorkerBotConfig<T extends { triggerUserAuth?: import
   // Unknown/missing internal proofs still install the managed wrappers so their
   // host checks deny; native machine credentials are never a fallback.
   return { ...cfg, larkToolBinding: true, triggerUserAuth: { ...cfg.triggerUserAuth,
-    enabled: true, tools: ['lark-cli', 'bytedcli'], capabilities: ['lark-user', 'bytecloud', 'meego'] } };
+    enabled: true, tools: ['lark-cli', 'bytedcli', 'larkdev'], capabilities: ['lark-user', 'bytecloud', 'meego'] } };
 }
 
 export function internalTaskWorkerInitFlags(ds: Pick<DaemonSession, 'session' | 'larkAppId'>): { internalTaskExecution?: true } {

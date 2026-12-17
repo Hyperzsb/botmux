@@ -8637,6 +8637,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
           authUrl: login.authUrl,
           scopes: login.scopes ?? larkCliLoginScopes(scopes),
           expiresIn: 9 * 60,
+          flow: 'device_code',
           poll,
         };
       }

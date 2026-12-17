@@ -7,13 +7,13 @@
  * collection can enumerate which turns still own a pending grant without
  * importing the whole dashboard server.
  */
-import type { requestUserAuthorization } from '../utils/user-token.js';
+import type { UserAuthorizationPollResult, requestUserAuthorization } from '../utils/user-token.js';
+
+/** Provider poll result; personal lark-cli device login also yields a HOME. */
+export type SessionAuthPollResult = UserAuthorizationPollResult | { status: 'ready'; home: string };
 
 /** Provider poll handle; the store never inspects it. */
-export type SessionAuthPoll = () => Promise<
-  Awaited<ReturnType<Awaited<ReturnType<typeof requestUserAuthorization>>['poll']>>
-  | { status: 'ready'; home: string }
->;
+export type SessionAuthPoll = () => Promise<SessionAuthPollResult>;
 
 export type SessionAuthorization = Omit<Awaited<ReturnType<typeof requestUserAuthorization>>, 'poll'> & { poll: SessionAuthPoll };
 
