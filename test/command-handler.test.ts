@@ -10146,7 +10146,7 @@ describe('handleCommand', () => {
   // starting a machine-local device login; `platform` mode never starts one.
   describe('/login with a platform credential source', () => {
     const PAGE = 'https://platform.example.test/credentials';
-    function withPolicy(triggerUserAuth: unknown, bound: boolean, chatType: 'group' | 'p2p' = 'p2p') {
+    function withPolicy(triggerUserAuth: unknown, bound: boolean, chatType: 'group' | 'p2p' = 'p2p', larkToolBinding?: boolean) {
       vi.mocked(platformCredentialsUrl).mockReturnValue(bound ? PAGE : null);
       vi.mocked(askPlatformToAuthorize).mockReset();
       vi.mocked(askPlatformToAuthorize).mockResolvedValue({ kind: 'sent', deduped: false });
@@ -10155,6 +10155,7 @@ describe('handleCommand', () => {
         config: {
           larkAppId: 'app-1', larkAppSecret: 'secret-1', cliId: 'claude-code' as const,
           workingDir: '~/projects', workingDirs: ['~/projects'],
+          ...(larkToolBinding !== undefined ? { larkToolBinding } : {}),
           triggerUserAuth: parseTriggerUserAuthConfig(triggerUserAuth) ?? undefined,
         },
       })) as any);
@@ -10244,7 +10245,7 @@ describe('handleCommand', () => {
       const deps = withPolicy({
         enabled: true, capabilities: ['lark-user', 'bytecloud'],
         credentialSource: { 'lark-user': 'local', bytecloud: 'platform' },
-      }, true);
+      }, true, 'p2p', true);
       (deps as any).activeSessions.get(sessionKey(ROOT_ID, LARK_APP_ID)).worker = null;
       await handleCommand('/login', ROOT_ID, makeLarkMessage('/login lark'), deps, LARK_APP_ID);
       expect(generateAuthUrl).toHaveBeenCalledTimes(1);
@@ -10368,7 +10369,7 @@ describe('handleCommand', () => {
       // The managed binding is on by default; a first /login used to fall to the
       // device-code issuer because the worker had not written its binding file.
       it('governed bot, unbound machine: authorizes the bot app, never the device-code issuer', async () => {
-        const deps = withPolicy({ enabled: true, tools: ['lark-cli'] }, false);
+        const deps = withPolicy({ enabled: true, tools: ['lark-cli'] }, false, 'p2p', true);
         (deps as any).activeSessions.get(sessionKey(ROOT_ID, LARK_APP_ID)).worker = null;
         await handleCommand('/login', ROOT_ID, makeLarkMessage('/login'), deps, LARK_APP_ID);
         expect(beginLarkCliLogin).not.toHaveBeenCalled();

@@ -8830,7 +8830,7 @@ describe('automation user IPC and schedule selection', () => {
       scheduleStore.setScheduleScope(appId);
       vi.spyOn(sessionStore, 'readBotSessionsStrict').mockReturnValue([]);
       registerBot({ larkAppId: appId, larkAppSecret: '', cliId: 'codex', apiOnly: true,
-        allowedUsers: ['ou_creator', 'ou_runner'],
+        allowedUsers: ['ou_creator', 'ou_runner'], defaultWorkingDir: dir,
         triggerUserAuth: { enabled: true, tools: ['bytedcli'], fallback: 'bot-identity' } });
       identities.recordIdentity(appId, { openId: 'ou_runner', type: 'user', interactedAt: 1, unionId: 'on_runner', name: 'Runner' });
       identities.recordIdentity(appId, { openId: 'ou_mentioned', type: 'user', source: 'mention' });

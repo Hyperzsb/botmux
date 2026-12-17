@@ -81,7 +81,8 @@ function larkLogin(openId: string) {
   const dataDir = join(home, '.local', 'share', 'lark-cli');
   mkdirSync(dataDir, { recursive: true });
   mkdirSync(join(home, '.lark-cli'), { recursive: true });
-  writeFileSync(join(home, '.lark-cli', 'config.json'), JSON.stringify({ apps: [] }));
+  writeFileSync(join(home, '.lark-cli', 'config.json'), JSON.stringify({ apps: [{ appId: APP }] }));
+  writeFileSync(join(home, '.botmux-personal-app'), 'v1\n');
   writeFileSync(join(dataDir, `${APP}_${openId}.enc`), ENC);
 }
 

@@ -298,6 +298,7 @@ writeFileSync(join(sibling, 'sibling.txt'), 'SIBLING_TOKEN');
 const script = [
   'cat "$1"',
   'printf written > "$2"',
+  'cat "$2"',
   'cat "$3" 2>/dev/null || echo SIBLING_HIDDEN',
   'printf tamper > "$4" 2>/dev/null || echo SIBLING_RO',
 ].join('; ');

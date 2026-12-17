@@ -298,6 +298,7 @@ describe('IPC routes with triggerUserAuth.allowBotActorOwner', () => {
     botConfig = {
       larkAppId: 'cli_target',
       larkAppSecret: 'target-secret',
+      larkToolBinding: true,
       triggerUserAuth: parseTriggerUserAuthConfig({
         enabled: true,
         capabilities: ['lark-user'],

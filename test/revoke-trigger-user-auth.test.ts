@@ -626,6 +626,7 @@ describe('cli epoch gates', () => {
     writeFileSync(join(root, '.lark-cli', 'config.json'), JSON.stringify({
       apps: [{ appId: APP, brand: 'feishu', lang: 'zh', users: [] }],
     }));
+    writeFileSync(join(root, '.botmux-personal-app'), 'v1\n');
     writeFileSync(join(root, '.local', 'share', 'lark-cli', 'master.key'), 'k');
     writeFileSync(join(root, '.local', 'share', 'lark-cli', `appsecret_${APP}.enc`), 's');
   }
@@ -825,12 +826,14 @@ describe('person-wide revocation of legacy mappings not known yet', () => {
     mkdirSync(join(larkHome, '.lark-cli'), { recursive: true });
     mkdirSync(join(larkHome, '.local', 'share', 'lark-cli'), { recursive: true });
     writeFileSync(join(larkHome, '.lark-cli', 'config.json'), JSON.stringify({ apps: [{ appId: appB }] }));
+    writeFileSync(join(larkHome, '.botmux-personal-app'), 'v1\n');
     writeFileSync(join(larkHome, '.local', 'share', 'lark-cli', `${appB}_${BOB}.enc`), 'legacy-cli-token');
     // Backdate the completed legacy state behind the person-wide tombstone.
     const old = new Date(Date.now() - 10_000);
     utimesSync(tokenPath, old, old);
     utimesSync(join(larkHome, '.local', 'share', 'lark-cli', `${appB}_${BOB}.enc`), old, old);
     utimesSync(join(larkHome, '.lark-cli', 'config.json'), old, old);
+    utimesSync(join(larkHome, '.botmux-personal-app'), old, old);
     // Later directory activity is not a new login; the old credential files
     // still have to lose to the person-wide tombstone.
     mkdirSync(join(larkHome, '.config', 'post-logout-touch'), { recursive: true });

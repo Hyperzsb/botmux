@@ -182,7 +182,7 @@ describe('BOTMUX_AS on the identity routes', () => {
       }
     };
     beforeEach(() => {
-      vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_turn', larkAppSecret: 's', brand: 'feishu',
+      vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_turn', larkAppSecret: 's', brand: 'feishu', larkToolBinding: true,
         triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: ['bytecloud', 'lark-user'], credentialSource: 'local', allowSpeakerSwitch: true }) } } as any);
     });
     it('refuses BOTMUX_AS on every route once someone interjects in a scheduled turn', async () => {
