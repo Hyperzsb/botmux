@@ -23,6 +23,10 @@ const bytedcliJwts = new Map<string, { cloudJwt: string; codeJwt?: string }>();
 vi.mock('../src/services/bytedcli-auth.js', () => ({
   renewBytedcliJwts: vi.fn(async () => renewed),
   mintBytedcliJwts: vi.fn(async (openId: string) => bytedcliJwts.get(openId) ?? null),
+  mintByteCloudUserJwts: vi.fn(async (openId: string) => {
+    const j = bytedcliJwts.get(openId);
+    return j ? { cn: j.cloudJwt } : null;
+  }),
   beginBytedcliLogin: vi.fn(async () => ({ authUrl: 'https://cloud.example.test/auth', completeToken: 'tok' })),
   describeBytedcliAuth: vi.fn(async (openId: string) => ({ state: bytedcliJwts.has(openId) ? 'authorized' : 'needs-login' })),
 }));
@@ -68,7 +72,7 @@ const { publishTurnCliIdentity } = await import('../src/core/turn-cli-identity.j
 const { recallProvenIdentityContent, forgetProvenIdentityContent } = await import('../src/core/cli-identity.js');
 const { parseTriggerUserAuthConfig } = await import('../src/services/trigger-user-auth.js');
 const { beginBytedcliLogin } = await import('../src/services/bytedcli-auth.js');
-const { beginLarkCliLogin } = await import('../src/services/lark-cli-auth.js');
+const { beginLarkCliLogin, describeLarkCliAuth } = await import('../src/services/lark-cli-auth.js');
 const { requestMeegoLogin, confirmMeegoLoginLinkDelivery } = await import('../src/services/meego-auth.js');
 const { requestUnattendedAuthorization, noticeUnattendedLapse, missingAuthorizationEntries, clearRestoredLapses, offerAuthorizationAtCreation, clearAuthorizationNoticesForUser, __resetUnattendedNoticesForTest } = await import('../src/core/capability-authorization.js');
 const { __setPlatformCredentialDepsForTest } = await import('../src/core/platform-credential-source.js');
@@ -170,8 +174,9 @@ describe('Meego authorization stays on demand', () => {
 describe('capability switch table decides what is published', () => {
   it('bytecloud on, meego off: ByteCloud identity with companions, no Meego store', async () => {
     const outcomes = await publish({ enabled: true, capabilities: ['bytecloud'] });
-    expect(outcomes).toEqual([{ tool: 'lark-cli', state: 'off' }, { tool: 'bytedcli', state: 'user' }]);
-    expect(body('bytedcli')).toContain("BYTEDCLI_USER_CLOUD_JWT='cloud-jwt'");
+    expect(outcomes).toEqual([{ tool: 'lark-cli', state: 'off' }, { tool: 'bytedcli', state: 'user' }, { tool: 'larkdev', state: 'off' }]);
+    expect(body('bytedcli')).toContain("BOTMUX_IDENTITY_MODE='bytedcli-user'");
+    expect(body('bytedcli')).toContain("BYTECLOUD_CLI_API_JWT_TOKEN_CN='cloud-jwt'");
     expect(body('bytedcli')).not.toContain('BOTMUX_MEEGO_HOME');
     expect(body('codebase')).toContain("CODEBASE_CLI_USER_JWT='code-jwt'");
     expect(body('bitscli')).toContain("AIME_USER_CLOUD_JWT='cloud-jwt'");
@@ -180,7 +185,7 @@ describe('capability switch table decides what is published', () => {
 
   it('bytecloud and meego on: the person\'s Meego store is published too', async () => {
     await publish({ enabled: true, capabilities: ['bytecloud', 'meego'] });
-    expect(body('bytedcli')).toContain("BYTEDCLI_USER_CLOUD_JWT='cloud-jwt'");
+    expect(body('bytedcli')).toContain("BYTECLOUD_CLI_API_JWT_TOKEN_CN='cloud-jwt'");
     expect(body('bytedcli')).toContain('BOTMUX_MEEGO_HOME=');
   });
 
@@ -192,7 +197,7 @@ describe('capability switch table decides what is published', () => {
 
   it('meego on, bytecloud off: Meego-only identity, no ByteCloud JWT and no companions', async () => {
     const outcomes = await publish({ enabled: true, capabilities: ['meego'] });
-    expect(outcomes).toEqual([{ tool: 'lark-cli', state: 'off' }, { tool: 'bytedcli', state: 'user' }]);
+    expect(outcomes).toEqual([{ tool: 'lark-cli', state: 'off' }, { tool: 'bytedcli', state: 'user' }, { tool: 'larkdev', state: 'off' }]);
     expect(body('bytedcli')).toContain('BOTMUX_MEEGO_HOME=');
     expect(body('bytedcli')).not.toContain('CLOUD_JWT');
     expect(body('codebase')).toBeUndefined();
@@ -268,8 +273,9 @@ describe('unattended turns (scheduled and background)', () => {
 
   it.each([SCHEDULED, BACKGROUND, 'trg_abc123', 'workflow-event:run-1'])('%s with the creator\'s credentials: runs as the creator and is marked unattended, bitscli included', async turnId => {
     await run(turnId, { enabled: true, capabilities: ['bytecloud'] });
+    expect(at(turnId, 'bytedcli')).toContain("BOTMUX_IDENTITY_MODE='bytedcli-user'");
+    expect(at(turnId, 'bitscli')).toContain("BOTMUX_IDENTITY_MODE='user'");
     for (const tool of ['bytedcli', 'bitscli'] as const) {
-      expect(at(turnId, tool)).toContain("BOTMUX_IDENTITY_MODE='user'");
       expect(at(turnId, tool)).toContain("BOTMUX_IDENTITY_UNATTENDED='1'");
     }
     expect(at(turnId, 'bitscli')).toContain("AIME_USER_CLOUD_JWT='cloud-jwt'");
@@ -292,7 +298,7 @@ describe('unattended turns (scheduled and background)', () => {
     bytedcliJwts.clear();
     await run(TURN, { enabled: true, capabilities: ['bytecloud'] }, true);
     expect(at(TURN, 'bytedcli')).not.toContain('UNATTENDED');
-    expect(at(TURN, 'bytedcli')).toContain('https://cloud.example.test/auth');
+    expect(at(TURN, 'bytedcli')).toContain('/login bytedcli <site>');
   });
 
   it('capabilities are read at fire time: ByteCloud off publishes nothing for it', async () => {
@@ -595,7 +601,7 @@ describe('unattended turns (scheduled and background)', () => {
       meegoLoggedIn.add(ALICE);
       const outcomes = await run(SCHEDULED, { enabled: true, capabilities: ['bytecloud', 'meego'] });
       expect(outcomes.find(o => o.tool === 'bytedcli')?.state).toBe('user');
-      expect(at(SCHEDULED, 'bytedcli')).toContain("BOTMUX_IDENTITY_MODE='user'");
+      expect(at(SCHEDULED, 'bytedcli')).toContain("BOTMUX_IDENTITY_MODE='bytedcli-user'");
       clearRestoredLapses({ appId: 'cli_bot', taskId: 't1', openId: ALICE, outcomes });
       expect(await asked('bytedcli', { caps: ['bytecloud', 'meego'] })).toBe('ready');
       expect(await asked('meego', { caps: ['bytecloud', 'meego'] })).toBe('ready');
@@ -957,7 +963,7 @@ describe('unattended turns (scheduled and background)', () => {
       expect(send).toHaveBeenCalledTimes(2);
     });
 
-    it('lark-user without the tool binding: a stored bot-app user token counts as a login, an unreadable store is not a lapse, its absence is, and no token is ever refreshed', async () => {
+    it('lark-user without the tool binding: the personal lark-cli HOME decides, an unreadable state is not a lapse, its absence is, and no bot token is ever read or refreshed', async () => {
       const { userTokenAuthState, resolveUserToken } = await import('../src/utils/user-token.js');
       const lark = (binding: boolean) => offerAuthorizationAtCreation({
         botConfig: { larkAppId: 'cli_bot', larkAppSecret: 's', brand: 'feishu', larkToolBinding: binding,
@@ -965,14 +971,18 @@ describe('unattended turns (scheduled and background)', () => {
         openId: ALICE, locale: 'zh', sendDirect: send,
       });
       vi.mocked(resolveUserToken).mockClear();
-      vi.mocked(userTokenAuthState).mockReturnValueOnce({ state: 'authorized' });
+      vi.mocked(userTokenAuthState).mockClear();
+      vi.mocked(describeLarkCliAuth).mockReset();
+      vi.mocked(describeLarkCliAuth).mockReturnValue({ state: 'needs-login' });
+      vi.mocked(describeLarkCliAuth).mockReturnValueOnce({ state: 'authorized' });
       await lark(false);
-      vi.mocked(userTokenAuthState).mockReturnValueOnce({ state: 'unknown' });
+      vi.mocked(describeLarkCliAuth).mockReturnValueOnce({ state: 'unknown' });
       await lark(false);
       expect(send).not.toHaveBeenCalled();
       await lark(false);
       expect(send).toHaveBeenCalledTimes(1);
       expect(send.mock.calls[0][1]).toContain('https://lark.example.test/device');
+      expect(userTokenAuthState).not.toHaveBeenCalled();
       expect(resolveUserToken).not.toHaveBeenCalled();
     });
 

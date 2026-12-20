@@ -21,7 +21,7 @@ export function internalToolCredentialPolicy(source: BotConfig, tool: IdentityRo
   // This is an execution-local projection, never a persisted configuration edit.
   // Internal original-user execution cannot fall back merely because the child
   // or original conversational bot uses a native default for ordinary tasks.
-  return { ...source.triggerUserAuth, enabled: true, tools: [tool === 'lark-cli' ? 'lark-cli' : 'bytedcli'],
+  return { ...source.triggerUserAuth, enabled: true, tools: [tool === 'lark-cli' ? 'lark-cli' : tool === 'larkdev' ? 'larkdev' : 'bytedcli'],
     capabilities: tool === 'lark-cli' ? ['lark-user'] : ['bytecloud', 'meego'] };
 }
 export type InternalToolIdentityResult = { kind:'independent' } | { kind:'blocked'; reason:string }
@@ -60,7 +60,7 @@ export async function resolveInternalToolIdentity(input: {
     return {kind:'ready',lark:credential,env:renderIdentityEnv({tool:'lark-cli',appId:credential.appId,userAccessToken:credential.credential,
       openId:origin.userOpenId,turnId:input.executor.turnId})};
   }
-  const outcomes=await deps.publish({botConfig:bot,currentPolicy:policy,tools:['bytedcli'],sessionDataDir:input.dataDir,
+  const outcomes=await deps.publish({botConfig:bot,currentPolicy:policy,tools:[input.tool==='larkdev'?'larkdev':'bytedcli'],sessionDataDir:input.dataDir,
     sessionId:input.executor.sessionId,senderOpenId:origin.userOpenId,turnId:input.executor.turnId,
     storageModel:'proven',privateChat:false,validateBeforeWrite:current});
   if(!current()) return {kind:'blocked',reason:'internal_identity_changed'};

@@ -108,6 +108,7 @@ export class IdempotencyConflictError extends Error {
  * whichever of `parsed.runAt`/`parsed.minutes`/`parsed.expr` applies).
  */
 export function canonicalScheduleInput(t: {
+  runAsUser?: ScheduledTask['runAsUser'];
   calendar?: string;
   calendarDayType?: import('./work-calendar.js').CalendarDayType;
   name: string;
@@ -203,6 +204,7 @@ export function canonicalScheduleInput(t: {
       ? { deadline: t.untilDone.deadline, retryMinutes: t.untilDone.retryMinutes }
       : undefined,
     notify: t.notify?.length ? [...t.notify] : undefined,
+    runAsUser: t.runAsUser ? { larkAppId: t.runAsUser.larkAppId, openId: t.runAsUser.openId, unionId: t.runAsUser.unionId } : undefined,
   };
 }
 
@@ -431,6 +433,20 @@ export function normalizeDeferredRun(raw: unknown): ScheduledTaskDeferredRun | u
   };
 }
 
+function normalizeRunAsUser(raw: unknown): ScheduledTask['runAsUser'] | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.larkAppId !== 'string' || !r.larkAppId) return undefined;
+  if (typeof r.openId !== 'string' || !/^ou_[A-Za-z0-9_-]+$/.test(r.openId)) return undefined;
+  if (typeof r.unionId !== 'string' || !/^on_[A-Za-z0-9_-]+$/.test(r.unionId)) return undefined;
+  return {
+    larkAppId: r.larkAppId,
+    openId: r.openId,
+    unionId: r.unionId,
+    ...(typeof r.name === 'string' && r.name ? { name: r.name } : {}),
+  };
+}
+
 /** Whitelist the frozen execution inputs. A malformed context is dropped whole
  *  rather than partially applied: a half-restored prompt/identity pair would
  *  make a retry run something nobody accepted. */
@@ -464,6 +480,8 @@ export function normalizeDeferredContext(raw: unknown): ScheduledTaskDeferredCon
   if (str(r.creatorLarkAppId)) context.creatorLarkAppId = r.creatorLarkAppId;
   if (str(r.ownerOpenId)) context.ownerOpenId = r.ownerOpenId;
   if (str(r.ownerUnionId)) context.ownerUnionId = r.ownerUnionId;
+  const runAsUser = normalizeRunAsUser(r.runAsUser);
+  if (runAsUser) context.runAsUser = runAsUser;
   const claim = r.runAsClaim as Record<string, unknown> | undefined;
   if (claim && typeof claim === 'object' && !Array.isArray(claim)
     && str(claim.openId) && str(claim.unionId) && str(claim.larkAppId) && str(claim.claimedAt)) {
@@ -495,12 +513,12 @@ export function applyDeferredRunContext(task: ScheduledTask): ScheduledTask {
     'prompt', 'workingDir', 'chatId', 'chatIds', 'rootMessageId', 'chatType',
     'scope', 'executionPosition', 'topicTitle', 'larkAppId', 'creatorChatId',
     'creatorRootMessageId', 'creatorLarkAppId', 'ownerOpenId', 'ownerUnionId',
-    'runAsClaim', 'model', 'reasoningEffort', 'silent', 'resultDelivery', 'deliver', 'followActive',
+    'runAsClaim', 'runAsUser', 'model', 'reasoningEffort', 'silent', 'resultDelivery', 'deliver', 'followActive',
   ];
   for (const key of keys) {
     const value = (context as any)[key];
     if (value === undefined) delete (next as any)[key];
-    else if (key === 'resultDelivery') {
+    else if (key === 'resultDelivery' || key === 'runAsUser') {
       // Frozen recipient snapshot must not share nested arrays with the live
       // context or the task's current (possibly edited) route.
       (next as any)[key] = structuredClone(value);
@@ -601,6 +619,7 @@ function migrate(raw: any): ScheduledTask | null {
     // Same trap as the creator pair above: a claim that is not rebuilt here is
     // dropped on the next reload and the task falls back to having no identity.
     runAsClaim: parseScheduleRunAsClaim(raw.runAsClaim),
+    runAsUser: normalizeRunAsUser(raw.runAsUser),
     enabled: raw.enabled !== false,
     disabledReason: raw.disabledReason === 'once_completed' || raw.disabledReason === 'manual'
       ? raw.disabledReason
@@ -930,6 +949,7 @@ export function createTask(input: {
   creatorChatId?: string;
   creatorRootMessageId?: string;
   creatorLarkAppId?: string;
+  runAsUser?: ScheduledTask['runAsUser'];
   nextRunAt?: string;
   nextRunTimeZone?: string;
   repeat?: { times: number | null; completed: number };
@@ -1030,6 +1050,7 @@ export function createTask(input: {
       ownerOpenId: params.ownerOpenId,
       ownerUnionId: params.ownerUnionId,
       ownerAccess: params.ownerAccess,
+      runAsUser: normalizeRunAsUser(params.runAsUser),
       enabled: true,
       createdAt: new Date().toISOString(),
       nextRunAt: params.nextRunAt,
@@ -1073,6 +1094,7 @@ export function updateTask(
   updates: Partial<Pick<ScheduledTask,
     'calendar' | 'calendarDayType' | 'lastCalendarCheck' | 'manualRunRequested' | 'enabled' | 'disabledReason' | 'lastRunAt' | 'nextRunAt' | 'nextRunTimeZone' | 'cronFoldClaims' | 'lastStatus' | 'lastRunId' | 'lastError' | 'lastDeliveryError' | 'failureAlertSent' | 'repeat' | 'rootMessageId' | 'scope' | 'executionPosition' | 'topicTitle' | 'chatType' | 'deliver' | 'name' | 'prompt' | 'schedule' | 'parsed' | 'silent' | 'workingDir' | 'followActive' | 'preconditionRef' | 'chatId' | 'model' | 'reasoningEffort'
     | 'runStats' | 'untilDone' | 'notify' | 'deferredRun' | 'messageTrigger' | 'messageTriggerState' | 'resultDelivery'
+    | 'runAsUser'
   >> & { chatIds?: readonly string[] | null },
   appId?: string,
   expectedFingerprint?: string,

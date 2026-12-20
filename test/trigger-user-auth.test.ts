@@ -16,6 +16,7 @@ import {
   triggerUserAuthApplies,
   TriggerUserAuthConfigError,
   TRIGGER_USER_AUTH_TOOLS,
+  TRIGGER_USER_AUTH_DEFAULT_TOOLS,
   tokenStoreProtection, credentialSourceOf, delegatesOnMention, dispatchOnlyToolsForTurn } from '../src/services/trigger-user-auth.js';
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 import { BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION } from '../src/core/bytedcli-operation-catalog.js';
@@ -73,16 +74,18 @@ describe('parseTriggerUserAuthConfig', () => {
   it('defaults to disabled when the object omits `enabled`', () => {
     expect(parseTriggerUserAuthConfig({})).toEqual({
       enabled: false,
+      tools: [...TRIGGER_USER_AUTH_DEFAULT_TOOLS],
       credentialSource: 'auto',
-      tools: [...TRIGGER_USER_AUTH_TOOLS],
     });
   });
 
-  // Enabling without naming tools means the operator asked for the boundary —
-  // apply it everywhere rather than nowhere.
-  it('enabling without `tools` covers every supported tool', () => {
+  // larkdev was added after this config shape shipped. Omission must preserve
+  // the old pair rather than changing live bots during an upgrade.
+  it('enabling without `tools` preserves the legacy two-tool default', () => {
     const config = parseTriggerUserAuthConfig({ enabled: true });
-    expect(config?.tools).toEqual([...TRIGGER_USER_AUTH_TOOLS]);
+    expect(config?.tools).toEqual(['lark-cli', 'bytedcli']);
+    expect(config?.tools).toEqual([...TRIGGER_USER_AUTH_DEFAULT_TOOLS]);
+    expect(config?.tools).not.toContain('larkdev');
   });
 
   it('keeps an explicit single-tool selection and de-duplicates', () => {
@@ -90,6 +93,8 @@ describe('parseTriggerUserAuthConfig', () => {
       .toEqual(['lark-cli']);
     expect(parseTriggerUserAuthConfig({ enabled: true, tools: ['bytedcli', 'bytedcli'] })?.tools)
       .toEqual(['bytedcli']);
+    expect(parseTriggerUserAuthConfig({ enabled: true, tools: ['larkdev'] })?.tools)
+      .toEqual(['larkdev']);
   });
 
   it('parses a legacy fallback without error and ignores it', () => {

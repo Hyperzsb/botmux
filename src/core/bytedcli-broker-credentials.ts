@@ -318,8 +318,9 @@ export async function createBytedcliHostCredentialResolver(options: BytedcliHost
       if (result.state === 'denied') throw new BytedcliBrokerError('permission_denied');
       if (result.state === 'not_authorized') return undefined;
       if (result.state !== 'granted' || result.identity.tool !== 'bytedcli') throw new BytedcliBrokerError('executor_unavailable');
+      const cloudJwt = result.identity.cloudJwt;
       const jwt = result.identity.regionalCloudJwts?.cn
-        ?? (jwtClaims(result.identity.cloudJwt)?.region === 'cn' ? result.identity.cloudJwt : undefined);
+        ?? (cloudJwt && jwtClaims(cloudJwt)?.region === 'cn' ? cloudJwt : undefined);
       if (!jwt) throw new BytedcliBrokerError('region_auth_required');
       return { jwt, expiresAt: result.expiresAt, bindingKey: result.bindingKey, unionId: result.unionId };
     } } });

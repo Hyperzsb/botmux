@@ -81,6 +81,24 @@ describe('prompt fragment catalog', () => {
     expect(validateFragmentOverride(line.key, '群里有 {count} 个：{names}')).toBeUndefined();
   });
 
+  it('protects {tools}/{host} on the credential-identity fragments', () => {
+    // The governed-tool list and git host are runtime values: an override that
+    // drops either token would silently render a credential block that names no
+    // tool (or no host), recreating the over-broad promise this catalog tracks.
+    expect(
+      validateFragmentOverride('ai.credentials.acting_identity', '本会话已启用按发起人身份注入。'),
+    ).toMatch(/tools/);
+    expect(
+      validateFragmentOverride('ai.credentials.acting_identity', '已为 {tools} 启用。'),
+    ).toBeUndefined();
+    expect(
+      validateFragmentOverride('ai.credentials.git_identity', 'git 鉴权使用本轮身份。'),
+    ).toMatch(/host/);
+    expect(
+      validateFragmentOverride('ai.credentials.git_identity', 'git 对 {host} 使用本轮身份。'),
+    ).toBeUndefined();
+  });
+
   it('lists exactly the credential lines the block can render', () => {
     // Compare the customization catalog with the real renderer, so adding or
     // removing a runtime line cannot silently orphan its customization entry.
@@ -89,7 +107,7 @@ describe('prompt fragment catalog', () => {
       const rendered = new Set<string>();
       for (const bytecloudExecution of ['trigger-user', 'read-machine-write-actor'] as const) {
         const policy = parseTriggerUserAuthConfig({ enabled:true,
-          capabilities:['lark-user','bytecloud'], bytecloudExecution });
+          capabilities:['lark-user','bytecloud'], bytecloudExecution, gitHost: 'git.example.com' });
         const block = buildCredentialBoundaryBlock(policy, 'en', true, [{openId:'ou_a'}, {openId:'ou_b'}]);
         for (const key of block.match(/ai\.credentials\.[a-z_]+/g) ?? []) rendered.add(key);
       }

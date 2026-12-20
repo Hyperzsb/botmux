@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { deliverAuthLink, directOrEphemeral } from '../src/core/auth-link-delivery.js';
+import { authLinkCard, deliverAuthLink, directOrEphemeral } from '../src/core/auth-link-delivery.js';
 import { t } from '../src/i18n/index.js';
 
 const LINK = 'https://accounts.example/device/verify?user_code=ABCD';
@@ -7,10 +7,12 @@ const LINK = 'https://accounts.example/device/verify?user_code=ABCD';
 function harness(dm: () => Promise<unknown> = async () => 'om_dm') {
   const inPlace: string[] = [];
   const direct: Array<[string, string]> = [];
+  const ephemeral: Array<[string, string]> = [];
   return {
-    inPlace, direct,
+    inPlace, direct, ephemeral,
     replyInPlace: async (text: string) => { inPlace.push(text); },
     sendDirect: vi.fn(async (openId: string, text: string) => { direct.push([openId, text]); return dm(); }),
+    sendEphemeral: vi.fn(async (openId: string, card: string) => { ephemeral.push([openId, card]); return 'om_ephemeral'; }),
   };
 }
 
@@ -29,8 +31,19 @@ describe('deliverAuthLink', () => {
     expect(h.inPlace).toEqual([t('auth_link.sent_privately', undefined, 'zh')]);
   });
 
-  it('group, DM fails: asks for a private /login and never posts the link', async () => {
+  it('group, DM fails: falls back to a card visible only to the initiator', async () => {
     const h = harness(async () => { throw new Error('230013'); });
+    expect(await deliverAuthLink({
+      privateChat: false, openId: 'ou_a', text: LINK, ...h, locale: 'zh', privateCommand: '/login bytedcli',
+    })).toBe('ephemeral');
+    expect(h.ephemeral).toEqual([['ou_a', authLinkCard(LINK)]]);
+    expect(h.inPlace).toEqual([t('auth_link.sent_ephemeral', undefined, 'zh')]);
+    expect(h.inPlace.join('')).not.toContain(LINK);
+  });
+
+  it('group, both private channels fail: asks for a private /login and never posts the link', async () => {
+    const h = harness(async () => { throw new Error('230013'); });
+    h.sendEphemeral.mockRejectedValueOnce(new Error('18053'));
     expect(await deliverAuthLink({
       privateChat: false, openId: 'ou_a', text: LINK, ...h, locale: 'zh', privateCommand: '/login bytedcli',
     })).toBe('dm_failed');
@@ -125,6 +138,7 @@ describe('deliverAuthLink: person outside the bot availability (230013)', () => 
     const h = harness(async () => { throw refused(); });
     expect(await deliverAuthLink({
       privateChat: false, openId: 'ou_a', text: LINK, ...h, locale: 'zh',
+      sendEphemeral: undefined,
       outOfRange: () => ({ botName: '语音bot', notifyAdmins: async () => false }),
     })).toBe('out_of_range');
     expect(h.inPlace).toEqual([t('auth_link.out_of_range', { bot: '语音bot' }, 'zh')]);
@@ -136,6 +150,7 @@ describe('deliverAuthLink: person outside the bot availability (230013)', () => 
     const notifyAdmins = vi.fn(async () => true);
     expect(await deliverAuthLink({
       privateChat: false, openId: 'ou_a', text: LINK, ...h, locale: 'zh', privateCommand: '/login meego',
+      sendEphemeral: undefined,
       outOfRange: () => ({ botName: '语音bot', relayViaPlatform, notifyAdmins }),
     })).toBe('dm_failed');
     expect(relayViaPlatform).not.toHaveBeenCalled();

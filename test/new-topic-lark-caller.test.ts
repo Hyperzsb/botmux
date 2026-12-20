@@ -65,11 +65,11 @@ const originCaller = new Function('msg', 'ds', 'currentGatewayCallerOpenId', ori
 const gatewayCaller = compile(extract(gateway, 'currentGatewayCallerOpenId'), 'currentGatewayCallerOpenId', {
   pickTurnReplyTarget: (session, turnId) => session.replyTargets?.[turnId],
 });
-const gateStart = ipc.indexOf('  const sender = delegated?.targetOpenId ?? originSender;');
+const gateStart = ipc.indexOf('  const sender = delegated?.targetOpenId');
 const gateSource = ipc.slice(gateStart, ipc.indexOf('  const cached =', gateStart));
 const AsyncFunction = (async () => {}).constructor as FunctionConstructor;
 // No session principal in these fixtures: a callerless turn keeps the refusal.
-const larkSenderGate = new AsyncFunction('delegated', 'originSender', 'jsonRes', 'res', 'ephemeralWorkflow', 'sessionPrincipalLarkUser',
+const larkSenderGate = new AsyncFunction('delegated', 'originSender', 'selectedManagedUser', 'turnId', 'jsonRes', 'res', 'ephemeralWorkflow', 'logOriginAuthRefusal', 'params', 'ds', 'sessionPrincipalLarkUser',
   gateSource + '; return {status:200,sender};');
 const callerSource = extract(daemon, 'startAutoWorktreePending');
 
@@ -219,7 +219,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
       ds.managedTurnOrigin = {turnId, trustedCaller:msg.trustedCaller,callerOpenId};
       assert.equal(prepared,true,'existing hotfix already prepares CLI material');
       decisionCheck=(async()=>{
-        const decision=await larkSenderGate(undefined,callerOpenId,(_res: any,status: number,body: any)=>({status,...body}),{},false,async()=>null);
+        const decision=await larkSenderGate(undefined,callerOpenId,undefined,turnId,(_res: any,status: number,body: any)=>({status,...body}),{},false,undefined,{sessionId:'test-session'},ds,async()=>null);
         assert.equal(decision.status,options.anonymous?403:200);
         if(options.anonymous) assert.equal(decision.error,'No current requesting user; --as user requires their authorization');
         else assert.equal(decision.sender,senderId);
@@ -257,7 +257,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     assert.equal(ds.pendingPrompt, 'new ticket', 'failure retains the opening message');
     assert.equal(errors.length, 1, name + ': failure is logged');
   } else {
-    assert.equal(errors.length, 0, name + ': no unexpected error');
+    assert.equal(errors.length, 0, name + ': no unexpected error: ' + errors.join(' | '));
     assert.equal(ds.pendingRepo, false);
   }
   if (options.fallback) assert.equal(ds.session.autoWorktreeFallbackDir, '/test/base');

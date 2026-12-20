@@ -55,6 +55,7 @@ export interface RuntimeIdentity {
   configuredExecutable?: { entry: string; resolved: string };
   proof: 'process_start' | 'native_generation' | 'persistent_lineage' | 'opaque';
 }
+export type RuntimeRefinementProof = 'attested_spawn_descendant';
 export type SessionLifecycle = 'active' | 'suspending' | 'suspended' | 'resuming' | 'closing' | 'closed';
 export type RuntimePhase = 'starting' | 'ready' | 'retiring' | 'stopped' | 'unresolved';
 export type ExecutionPhase = 'queued' | 'submitting' | 'accepted' | 'running' | 'waiting_input' | 'blocked' | 'reconciling' | 'succeeded' | 'failed' | 'cancelled';
@@ -127,7 +128,7 @@ export type ContractEvent =
   | { type: 'worker_lost'; worker: WorkerRef }
   | { type: 'runtime_reserved'; runtime: RuntimeContract }
   | { type: 'runtime_epoch_floor'; epoch: number }
-  | { type: 'runtime_bound'; runtime: RuntimeContract; operationId?: string }
+  | { type: 'runtime_bound'; runtime: RuntimeContract; operationId?: string; refinedFrom?: RuntimeRef }
   | { type: 'runtime_ready'; runtime: RuntimeRef }
   | { type: 'runtime_busy'; runtime: RuntimeRef }
   | { type: 'runtime_lost'; runtime: RuntimeRef; confirmed: boolean; reason?: string }
@@ -177,6 +178,15 @@ export function reusableRuntimeIdentity(left?: RuntimeIdentity, right?: RuntimeI
   return !!left && !!right && left.proof !== 'opaque' && left.proof === right.proof
     && left.backend === right.backend && left.physicalId === right.physicalId
     && left.nativeSessionId === right.nativeSessionId && left.nativeGeneration === right.nativeGeneration;
+}
+/** A concrete identity is immutable once its binding has been confirmed. New
+ * native details may enrich a field that was previously unknown, but changing
+ * already-proven executor identity requires a fresh binding/runtime epoch. */
+export function confirmedRuntimeIdentityChanged(previous: RuntimeIdentity | undefined, next: RuntimeIdentity): boolean {
+  return !!previous && previous.proof !== 'opaque' && (previous.backend !== next.backend
+    || previous.physicalId !== next.physicalId || previous.proof !== next.proof
+    || (previous.nativeGeneration !== undefined && previous.nativeGeneration !== next.nativeGeneration)
+    || (previous.nativeSessionId !== undefined && previous.nativeSessionId !== next.nativeSessionId));
 }
 export function samePhysicalRuntimeIdentity(left?: RuntimeIdentity, right?: RuntimeIdentity): boolean {
   if (!left || !right || left.backend !== right.backend || left.physicalId !== right.physicalId || left.proof !== right.proof) return false;
@@ -228,6 +238,10 @@ export function reduceSessionContract(input: ContractTransitionInput, event: Con
         && !!event.operationId && event.operationId === session.activeOperationId
         && event.runtime.identity?.backend === 'remote-runner';
       if (session.lifecycle === 'closing' && !closeControl) { state.runtime = { ...event.runtime, phase: 'retiring' }; return finish('historical'); }
+      // A confirmed suspend revokes authority before a late identity report.
+      // Without a live operation naming this binding, it must not resurrect
+      // the suspended runtime as current.
+      if (session.lifecycle === 'suspended' && !event.operationId) { state.runtime = { ...event.runtime, phase: 'retiring' }; return finish('historical'); }
       if (event.operationId && session.activeOperationId !== event.operationId) { state.runtime = { ...event.runtime, phase: 'retiring' }; return finish('historical'); }
       if (!event.operationId && session.activeOperationId) return finish('conflict', 'runtime_transition_in_progress');
       session.runtimeEpoch = Math.max(session.runtimeEpoch, event.runtime.ref.epoch);

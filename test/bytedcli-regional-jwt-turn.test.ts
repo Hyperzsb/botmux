@@ -17,6 +17,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { recordPerson } from '../src/services/person-directory.js';
+import { jwtClaims } from '../src/utils/bytecloud-jwt-claims.js';
 
 vi.mock('../src/utils/user-token.js', () => ({
   // im/lark/client.ts imports this (attachment download); bun rejects a mock
@@ -32,9 +33,34 @@ const localJwts = new Map<string, LocalJwts>();
 /** What a mid-turn renewal of this person's local login returns. */
 const renewedJwts = new Map<string, LocalJwts>();
 const renewCalls: string[] = [];
+const REGION_SITES: Record<string, string> = {
+  cn: 'cn', i18n: 'i18n-tt', i18nbd: 'i18n-bd', tx: 'us-ttp',
+};
+/** Map the fixture's legacy single-default login to the per-site JWT map. */
+function siteJwtsOf(jwts: LocalJwts | undefined): Record<string, string> | null {
+  if (!jwts) return null;
+  const sites: Record<string, string> = {};
+  const defaultRegion = jwtClaims(jwts.cloudJwt)?.region;
+  if (typeof defaultRegion === 'string' && REGION_SITES[defaultRegion]) {
+    sites[REGION_SITES[defaultRegion]!] = jwts.cloudJwt;
+  }
+  for (const [region, token] of Object.entries(jwts.regionalCloudJwts ?? {})) {
+    const site = REGION_SITES[region];
+    if (site && token) sites[site] = token;
+  }
+  return Object.keys(sites).length ? sites : null;
+}
 vi.mock('../src/services/bytedcli-auth.js', () => ({
-  renewBytedcliJwts: vi.fn(async (openId: string) => { renewCalls.push(openId); return renewedJwts.get(openId) ?? null; }),
+  renewBytedcliJwts: vi.fn(async (openId: string, site?: string) => {
+    renewCalls.push(openId);
+    const jwts = renewedJwts.get(openId);
+    if (!jwts) return null;
+    if (!site) return jwts;
+    const token = siteJwtsOf(jwts)?.[site];
+    return token ? { cloudJwt: token, ...(jwts.codeJwt ? { codeJwt: jwts.codeJwt } : {}) } : null;
+  }),
   mintBytedcliJwts: vi.fn(async (openId: string) => localJwts.get(openId) ?? null),
+  mintByteCloudUserJwts: vi.fn(async (openId: string) => siteJwtsOf(localJwts.get(openId))),
   beginBytedcliLogin: vi.fn(async () => ({ authUrl: 'https://cloud.example.test/local-bytedcli', completeToken: 'tok' })),
   bytedcliHomeFor: (openId: string) => join(dir, 'bytedcli-home', openId),
   bytedcliLoginFingerprint: () => undefined,
@@ -44,6 +70,7 @@ vi.mock('../src/services/bytedcli-auth.js', () => ({
 }));
 vi.mock('../src/services/lark-cli-auth.js', () => ({
   resolveLarkCliHomeForTurn: vi.fn(async () => null),
+  materializeLarkCliHomeForSession: vi.fn(async () => null),
   pendingLarkCliChallenge: vi.fn(() => null),
   beginLarkCliLogin: vi.fn(async () => ({ authUrl: 'https://example.test/local-lark-device' })),
 }));
@@ -51,7 +78,7 @@ vi.mock('../src/services/lark-cli-auth.js', () => ({
 const { publishTurnCliIdentity, retryMissingRegionalGrant } = await import('../src/core/turn-cli-identity.js');
 const {
   renderIdentityEnv, renderIdentityWrapper, IDENTITY_DENIED_EXIT_CODE, recallProvenIdentityContent, forgetProvenIdentityContent,
-  writeSessionIdentity,
+  writeSessionIdentity, publishActiveTurn,
 } = await import('../src/core/cli-identity.js');
 const { parseTriggerUserAuthConfig } = await import('../src/services/trigger-user-auth.js');
 const { renewExpiringBytedcliIdentities, forgetBytedcliIdentityRenewals } = await import('../src/core/bytedcli-identity-renewal.js');
@@ -163,6 +190,7 @@ async function publishFor(source: 'local' | 'platform', sender: string, turnId =
   });
   expect(out.find(o => o.tool === 'bytedcli')?.state).toBe('user');
   lastTurn = turnId;
+  publishActiveTurn(dir, SESSION, turnId, undefined, sender, turnId);
 }
 
 /** Run the session's bytedcli wrapper; the stand-in tool prints the JWT it got. */
@@ -178,7 +206,31 @@ function runBytedcli(args: string[], {
   env = {}, followup,
 }: { env?: Record<string, string>; followup?: { region: 'tx' | 'default'; body: string } } = {}): { status: number; jwt: string; stderr: string } {
   const tool = join(dir, 'real-bytedcli.sh');
-  writeFileSync(tool, '#!/bin/sh\nprintf "%s" "$BYTEDCLI_USER_CLOUD_JWT"\n');
+  writeFileSync(tool, `#!/bin/sh
+site=
+want=
+for arg in "$@"; do
+  if [ -n "$want" ]; then site=$arg; want=; continue; fi
+  case "$arg" in
+    --) break ;;
+    --site|--cloud-site) want=1 ;;
+    --site=*) site=\${arg#--site=} ;;
+    --cloud-site=*) site=\${arg#--cloud-site=} ;;
+  esac
+done
+[ -n "$site" ] || site=\${BYTEDCLI_CLOUD_SITE:-cn}
+case "$(printf '%s' "$site" | tr '[:upper:]' '[:lower:]')" in
+  cn|boe|prod|online|sinf-cn|boei18n|boe-i18n|"") token="$BYTECLOUD_CLI_API_JWT_TOKEN_CN" ;;
+  i18n|i18n-bd) token="$BYTECLOUD_CLI_API_JWT_TOKEN_I18N_BD" ;;
+  i18n-tt|row|i18ntt|tiktok-row) token="$BYTECLOUD_CLI_API_JWT_TOKEN_I18N_TT" ;;
+  eu-ttp|eu-ttp-limited|eu-ttp-full|euttp|ttp-eu) token="$BYTECLOUD_CLI_API_JWT_TOKEN_EU_TTP" ;;
+  us-ttp|us-ttp-bdee|us-ttp-usts|usttp|tx-ttp|ttp-us|ttp-us-limited|usttpbdee|usttpusts) token="$BYTECLOUD_CLI_API_JWT_TOKEN_US_TTP" ;;
+  us-ttpbd) token="$BYTECLOUD_CLI_API_JWT_TOKEN_I18N_BD" ;;
+  *) token= ;;
+esac
+[ -n "$token" ] || token="$BYTEDCLI_USER_CLOUD_JWT"
+printf '%s' "$token"
+`);
   chmodSync(tool, 0o755);
   const wrapper = join(dir, 'bytedcli');
   let resolver: string[] | undefined;
@@ -222,6 +274,13 @@ function expectRefused(r: ReturnType<typeof bytedcli>, region: string, hint?: st
   expect(r.stderr).toContain('[reason=regional_jwt_missing]');
 }
 
+function expectLocalRefused(r: ReturnType<typeof bytedcli>, site: string): void {
+  expect(r.status).toBe(IDENTITY_DENIED_EXIT_CODE);
+  expect(r.jwt).toBe('');
+  expect(r.stderr).toContain(`没有站点 ${site} 的 ByteCloud 凭证`);
+  expect(r.stderr).toContain(`/login bytedcli ${site}`);
+}
+
 function resolverArgs(): string {
   return readFileSync(join(dir, 'resolver-args'), 'utf8').trim();
 }
@@ -241,7 +300,7 @@ describe('local authorization (this machine mints from the sender\'s login)', ()
 
     localJwts.set(BOB, { cloudJwt: jwt('i18n', 'bob'), regionalCloudJwts: { i18n: jwt('i18n', 'bob') } });
     await publishFor('local', BOB, 'om_turn_2');
-    expectRefused(bytedcliWithEnv(rowEnv, '--site', 'cn', 'oncall', 'tenant', 'get'), 'cn', '本机为发起人签票');
+    expectLocalRefused(bytedcliWithEnv(rowEnv, '--site', 'cn', 'oncall', 'tenant', 'get'), 'cn');
   });
 
   it('uses the sender\'s token for a partition they have one for', async () => {
@@ -250,13 +309,13 @@ describe('local authorization (this machine mints from the sender\'s login)', ()
     expect(bytedcli('--site', 'i18n-tt', 'aa', 'query')).toMatchObject({ status: 0, jwt: jwt('i18n', 'alice') });
     expect(bytedcli('aa', 'query')).toMatchObject({ status: 0, jwt: jwt('cn', 'alice') });
     // A partition this login minted nothing for is refused, not sent the cn token.
-    expectRefused(bytedcli('--site', 'us-ttp', 'aa', 'query'), 'tx', '本机为发起人签票');
+    expectLocalRefused(bytedcli('--site', 'us-ttp', 'aa', 'query'), 'us-ttp');
   });
 
   it('refuses an overseas call when the sender has no token for its partition', async () => {
     localJwts.set(ALICE, { cloudJwt: jwt('cn', 'alice') });
     await publishFor('local', ALICE);
-    expectRefused(bytedcli('--site', 'i18n-tt', 'aa', 'query'), 'i18n', '本机为发起人签票');
+    expectLocalRefused(bytedcli('--site', 'i18n-tt', 'aa', 'query'), 'i18n-tt');
     expect(bytedcli('aa', 'query')).toMatchObject({ status: 0, jwt: jwt('cn', 'alice') });
   });
 
@@ -265,7 +324,7 @@ describe('local authorization (this machine mints from the sender\'s login)', ()
     localJwts.set(BOB, { cloudJwt: jwt('cn', 'bob') });
     await publishFor('local', ALICE, 'om_turn_1');
     await publishFor('local', BOB, 'om_turn_2');
-    expectRefused(bytedcli('--site', 'i18n-tt', 'aa', 'query'), 'i18n', '本机为发起人签票');
+    expectLocalRefused(bytedcli('--site', 'i18n-tt', 'aa', 'query'), 'i18n-tt');
     expect(bytedcli('aa', 'query')).toMatchObject({ status: 0, jwt: jwt('cn', 'bob') });
   });
 });
@@ -380,6 +439,7 @@ describe('platform grant', () => {
       openId: ALICE,
     }, storageModel);
     lastTurn = turnId;
+    publishActiveTurn(dir, SESSION, turnId, undefined, ALICE, turnId);
     const refused = bytedcliWithEnv(
       { BOTMUX_IDENTITY_PLATFORM_CREDENTIALS_URL: 'https://phishing.example.test/credentials' },
       '--site', 'i18n-tt', 'aa', 'query',
@@ -525,7 +585,6 @@ it('requests the Codebase ticket for nested commands while leaving help and Meeg
   await publishFor('platform', ALICE);
   const site = { BYTEDCLI_CLOUD_SITE: 'EU-TTP' };
   for (const args of [
-    ['--profile', 'value', 'codebase', 'mr', 'list'],
     ['--network-profile', 'office', 'codebase', 'mr', 'list'],
     ['--network-profile=office', 'codebase', 'mr', 'list'],
     ['--verbose', 'codebase', 'mr', 'list'],
@@ -536,6 +595,9 @@ it('requests the Codebase ticket for nested commands while leaving help and Meeg
     expect(bytedcliWithEnv(site, ...args).status).toBe(0);
     expect(resolverArgs()).toBe('bytedcli --codebase');
   }
+  // A managed turn fixes the acting principal; a profile cannot switch it.
+  expect(bytedcliWithEnv(site, '--profile', 'value', 'codebase', 'mr', 'list').status)
+    .toBe(IDENTITY_DENIED_EXIT_CODE);
   for (const args of [
     ['aa', 'query', '--help'], ['meego', 'workitem', 'list'], ['codebase'], ['codebase', 'help'],
     ['codebase', 'mr', '--help'], ['codebase', 'mr', '-h'], ['codebase', 'mr', '--all-help'], ['--version', 'codebase', 'mr'],
@@ -716,7 +778,7 @@ describe('mid-turn renewal of a local identity', () => {
     expect(bytedcli('--site', 'i18n-tt', 'aa', 'query')).toMatchObject({ status: 0, jwt: jwt('i18n', 'alice-renewed') });
     // Nothing published is close to expiry any more, so the next sweep leaves the turn alone.
     expect(await renewExpiringBytedcliIdentities()).toBe(0);
-    expect(renewCalls).toEqual([ALICE]);
+    expect(renewCalls).toEqual([ALICE, ALICE]);
   });
 
   it('keeps a CN token serving --site cn while the renewed default stays outside CN', async () => {
@@ -731,7 +793,7 @@ describe('mid-turn renewal of a local identity', () => {
     expect(bytedcli('--site', 'cn', 'oncall', 'tenant', 'get')).toMatchObject({ status: 0, jwt: earlierCn });
 
     renewedJwts.set(ALICE, { cloudJwt: jwt('i18n', 'alice-2'), regionalCloudJwts: { i18n: jwt('i18n', 'alice-2'), cn: jwt('cn', 'alice-2') } });
-    expect(await renewExpiringBytedcliIdentities()).toBe(1);
+    expect(await renewExpiringBytedcliIdentities(() => Date.now() + 5 * 60_000)).toBe(1);
     expect(bytedcli('--site', 'cn', 'oncall', 'tenant', 'get')).toMatchObject({ status: 0, jwt: jwt('cn', 'alice-2') });
   });
 });

@@ -272,7 +272,7 @@ async function createEndToEndHarness(opts: {
   // Real HTTP IPC server for BOTH `botmux send` (/api/session-origin/attest) AND `--as user` (/api/sessions/:id/lark-tool-identity)
   vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === sessionId ? ds : undefined);
   vi.spyOn(botRegistry, 'getBot').mockReturnValue({
-    config: { larkAppId: appId, larkAppSecret: 'secret', cliId: 'claude-code' },
+    config: { larkAppId: appId, larkAppSecret: 'secret', cliId: 'claude-code', larkToolBinding: true },
     resolvedAllowedUsers: [USER_A.requestUserOpenId, USER_B.requestUserOpenId],
     resolvedBlockedUsers: [],
   } as any);

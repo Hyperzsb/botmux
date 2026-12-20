@@ -399,17 +399,30 @@ export function buildCredentialBoundaryBlock(
   if (!policy?.enabled || policy.tools.length === 0) return '';
   const line = (key: string, vars?: Record<string, string>): string => `  ${escapeXmlTagLikeTokens(t(key, vars, locale))}`;
   const lark = larkAuthFlow && triggerUserAuthApplies(policy, 'lark-cli');
+  const bytedcli = triggerUserAuthApplies(policy, 'bytedcli');
+  const bytecloud = bytedcli || triggerUserAuthApplies(policy, 'larkdev');
   return [
     '<botmux_credentials>',
+    line('ai.credentials.acting_identity', { tools: policy.tools.join(' / ') }),
+    ...(bytedcli && policy.gitHost ? [line('ai.credentials.git_identity', { host: policy.gitHost })] : []),
     line('ai.credentials.never_read_others'),
     line('ai.credentials.never_forward'),
     ...(bytecloudBrokerEnabled(policy) ? [line('ai.credentials.bytecloud_mixed_mode')] : []),
     ...turnSpeakersLines(speakers, locale),
-    ...(lark ? [
-      line('ai.credentials.on_auth_failure'),
-      line('ai.credentials.on_auth_link'),
-      line('ai.credentials.on_missing_scope'),
-    ] : []),
+    ...(lark ? [line('ai.credentials.on_auth_failure')] : []),
+    ...(bytecloud ? [line('ai.credentials.on_bytedcli_auth_failure')] : []),
+    ...(lark || bytecloud ? [line('ai.credentials.on_auth_link')] : []),
+    ...(lark ? [line('ai.credentials.on_missing_scope')] : []),
+    '</botmux_credentials>',
+  ].join('\n');
+}
+
+function buildCredentialSafetyBlock(locale?: Locale): string {
+  const line = (key: string): string => `  ${escapeXmlTagLikeTokens(t(key, undefined, locale))}`;
+  return [
+    '<botmux_credentials>',
+    line('ai.credentials.never_read_others'),
+    line('ai.credentials.never_forward'),
     '</botmux_credentials>',
   ].join('\n');
 }
@@ -431,7 +444,13 @@ export function buildManagedLarkToolPromptBlocks(
   /** The people of the running turn, when it has several. */
   speakers?: ReadonlyArray<{ openId: string; name?: string }>,
 ): string {
-  const credentialBoundary = buildCredentialBoundaryBlock(policy, locale, !larkToolAppId, speakers);
+  const effectivePolicy = larkToolAppId && policy
+    ? { ...policy, tools: policy.tools.filter(tool => tool !== 'lark-cli') }
+    : policy;
+  const credentialBoundary = buildCredentialBoundaryBlock(effectivePolicy, locale, !larkToolAppId, speakers)
+    || (larkToolAppId && policy?.enabled && policy.tools.includes('lark-cli')
+      ? buildCredentialSafetyBlock(locale)
+      : '');
   const larkToolBoundary = larkToolAppId
     ? [
       '<botmux_lark_tool>',

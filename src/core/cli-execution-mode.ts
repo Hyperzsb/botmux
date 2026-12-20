@@ -2,16 +2,21 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { capabilitiesOf, capabilityOn, type TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
+import { wrapperIdentityTools, type ToolIdentitySetting } from '../services/tool-identity-config.js';
 
 export type CliExecutionMode = 'native' | 'managed';
 export interface CliExecutionConfig {
   triggerUserAuth?: Pick<TriggerUserAuthConfig, 'enabled' | 'tools' | 'capabilities'> | null;
   larkToolBinding?: boolean;
+  toolIdentity?: ToolIdentitySetting;
+  toolIdentityInvalid?: string;
 }
 
-/** 只根据宿主配置判断；关闭全部个人能力及应用绑定才是完整原生模式。 */
+/** 只根据宿主配置判断；关闭全部个人能力、固定用户及应用绑定才是完整原生模式。 */
 export function configuredCliExecutionMode(config: CliExecutionConfig): CliExecutionMode {
-  return config.larkToolBinding === false && capabilitiesOf(config.triggerUserAuth).size === 0
+  return config.larkToolBinding !== true
+    && capabilitiesOf(config.triggerUserAuth).size === 0
+    && wrapperIdentityTools(config).length === 0
     ? 'native' : 'managed';
 }
 

@@ -1,11 +1,13 @@
 /**
  * Which identity a scheduled task's turns run as.
  *
- * Two sources, in this order:
- *   1. `runAsClaim` — a person who claimed the task from the claim card. The
+ * Three sources, in this order:
+ *   1. `runAsUser` — an explicit execution identity chosen on the task (host
+ *      resolved from observed users). Control/creator ownership stays separate.
+ *   2. `runAsClaim` — a person who claimed the task from the claim card. The
  *      daemon writes it from the Lark-verified card-callback operator, so it is
  *      never derived from model input.
- *   2. The creator (`ownerOpenId` / `ownerUnionId`), captured when a human
+ *   3. The creator (`ownerOpenId` / `ownerUnionId`), captured when a human
  *      created the task.
  *
  * A claim outranks the creator because it is the later, explicit decision: the
@@ -34,25 +36,43 @@ export function parseScheduleRunAsClaim(raw: unknown): ScheduleRunAsClaim | unde
 }
 
 export interface ScheduledTaskRunAs {
-  source: 'claim' | 'creator';
+  source: 'automation' | 'claim' | 'creator';
   /** Absent for a creator recorded by union_id only. */
   openId?: string;
   unionId: string;
   /** App the open_id belongs to. */
   larkAppId: string;
   claimedAt?: string;
+  name?: string;
 }
 
 /**
- * The candidate run-as identity, or undefined when the task has neither a
- * claim nor a creator union_id (legacy, bot-created, platform-created tasks).
- * `fallbackLarkAppId` is the executing bot, used for rows that predate the
- * per-task app binding.
+ * The candidate run-as identity, or undefined when the task has neither an
+ * explicit execution user, a claim, nor a creator union_id (legacy, bot-created,
+ * platform-created tasks). `fallbackLarkAppId` is the executing bot, used for
+ * rows that predate the per-task app binding.
  */
 export function scheduledTaskRunAs(
   task: ScheduledTask,
   fallbackLarkAppId: string,
 ): ScheduledTaskRunAs | undefined {
+  if (task.runAsUser) {
+    const runAsUser = task.runAsUser;
+    if (typeof runAsUser.openId === 'string' && OPEN_ID.test(runAsUser.openId)
+      && typeof runAsUser.unionId === 'string' && UNION_ID.test(runAsUser.unionId)
+      && typeof runAsUser.larkAppId === 'string' && runAsUser.larkAppId) {
+      return {
+        source: 'automation',
+        openId: runAsUser.openId,
+        unionId: runAsUser.unionId,
+        larkAppId: runAsUser.larkAppId,
+        ...(typeof runAsUser.name === 'string' && runAsUser.name ? { name: runAsUser.name } : {}),
+      };
+    }
+    // An explicit but malformed execution identity must fail closed rather
+    // than silently falling back to the creator/claim.
+    return undefined;
+  }
   const claim = parseScheduleRunAsClaim(task.runAsClaim);
   if (claim) {
     return {

@@ -84,13 +84,13 @@ export function platformBotTriggerUserAuthInfo(
   config: TriggerUserAuthConfig | undefined,
 ): Pick<PlatformBotInfo, 'triggerUserAuthEnabled' | 'triggerUserAuthMode' | 'triggerUserAuthTools'> {
   if (config?.enabled !== true) return { triggerUserAuthEnabled: false };
-  const { capabilities, credentialSources } = policyFromConfig(config);
+  const { capabilities, tools, credentialSources } = policyFromConfig(config);
   return {
     triggerUserAuthEnabled: true,
     triggerUserAuthMode: config.bytecloudExecution ?? 'trigger-user',
     triggerUserAuthTools: TRIGGER_USER_AUTH_TOOLS.filter(tool => {
       const capability = capabilityOfTool(tool);
-      return capabilities.has(capability) && credentialSources[capability] !== 'local';
+      return tools.has(tool) && capabilities.has(capability) && credentialSources[capability] !== 'local';
     }),
   };
 }

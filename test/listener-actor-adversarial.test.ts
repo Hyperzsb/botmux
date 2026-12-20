@@ -22,6 +22,7 @@ vi.mock('../src/im/lark/identity-cache.js', async importOriginal => ({
 vi.mock('../src/core/worker-pool.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/core/worker-pool.js')>();
   return { ...actual, sendWorkerInput: boundary.sent, forkWorker: vi.fn(),
+    prepareExternalTurnIdentity: vi.fn(async () => {}),
     getCurrentCliVersion: () => 'test', getCurrentCliVersionForSession: () => 'test' };
 });
 
@@ -75,6 +76,7 @@ async function fixture(senderType: 'bot' | 'user' = 'bot', replyMode: 'thread' |
   // Match the broker's attested process identity, including Darwin's subsecond start time.
   const start = readAttestedProcessStartIdentity(process.pid)!;
   const ds = { session, larkAppId: appId, chatId, chatType: 'group', scope: replyMode === 'chat' ? 'chat' : 'thread', workerGeneration: 7, cliReady: true,
+    initConfig: { identityTools: ['bytedcli'] },
     worker: { pid: process.pid, killed: false, send: vi.fn() }, localProcessAttestation: { backendType: 'pty',
       workerGeneration: 7, cliPid: process.pid, cliProcStart: start },
     managedTurnOrigin: { capability: 'ab'.repeat(32), turnId: 'om_A', identityTurnId: 'om_A',

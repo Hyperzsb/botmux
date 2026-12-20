@@ -19,6 +19,7 @@ import {
   __testOnly_getChildPids,
   cliIdFromCommArgv,
 } from '../src/core/session-discovery.js';
+import { runningUnderBun, runtimeUsesGenericLinuxComm } from './helpers/environment-capabilities.js';
 
 let child: ChildProcessWithoutNullStreams;
 let childCwd: string;
@@ -113,7 +114,7 @@ describe('native traecli alias', () => {
 });
 
 describe('readComm', () => {
-  it('返回子进程的 comm 名 (basename, 不含路径)', () => {
+  it.skipIf(process.platform === 'linux' && (runningUnderBun || runtimeUsesGenericLinuxComm))('返回子进程的 comm 名 (basename, 不含路径)', () => {
     const comm = __testOnly_readComm(child.pid!);
     expect(comm).toBeDefined();
     // Linux /proc/<pid>/comm 给短名 "node"；BSD ps 给完整路径，readComm

@@ -116,6 +116,7 @@ exec sleep 600
       if (opts.backend === 'tmux') {
         env.TMUX_TMPDIR = home;
         // Keep both probe targets reachable, using only this test's sockets.
+        mkdirSync(join(home, `tmux-${process.getuid!()}`), { recursive: true, mode: 0o700 });
         const sockets = ['default', 'botmux'].map(name => join(home, `tmux-${process.getuid!()}`, name));
         stopTmux = () => {
           for (const socket of sockets) spawnSync('tmux', ['-S', socket, 'kill-server'], { env, stdio: 'ignore', timeout: 5_000 });

@@ -14,7 +14,13 @@ import { backgroundCredentialPolicyKey } from '../src/core/background-execution-
 import { t } from '../src/i18n/index.js';
 import { computeInputHash } from '../src/utils/canonical-input-hash.js';
 import {
-  renderIdentityWrapper, writeSessionIdentity, prepareTriggerUserCliEnv, sessionIdentityBinDir,
+  publishActiveTurn,
+  renderIdentityWrapper,
+  writeSessionIdentity as writeRawSessionIdentity,
+  prepareTriggerUserCliEnv,
+  sessionIdentityBinDir,
+  type CliIdentity,
+  type IdentityStorageModel,
 } from '../src/core/cli-identity.js';
 import {
   parseTriggerUserAuthConfig, type TriggerUserAuthCapability as Capability,
@@ -97,6 +103,19 @@ describe('wrappers: a switched-off capability runs the real binary natively', ()
   }
   const personHome = () => join(dir, 'person-home');
   const meegoHome = () => join(dir, 'person-meego');
+  // Single-snapshot wrappers only accept an identity whose turn matches the
+  // live-turn marker. Publish that marker before writing the fixture snapshot
+  // (runAs activation invalidates stale snapshots first), defaulting the turn
+  // so upstream fixtures written before exact-turn binding stay valid.
+  function writeSessionIdentity(
+    targetDir: string, sessionId: string, identity: CliIdentity, model: IdentityStorageModel,
+  ): string {
+    if (model !== 'single') return writeRawSessionIdentity(targetDir, sessionId, identity, model);
+    const turnId = ('turnId' in identity && identity.turnId) || 't1';
+    const openId = 'openId' in identity ? identity.openId : undefined;
+    publishActiveTurn(targetDir, sessionId, turnId, undefined, openId, turnId);
+    return writeRawSessionIdentity(targetDir, sessionId, { ...identity, turnId } as CliIdentity, model);
+  }
   function publishPerson(extra: object = {}): void {
     for (const d of [personHome(), join(meegoHome(), '.meegle')]) mkdirSync(d, { recursive: true });
     writeSessionIdentity(dir, 'sess', {
@@ -596,7 +615,11 @@ describe('wrappers: a switched-off capability runs the real binary natively', ()
         const ready = mkdtempSync(join(tmpdir(), 'botmux-ready-'));
         mkdirSync(personHome(), { recursive: true });
         writeSessionIdentity(ready, 'sess', { tool: 'bytedcli', cloudJwt: 'person-jwt', home: personHome(), openId: 'ou_1', turnId: 't1' }, 'single');
-        writeSessionIdentity(dir, 'sess', {
+        // Deliberately publish an identity that names no turn or no person; the
+        // live marker still points at t1 so the missing-openId case reaches the
+        // same-person check while the missing-turn case is refused outright.
+        publishActiveTurn(dir, 'sess', 't1');
+        writeRawSessionIdentity(dir, 'sess', {
           tool: 'bytedcli', mode: 'denied', message: 'botmux: 需要授权 [reason=not_authorized]',
           ...(missing === 'turnId' ? { openId: 'ou_1' } : { turnId: 't1' }),
         }, 'single');
@@ -630,10 +653,10 @@ describe('wrappers: a switched-off capability runs the real binary natively', ()
       expect(botmuxCalls()).toBe('');
     });
 
-    it('a word that is an option value is not an operand: --profile login runs the call as the person', () => {
+    it('a word that is an option value is not an operand: --network-profile login runs the call as the person', () => {
       publishPerson();
-      const out = run(installFor('bytedcli'), ['--profile', 'login', 'tce', 'list'], { PATH: `${fakeBotmux(3)}:/usr/bin:/bin` }).out;
-      expect(out).toContain('ARGS=--profile login tce list');
+      const out = run(installFor('bytedcli'), ['--network-profile', 'login', 'tce', 'list'], { PATH: `${fakeBotmux(3)}:/usr/bin:/bin` }).out;
+      expect(out).toContain('ARGS=--network-profile login tce list');
       expect(botmuxCalls()).toBe('');
     });
 

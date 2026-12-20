@@ -27,9 +27,13 @@ vi.mock('node:child_process', () => ({
     child.stderr = Object.assign(new EventEmitter(), { destroy() {} });
     child.kill = () => {};
     const authorized = existsSync(join(options.env.HOME, 'authorized'));
-    const isDefault = args[0] === 'auth' && args[1] === 'get-bytecloud-jwt-token';
-    const isStatus = args[0] === 'auth' && args[1] === 'status';
-    const isBegin = args[0] === 'auth' && args[1] === 'login' && args.includes('--begin');
+    const authIndex = args.indexOf('auth');
+    const authCommand = authIndex >= 0 ? args[authIndex + 1] : undefined;
+    const siteIndex = args.indexOf('--site');
+    const site = siteIndex >= 0 ? args[siteIndex + 1] : 'cn';
+    const isDefault = authCommand === 'get-bytecloud-jwt-token' && site === 'cn';
+    const isStatus = authCommand === 'status';
+    const isBegin = authCommand === 'login' && args.includes('--begin');
     // A provider request already accepted before a local logout can still
     // finish successfully; later requests observe the deleted authorization.
     const reply = isStatus ? JSON.stringify({ status: 'success', data: { authenticated: authorized } })
@@ -47,6 +51,7 @@ vi.mock('node:child_process', () => ({
 let auth: typeof import('../src/services/bytedcli-auth.js');
 let identity: typeof import('../src/core/cli-identity.js');
 let renewal: typeof import('../src/core/bytedcli-identity-renewal.js');
+let activeTurns: typeof import('../src/core/active-identity-turns.js');
 const SESSION = 'adversarial-session';
 const TURN = 'adversarial-turn';
 const ALICE = 'ou_alice';
@@ -54,6 +59,7 @@ const jwt = (seconds: number, tag: string) => `e30.${Buffer.from(JSON.stringify(
 function publish(seconds = 1200, tag = 'original', turnId = TURN) {
   const grant = { tool: 'bytedcli' as const, cloudJwt: jwt(seconds, tag), codeJwt: 'code', openId: ALICE, turnId };
   identity.writeSessionIdentity(home, SESSION, grant, 'proven');
+  activeTurns.registerActiveIdentityTurn(home, SESSION, turnId);
   renewal.trackBytedcliIdentityRenewal({ sessionDataDir: home, sessionId: SESSION, credentialOpenId: ALICE, identity: grant });
   return grant;
 }
@@ -65,6 +71,7 @@ beforeEach(async () => {
   auth = await import('../src/services/bytedcli-auth.js');
   identity = await import('../src/core/cli-identity.js');
   renewal = await import('../src/core/bytedcli-identity-renewal.js');
+  activeTurns = await import('../src/core/active-identity-turns.js');
   mkdirSync(auth.bytedcliHomeFor(ALICE), { recursive: true });
   writeFileSync(join(auth.bytedcliHomeFor(ALICE), 'authorized'), '{}');
   calls.length = 0; active = 0; maxActive = 0; cloudNumber = 0; defaultDelayMs = 1;
@@ -73,6 +80,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
   identity.forgetProvenIdentityContent(home, SESSION);
+  activeTurns.clearActiveIdentityTurns(home, SESSION);
   renewal.forgetBytedcliIdentityRenewals();
   rmSync(home, { recursive: true, force: true });
 });
@@ -132,7 +140,7 @@ describe('JWT lifecycle adversarial timing probes', () => {
     await vi.advanceTimersByTimeAsync(7000);
     clearInterval(timer);
     await Promise.all(counts);
-    expect(calls.filter(a => a[1] === 'get-bytecloud-jwt-token')).toHaveLength(1);
+    expect(calls.filter(a => a.includes('get-bytecloud-jwt-token') && a.includes('cn'))).toHaveLength(1);
     expect(identity.recallProvenIdentityContent(home, SESSION, TURN, 'bytedcli')).toBeUndefined();
     expect(renewal.trackedBytedcliRenewalCount()).toBe(0);
   });
@@ -145,7 +153,7 @@ describe('JWT lifecycle adversarial timing probes', () => {
     await vi.advanceTimersByTimeAsync(12_000);
     clearInterval(timer);
     expect((await Promise.all(counts)).reduce((a, b) => a + b, 0)).toBe(1);
-    expect(calls.filter(a => a[1] === 'get-bytecloud-jwt-token')).toHaveLength(1);
+    expect(calls.filter(a => a.includes('get-bytecloud-jwt-token') && a.includes('cn'))).toHaveLength(1);
     expect(renewal.trackedBytedcliRenewalCount()).toBe(1);
     expect(await renewal.renewExpiringBytedcliIdentities()).toBe(0);
   });

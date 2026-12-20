@@ -53,8 +53,16 @@ else
 fi
 native=$!
 exec 4<&- 3<&-
-status=0
-wait "$native" || status=$?
+# dash returns 128 from wait when interrupted by a signal (e.g. SIGWINCH /
+# SIGSTOP->SIGCONT on the group) without reaping the child. Retry while the
+# native child is still alive; a real exit 128 has no live pid left to wait on.
+while :; do
+  status=0
+  wait "$native" || status=$?
+  if [ "$status" -ne 128 ] || ! command kill -0 "$native" 2>/dev/null; then
+    break
+  fi
+done
 if [ "$gated_start" = 1 ]; then
   # Keep the lease PID alive through descendant cleanup even if the native
   # process finishes just as its owner crashes. KILL retires the whole group.

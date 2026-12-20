@@ -212,6 +212,9 @@ function makeWorkerFixture(options: {
   scope.resolveCodexOwnershipPid = loadWorkerFunction<
     (pid: number, active: boolean, filter?: string) => number
   >('resolveCodexOwnershipPid', scope);
+  scope.applyAttestedRuntimeIdentityRefinement = loadWorkerFunction<
+    (apply: () => void) => void
+  >('applyAttestedRuntimeIdentityRefinement', scope);
   runInNewContext(workerWiring, scope);
   return {
     timers,

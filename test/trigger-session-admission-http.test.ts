@@ -69,7 +69,8 @@ async function startFixture(cliId: 'claude-code' | 'codex' = 'claude-code', apiO
   const onWorkerGenerationRetired = vi.fn(async () => {});
   const registry = new Map<string, DaemonSession>();
   workerPool.initWorkerPool({ larkAppId: app, onMemoryAdmissionBlocked, sessionReply: suppressedReply,
-    getSessionWorkingDir: () => root!, getActiveCount: () => 0, closeSession, onWorkerGenerationRetired });
+    getSessionWorkingDir: () => root!, getActiveCount: () => 0, closeSession, onWorkerGenerationRetired,
+    prepareRawInputTurn: vi.fn(async () => {}) });
   workerPool.setActiveSessionsRegistry(registry);
   setLarkAppId(app);
   handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true, coreOnlyPublicRoutes: true });

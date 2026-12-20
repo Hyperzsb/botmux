@@ -158,10 +158,13 @@ vi.mock('../src/services/role-profile-store.js', () => ({
 // not about the real CLI being installed and logged in.
 vi.mock('../src/services/bytedcli-auth.js', () => ({
   hasBytedcliHome: vi.fn(async () => false),
-  startBytedcliLogin: vi.fn(async () => ({
+  startBytedcliLogin: vi.fn(async (_openId?: string, site: string = 'cn') => ({
     state: 'challenge' as const,
-    challenge: { authUrl: 'https://cloud.example.com/auth?state=x', completeToken: 'tok-1' },
+    challenge: { site, authUrl: 'https://cloud.example.com/auth?state=x', completeToken: 'tok-1' },
   }) as import('../src/services/bytedcli-auth.js').BytedcliLoginStart),
+  beginBytedcliLogin: vi.fn(async (_openId: string, site: string = 'cn') => ({
+    site, authUrl: 'https://cloud.example.com/auth?state=x', completeToken: 'tok-1',
+  })),
   completeBytedcliLogin: vi.fn(async () => ({ state: 'authorized' as const })),
   describeBytedcliAuth: vi.fn(async () => ({ state: 'needs-login' as const })),
   pendingBytedcliChallenge: vi.fn(() => null),
@@ -5105,14 +5108,20 @@ describe('handleCommand', () => {
       expect(posted).toBe(t('auth_link.sent_privately', undefined, 'zh'));
 
       vi.mocked(sendUserMessage).mockRejectedValueOnce(new Error('230013'));
+      vi.mocked(sendEphemeralCard).mockClear();
       const failed = makeDeps(makeDaemonSession({ chatType: 'group' }));
       await handleCommand(
         '/subscribe-lark-doc', ROOT_ID,
         makeLarkMessage('/subscribe-lark-doc https://example.feishu.cn/docx/AbCdEf12345678901234'),
         failed, LARK_APP_ID,
       );
-      expect((failed.sessionReply as ReturnType<typeof vi.fn>).mock.calls.map(c => c[1]).join('\n'))
-        .toBe(t('auth_link.dm_failed', { command: '/subscribe-lark-doc' }, 'zh'));
+      expect(sendEphemeralCard).toHaveBeenCalledTimes(1);
+      const [appId, chatId, openId, cardJson] = vi.mocked(sendEphemeralCard).mock.calls[0]!;
+      expect([appId, chatId, openId]).toEqual(['app-1', CHAT_ID, 'ou_sender']);
+      expect(cardJson).toContain('https://open.feishu.cn/auth/v1/test');
+      const fallbackPosted = (failed.sessionReply as ReturnType<typeof vi.fn>).mock.calls.map(c => c[1] as string).join('\n');
+      expect(fallbackPosted).toBe(t('auth_link.sent_ephemeral', undefined, 'zh'));
+      expect(fallbackPosted).not.toContain('https://');
     });
 
     it('hides the session project in the /watch-comment group receipt without changing the stored binding', async () => {
@@ -7201,6 +7210,7 @@ describe('handleCommand', () => {
         vi.mocked(listAuthorizedUsers).mockReturnValue(
           authorized ? [{ openId: 'ou_sender', userName: '孙晓雪', expiresAt: '', refreshExpiresAt: '' }] : [],
         );
+        vi.mocked(hasLarkCliHome).mockReturnValue(authorized);
         vi.mocked(getBot).mockImplementation((() => ({
           botName: 'Claude',
           config: {
@@ -7222,7 +7232,7 @@ describe('handleCommand', () => {
         expect(text).not.toContain('Trigger-user auth');
       });
 
-      it('names the authorized person for lark-cli', async () => {
+      it('reports the sender-owned personal HOME for lark-cli', async () => {
         const text = await statusText(statusWith({ enabled: true, tools: ['lark-cli'] }, true));
         expect(text).toContain('lark-user: 以「孙晓雪」的身份调用');
       });
@@ -7230,10 +7240,11 @@ describe('handleCommand', () => {
       // F-C: a person who authorized through the per-person device-code HOME
       // (no legacy user-token row) must still read as authorized in /status.
       it('counts a per-person lark-cli HOME as authorized even with no legacy token', async () => {
+        const deps = statusWith({ enabled: true, tools: ['lark-cli'] }, false);
         vi.mocked(hasLarkCliHome).mockReturnValue(true);
         try {
           vi.mocked(listAuthorizedUsers).mockReturnValue([]);
-          const text = await statusText(statusWith({ enabled: true, tools: ['lark-cli'] }, false));
+          const text = await statusText(deps);
           expect(text).toContain('lark-user: 以你自己的身份调用');
           expect(text).not.toContain('你未授权');
         } finally {
@@ -7258,17 +7269,15 @@ describe('handleCommand', () => {
         expect(text).toContain('命令会被拒绝');
       });
 
-      // The bug this split fixes: ByteCloud is a separate identity provider, so
-      // an authorized Lark token says nothing about bytedcli. This sender has a
-      // Lark token and no bytedcli login, and the two lines must disagree.
-      it('reports bytedcli separately even when Lark is authorized', async () => {
-        vi.mocked(hasBytedcliHome).mockResolvedValue(false);
+      it('reports that bytedcli authorization is checked per site', async () => {
         const text = await statusText(
           statusWith({ enabled: true, tools: ['lark-cli', 'bytedcli'] }, true),
         );
         expect(text).toContain('lark-user: 以「孙晓雪」的身份调用');
         expect(text).toContain('bytecloud（bytedcli / codebase / git push / bitscli）: 你未授权');
         expect(text).toContain('首次调用被拒时会自动返回登录链接');
+        expect(text).toContain('按站点使用你的 ByteCloud 身份');
+        expect(text).toContain('/login status <site>');
       });
 
       it('reports per capability: Meego-only has a Meego line and no ByteCloud or Lark line', async () => {
@@ -10320,10 +10329,33 @@ describe('handleCommand', () => {
         config: {
           larkAppId: 'app-1', larkAppSecret: 'secret-1', cliId: 'claude-code' as const,
           workingDir: '~/projects', workingDirs: ['~/projects'],
+          larkToolBinding: true,
           triggerUserAuth: parseTriggerUserAuthConfig(triggerUserAuth) ?? undefined,
         },
       })) as any);
       return makeDeps(makeLegacyLarkSession({ chatType }));
+    }
+    function withFixedPolicy(
+      credentialSource: 'auto' | 'platform' | 'local',
+      bound: boolean,
+      tools: Array<'lark-cli' | 'bytedcli' | 'larkdev'> = ['bytedcli'],
+    ) {
+      vi.mocked(platformCredentialsUrl).mockReturnValue(bound ? PAGE : null);
+      vi.mocked(askPlatformToAuthorize).mockReset();
+      vi.mocked(askPlatformToAuthorize).mockResolvedValue({ kind: 'sent', deduped: false });
+      vi.mocked(getBot).mockImplementation((() => ({
+        botName: 'Claude',
+        config: {
+          larkAppId: 'app-1', larkAppSecret: 'secret-1', cliId: 'claude-code' as const,
+          workingDir: '~/projects', workingDirs: ['~/projects'],
+          triggerUserAuth: parseTriggerUserAuthConfig({ enabled: false, tools: [] }) ?? undefined,
+          toolIdentity: {
+            user: { larkAppId: 'app-1', openId: 'ou_fixed', unionId: 'on_fixed' },
+            tools, credentialSource,
+          },
+        },
+      })) as any);
+      return makeDeps(makeDaemonSession());
     }
     const reply = (deps: any) => (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
     afterEach(() => { vi.mocked(platformCredentialsUrl).mockReturnValue(null); });
@@ -10370,7 +10402,7 @@ describe('handleCommand', () => {
     it('auto + bound: explicit /login lark and /login bytedcli also go to the platform, not the machine-local flow', async () => {
       const deps = withPolicy({ enabled: true, tools: ['lark-cli', 'bytedcli'] }, true);
       await handleCommand('/login', ROOT_ID, makeLarkMessage('/login lark'), deps, LARK_APP_ID);
-      await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli'), deps, LARK_APP_ID);
+      await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli i18n-bd'), deps, LARK_APP_ID);
       expect(askPlatformToAuthorize).toHaveBeenCalledTimes(2);
       expect(beginLarkCliLogin).not.toHaveBeenCalled();
       expect(startBytedcliLogin).not.toHaveBeenCalled();
@@ -10414,7 +10446,7 @@ describe('handleCommand', () => {
       await handleCommand('/login', ROOT_ID, makeLarkMessage('/login lark'), deps, LARK_APP_ID);
       expect(generateAuthUrl).toHaveBeenCalledTimes(1);
       expect(askPlatformToAuthorize).not.toHaveBeenCalled();
-      await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli'), deps, LARK_APP_ID);
+      await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli i18n-bd'), deps, LARK_APP_ID);
       expect(generateAuthUrl).toHaveBeenCalledTimes(1);
       expect(askPlatformToAuthorize).toHaveBeenCalledTimes(1);
       await handleCommand('/login', ROOT_ID, makeLarkMessage('/login'), deps, LARK_APP_ID);
@@ -10435,7 +10467,7 @@ describe('handleCommand', () => {
       (deps as any).activeSessions.get(sessionKey(ROOT_ID, LARK_APP_ID)).worker = null;
       await handleCommand('/login', ROOT_ID, makeLarkMessage('/login'), deps, LARK_APP_ID);
       expect(askPlatformToAuthorize).toHaveBeenCalledTimes(bound ? 1 : 0);
-      expect(startBytedcliLogin).toHaveBeenCalledExactlyOnceWith('ou_sender');
+      expect(startBytedcliLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', 'cn');
       expect(generateAuthUrl).not.toHaveBeenCalled();
       expect(beginLarkCliLogin).not.toHaveBeenCalled();
       expect(vi.mocked(deps.sessionReply).mock.calls.map(call => call[1]).join('\n')).toContain('https://cloud.example.com/auth');
@@ -10456,7 +10488,7 @@ describe('handleCommand', () => {
       }
     });
 
-    it.each(['/login lark extra', '/login bytedcli i18n-tt', '/login unknown'])('%s does not start an unrelated authorization', async text => {
+    it.each(['/login lark extra', '/login bytedcli bogus', '/login unknown'])('%s does not start an unrelated authorization', async text => {
       const deps = withPolicy({ enabled: true, credentialSource: 'platform' }, true);
       await handleCommand('/login', ROOT_ID, makeLarkMessage(text), deps, LARK_APP_ID);
       expect(askPlatformToAuthorize).not.toHaveBeenCalled();
@@ -10481,7 +10513,7 @@ describe('handleCommand', () => {
         });
         return { state: 'needs-login' };
       });
-      await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli'), deps, LARK_APP_ID);
+      await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli i18n-bd'), deps, LARK_APP_ID);
       expect(startBytedcliLogin).not.toHaveBeenCalled();
       expect(reply(deps)).toBe(t('cmd.login.policy_changed', undefined, 'zh'));
     });
@@ -10505,10 +10537,19 @@ describe('handleCommand', () => {
     });
 
     describe('new topic, no worker yet (binding file not written)', () => {
-      // The managed binding is on by default; a first /login used to fall to the
+      // With the managed binding explicitly enabled, a first /login must not fall to the
       // device-code issuer because the worker had not written its binding file.
       it('governed bot, unbound machine: authorizes the bot app, never the device-code issuer', async () => {
         const deps = withPolicy({ enabled: true, tools: ['lark-cli'] }, false);
+        const bot = defaultGetBot();
+        vi.mocked(getBot).mockReturnValue({
+          ...bot,
+          config: {
+            ...bot.config,
+            larkToolBinding: true,
+            triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, tools: ['lark-cli'] }) ?? undefined,
+          },
+        } as any);
         (deps as any).activeSessions.get(sessionKey(ROOT_ID, LARK_APP_ID)).worker = null;
         await handleCommand('/login', ROOT_ID, makeLarkMessage('/login'), deps, LARK_APP_ID);
         expect(beginLarkCliLogin).not.toHaveBeenCalled();
@@ -10581,7 +10622,10 @@ describe('handleCommand', () => {
     describe('platform card in a group', () => {
       const groupReplies = (deps: any) =>
         (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls.map(c => c[1] as string);
-      beforeEach(() => { vi.mocked(sendUserMessage).mockClear(); });
+      beforeEach(() => {
+        vi.mocked(sendUserMessage).mockClear();
+        vi.mocked(sendEphemeralCard).mockClear();
+      });
 
       it('mixed sources keep both links private when the platform uses its legacy page', async () => {
         const deps = withPolicy({
@@ -10620,10 +10664,81 @@ describe('handleCommand', () => {
       });
     });
 
+    it.each([
+      { tool: 'bytedcli', bound: true }, { tool: 'bytedcli', bound: false },
+      { tool: 'larkdev', bound: true }, { tool: 'larkdev', bound: false },
+    ])('platform-only regional login keeps $tool on the platform (bound=$bound)', async ({ tool, bound }) => {
+      const deps = withPolicy({ enabled: true, tools: [tool], credentialSource: 'platform' }, bound);
+      await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli i18n-bd'), deps, LARK_APP_ID);
+      expect(startBytedcliLogin).not.toHaveBeenCalled();
+      expect(askPlatformToAuthorize).toHaveBeenCalledTimes(bound ? 1 : 0);
+      expect(reply(deps)).toContain(bound ? t('cmd.login.platform_sent', undefined, 'zh') : t('cmd.login.platform_unbound', undefined, 'zh'));
+    });
+
     it('platform + bound: /login lark for an ungoverned tool is not hijacked to the platform', async () => {
       const deps = withPolicy({ enabled: true, tools: ['bytedcli'], credentialSource: 'platform' }, true);
       await handleCommand('/login', ROOT_ID, makeLarkMessage('/login lark'), deps, LARK_APP_ID);
       expect(reply(deps)).not.toContain(PAGE);
+    });
+
+    it('fixed assigned user follows its own platform source with sender auth off', async () => {
+      const deps = withFixedPolicy('platform', true);
+      await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli i18n-bd', {
+        senderId: 'ou_fixed', senderUnionId: 'on_fixed',
+      }), deps, LARK_APP_ID);
+      expect(startBytedcliLogin).not.toHaveBeenCalled();
+      expect(askPlatformToAuthorize).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(askPlatformToAuthorize).mock.calls[0]![0]).toMatchObject({
+        openId: 'ou_fixed', unionId: 'on_fixed',
+      });
+      expect(sendUserMessage).not.toHaveBeenCalled();
+      expect(reply(deps)).toBe(t('cmd.login.platform_sent', undefined, 'zh'));
+    });
+
+    it('fixed lark user with a platform-only source never reports or completes a local login', async () => {
+      const deps = withFixedPolicy('platform', true, ['lark-cli']);
+      const message = (content: string) => makeLarkMessage(content, {
+        senderId: 'ou_fixed', senderUnionId: 'on_fixed',
+      });
+      vi.mocked(hasLarkCliHome).mockClear();
+      vi.mocked(pendingLarkCliChallenge).mockClear();
+
+      await handleCommand('/login', ROOT_ID, message('/login status'), deps, LARK_APP_ID);
+      expect(reply(deps)).toContain(PAGE);
+      expect(hasLarkCliHome).not.toHaveBeenCalled();
+
+      await handleCommand('/login', ROOT_ID, message('/login done'), deps, LARK_APP_ID);
+      expect(pendingLarkCliChallenge).not.toHaveBeenCalled();
+      expect(hasLarkCliHome).not.toHaveBeenCalled();
+      expect(completeLarkCliLogin).not.toHaveBeenCalled();
+    });
+
+    it('fixed bytedcli user with a platform-only source never reports or completes a local login', async () => {
+      const deps = withFixedPolicy('platform', true);
+      const message = (content: string) => makeLarkMessage(content, {
+        senderId: 'ou_fixed', senderUnionId: 'on_fixed',
+      });
+      vi.mocked(hasBytedcliHome).mockClear();
+      vi.mocked(pendingBytedcliChallenge).mockClear();
+
+      await handleCommand('/login', ROOT_ID, message('/login status i18n-bd'), deps, LARK_APP_ID);
+      expect(reply(deps)).toContain(PAGE);
+      expect(hasBytedcliHome).not.toHaveBeenCalled();
+
+      await handleCommand('/login', ROOT_ID, message('/login done'), deps, LARK_APP_ID);
+      expect(pendingBytedcliChallenge).not.toHaveBeenCalled();
+      expect(completeBytedcliLogin).not.toHaveBeenCalled();
+    });
+
+    it('fixed assigned user can start its own local login with sender auth off', async () => {
+      const deps = withFixedPolicy('local', true);
+      await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli i18n-bd', {
+        senderId: 'ou_fixed', senderUnionId: 'on_fixed',
+      }), deps, LARK_APP_ID);
+      expect(startBytedcliLogin).toHaveBeenCalledWith('ou_fixed', 'i18n-bd');
+      expect(vi.mocked(sendUserMessage).mock.calls.at(-1)?.[2]).toContain('https://cloud.example.com/auth?state=x');
+      expect(vi.mocked(sendUserMessage).mock.calls.at(-1)?.[2]).not.toContain(PAGE);
+      expect(reply(deps)).toBe(t('auth_link.sent_privately', undefined, 'zh'));
     });
   });
 
@@ -10726,6 +10841,33 @@ describe('handleCommand', () => {
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain(t('cmd.logout.platform_unbound', undefined, 'zh'));
     });
+
+    it('keeps the platform notice for the fixed assigned user when sender auth is off', async () => {
+      const page = 'https://platform.example.test/credentials';
+      const previousGetBot = vi.mocked(getBot).getMockImplementation();
+      vi.mocked(platformCredentialsUrl).mockReturnValue(page);
+      vi.mocked(getBot).mockImplementation((() => ({
+        botName: 'Claude',
+        config: {
+          larkAppId: 'app-1', larkAppSecret: 'secret-1', cliId: 'claude-code' as const,
+          workingDir: '~/projects', workingDirs: ['~/projects'],
+          triggerUserAuth: parseTriggerUserAuthConfig({ enabled: false, tools: [] }) ?? undefined,
+          toolIdentity: {
+            user: { larkAppId: 'app-1', openId: 'ou_sender', unionId: 'on_sender' },
+            tools: ['bytedcli'], credentialSource: 'platform',
+          },
+        },
+      })) as any);
+      const deps = makeDeps();
+      try {
+        await handleCommand('/logout', ROOT_ID, makeLarkMessage('/logout'), deps, LARK_APP_ID);
+        const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+        expect(replyContent).toContain(t('cmd.logout.platform_note', { tool: 'bytedcli', url: page }, 'zh'));
+      } finally {
+        vi.mocked(platformCredentialsUrl).mockReturnValue(null);
+        if (previousGetBot) vi.mocked(getBot).mockImplementation(previousGetBot);
+      }
+    });
   });
 
   describe('/login', () => {
@@ -10735,7 +10877,7 @@ describe('handleCommand', () => {
       const replies = (deps: any) => (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls.map(c => c[1] as string);
       beforeEach(() => { vi.mocked(sendUserMessage).mockClear(); });
 
-      it.each(['/login', '/login lark', '/login bytedcli', '/login meego', '/subscribe-lark-doc https://example.feishu.cn/docx/AbCdEf12345678901234'])(
+      it.each(['/login', '/login lark', '/login bytedcli i18n-bd', '/login meego', '/subscribe-lark-doc https://example.feishu.cn/docx/AbCdEf12345678901234'])(
         '%s relays an availability-refused authorization link through the platform', async content => {
           governBot({ enabled: true, tools: ['lark-cli', 'bytedcli'] });
           const escalation = await import('../src/core/auth-link-escalation.js');
@@ -10767,7 +10909,7 @@ describe('handleCommand', () => {
       it('/login bytedcli: the ByteCloud link is DMed too', async () => {
         governBot({ enabled: true, tools: ['lark-cli', 'bytedcli'] });
         const deps = makeDeps(makeDaemonSession({ chatType: 'group' }));
-        await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli'), deps, LARK_APP_ID);
+        await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli cn'), deps, LARK_APP_ID);
         expect(vi.mocked(sendUserMessage).mock.calls[0]![2]).toContain('https://cloud.example.com/auth?state=x');
         expect(replies(deps).join('\n')).not.toContain('https://');
       });
@@ -10795,9 +10937,13 @@ describe('handleCommand', () => {
         vi.mocked(sendUserMessage).mockRejectedValueOnce(new Error('230013'));
         vi.mocked(sendEphemeralCard).mockRejectedValueOnce(new Error('18053 chat can not be thread'));
         const deps = makeDeps(makeDaemonSession({ chatType: 'group' }));
-        await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli'), deps, LARK_APP_ID);
+        await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli cn'), deps, LARK_APP_ID);
         const text = replies(deps).join('\n');
-        expect(text).toBe(t('auth_link.dm_failed', { command: '/login bytedcli' }, 'zh'));
+        expect(sendEphemeralCard).toHaveBeenCalledTimes(1);
+        const [appId, chatId, openId, cardJson] = vi.mocked(sendEphemeralCard).mock.calls[0]!;
+        expect([appId, chatId, openId]).toEqual(['app-1', CHAT_ID, 'ou_sender']);
+        expect(cardJson).toContain('https://cloud.example.com/auth?state=x');
+        expect(text).toBe(t('auth_link.dm_failed', { command: '/login bytedcli cn' }, 'zh'));
         expect(text).not.toContain('https://');
       });
 
@@ -11186,8 +11332,8 @@ describe('handleCommand', () => {
     });
 
     describe('/login bytedcli', () => {
-      it.each(['/login bytedcli done', '/login done'])('retains authorization on provider outage: %s', async command => {
-        vi.mocked(pendingBytedcliChallenge).mockReturnValue('tok-1');
+      it.each(['/login bytedcli i18n-bd done', '/login done'])('retains authorization on provider outage: %s', async command => {
+        vi.mocked(pendingBytedcliChallenge).mockImplementation((_openId, site) => site === 'i18n-bd' ? 'tok-1' : null);
         vi.mocked(completeBytedcliLogin).mockResolvedValueOnce({ state: 'unavailable' });
         const deps = makeDeps(makeDaemonSession({ chatType: 'p2p' }));
         await handleCommand('/login', ROOT_ID, makeLarkMessage(command), deps, LARK_APP_ID);
@@ -11205,7 +11351,7 @@ describe('handleCommand', () => {
         vi.mocked(hasBytedcliHome).mockRejectedValueOnce(new Error('provider unavailable'));
         try {
           const deps = makeDeps(makeDaemonSession({ chatType: 'p2p' }));
-          await handleCommand('/login', ROOT_ID, makeLarkMessage('/login status'), deps, LARK_APP_ID);
+          await handleCommand('/login', ROOT_ID, makeLarkMessage('/login status i18n-bd'), deps, LARK_APP_ID);
           const text = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
           expect(text).toContain('授权服务暂时不可用');
           expect(text).not.toContain('未授权');
@@ -11215,14 +11361,38 @@ describe('handleCommand', () => {
       it('returns the ByteCloud link and says it is separate from Feishu', async () => {
         governBot({ enabled: true, tools: ['lark-cli', 'bytedcli'] });
         const deps = makeDeps(makeDaemonSession({ chatType: 'p2p' }));
-        await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli'), deps, LARK_APP_ID);
+        await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli i18n-bd'), deps, LARK_APP_ID);
 
         const text = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
-        expect(startBytedcliLogin).toHaveBeenCalledWith('ou_sender');
+        expect(startBytedcliLogin).toHaveBeenCalledWith('ou_sender', 'i18n-bd');
         expect(text).toContain('https://cloud.example.com/auth?state=x');
-        expect(text).toContain('/login bytedcli done');
+        expect(text).toContain('/login bytedcli i18n-bd done');
         // Without this the person reasonably assumes their Feishu /login covered it.
-        expect(text).toContain('两边都要授权');
+        expect(text).toContain('和飞书 /login 是两回事');
+      });
+
+      it('requires an explicit supported site', async () => {
+        governBot({ enabled: true, tools: ['lark-cli', 'bytedcli'] });
+        for (const command of ['/login bytedcli', '/login bytedcli unknown']) {
+          const deps = makeDeps(makeDaemonSession());
+          await handleCommand('/login', ROOT_ID, makeLarkMessage(command), deps, LARK_APP_ID);
+          expect((deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1]).toContain('/login bytedcli <站点>');
+        }
+        expect(startBytedcliLogin).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ['boe', 'cn'],
+        ['i18n', 'i18n-bd'],
+        ['eu-ttp-limited', 'eu-ttp'],
+        ['eu-ttp-full', 'eu-ttp'],
+        ['us-ttp-bdee', 'us-ttp'],
+        ['us-ttp-usts', 'us-ttp'],
+      ])('normalizes public site alias %s to %s before starting authorization', async (alias, site) => {
+        governBot({ enabled: true, tools: ['lark-cli', 'bytedcli'] });
+        const deps = makeDeps(makeDaemonSession());
+        await handleCommand('/login', ROOT_ID, makeLarkMessage(`/login bytedcli ${alias}`), deps, LARK_APP_ID);
+        expect(startBytedcliLogin).toHaveBeenCalledWith('ou_sender', site);
       });
 
       // bytedcli 0.186+ answers `--begin` with the login it already holds and no
@@ -11232,7 +11402,7 @@ describe('handleCommand', () => {
         governBot({ enabled: true, tools: ['lark-cli', 'bytedcli'], capabilities: ['bytecloud'] });
         vi.mocked(startBytedcliLogin).mockResolvedValueOnce({ state: 'authorized' });
         const deps = makeDeps(makeDaemonSession({ chatType: 'group' }));
-        await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli'), deps, LARK_APP_ID);
+        await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli i18n-bd'), deps, LARK_APP_ID);
         const text = vi.mocked(deps.sessionReply).mock.calls.map(c => String(c[1])).join('\n');
         expect(text).toContain(t('cmd.login.bytedcli_already', undefined, 'zh'));
         expect(text).toContain(t('cmd.login.bytedcli_enabled', undefined, 'zh'));
@@ -11256,7 +11426,7 @@ describe('handleCommand', () => {
         governBot({ enabled: true, tools: ['lark-cli', 'bytedcli'] });
         arrange();
         const deps = makeDeps(makeDaemonSession({ chatType: 'p2p' }));
-        await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli'), deps, LARK_APP_ID);
+        await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli i18n-bd'), deps, LARK_APP_ID);
         expect(startBytedcliLogin).not.toHaveBeenCalled();
         const text = vi.mocked(deps.sessionReply).mock.calls.map(c => String(c[1])).join('\n');
         expect(text).toContain(t('cmd.login.bytedcli_already', undefined, 'zh'));
@@ -11268,9 +11438,9 @@ describe('handleCommand', () => {
         vi.mocked(pendingBytedcliChallenge).mockReturnValue('tok-1');
         vi.mocked(completeBytedcliLogin).mockResolvedValueOnce({ state: 'pending' });
         const deps = makeDeps(makeDaemonSession({ chatType: 'p2p' }));
-        await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli'), deps, LARK_APP_ID);
-        expect(completeBytedcliLogin).toHaveBeenCalledWith('ou_sender', 'tok-1');
-        expect(startBytedcliLogin).toHaveBeenCalledWith('ou_sender');
+        await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli i18n-bd'), deps, LARK_APP_ID);
+        expect(completeBytedcliLogin).toHaveBeenCalledWith('ou_sender', 'i18n-bd', 'tok-1');
+        expect(startBytedcliLogin).toHaveBeenCalledWith('ou_sender', 'i18n-bd');
         expect(vi.mocked(deps.sessionReply).mock.calls[0][1]).toContain('https://cloud.example.com/auth?state=x');
       });
 
@@ -11278,9 +11448,9 @@ describe('handleCommand', () => {
         governBot({ enabled: true, tools: ['lark-cli', 'bytedcli'] });
         vi.mocked(startBytedcliLogin).mockResolvedValueOnce({ state: 'failed', detail: 'BYTECLOUD_AUTH_RUNTIME_ERROR: login challenge not found' });
         const deps = makeDeps(makeDaemonSession({ chatType: 'p2p' }));
-        await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli'), deps, LARK_APP_ID);
+        await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli i18n-bd'), deps, LARK_APP_ID);
         expect(vi.mocked(deps.sessionReply).mock.calls.map(c => c[1])).toEqual([t('cmd.login.bytedcli_begin_failed',
-          { detail: 'BYTECLOUD_AUTH_RUNTIME_ERROR: login challenge not found' }, 'zh')]);
+          { site: 'i18n-bd', detail: 'BYTECLOUD_AUTH_RUNTIME_ERROR: login challenge not found' }, 'zh')]);
       });
 
       it.each([
@@ -11290,18 +11460,18 @@ describe('handleCommand', () => {
         { name: 'bytedcli', policy: { enabled: true, tools: ['bytedcli'] }, enabled: true, git: false },
         { name: 'bytedcli with git', policy: { enabled: true, tools: ['bytedcli'], gitHost: 'code.example.com' }, enabled: true, git: true },
       ])('reports saved authorization and the $name policy on done', async ({ policy, enabled, git }) => {
-        vi.mocked(pendingBytedcliChallenge).mockReturnValue('tok-1');
+        vi.mocked(pendingBytedcliChallenge).mockImplementation((_openId, site) => site === 'i18n-bd' ? 'tok-1' : null);
         vi.mocked(completeBytedcliLogin).mockResolvedValue({ state: 'authorized' });
         const bot = defaultGetBot();
         vi.mocked(getBot).mockReturnValue({
           ...bot,
           config: { ...bot.config, triggerUserAuth: parseTriggerUserAuthConfig(policy) ?? undefined },
         } as any);
-        for (const command of ['/login bytedcli done', '/login done']) {
+        for (const command of ['/login bytedcli i18n-bd done', '/login done']) {
           const deps = makeDeps(makeDaemonSession({ chatType: 'p2p' }));
           await handleCommand('/login', ROOT_ID, makeLarkMessage(command), deps, LARK_APP_ID);
 
-          expect(completeBytedcliLogin).toHaveBeenCalledWith('ou_sender', 'tok-1');
+          expect(completeBytedcliLogin).toHaveBeenCalledWith('ou_sender', 'i18n-bd', 'tok-1');
           const text = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
           expect(text).toContain('授权已保存');
           if (enabled) {
@@ -11319,10 +11489,10 @@ describe('handleCommand', () => {
       // Not an error: they just have not clicked yet. Reporting a failure would
       // send them off to start over for no reason.
       it('says pending, not failed, when the person has not authorized yet', async () => {
-        vi.mocked(pendingBytedcliChallenge).mockReturnValue('tok-1');
+        vi.mocked(pendingBytedcliChallenge).mockImplementation((_openId, site) => site === 'i18n-bd' ? 'tok-1' : null);
         vi.mocked(completeBytedcliLogin).mockResolvedValue({ state: 'pending' });
         const deps = makeDeps(makeDaemonSession({ chatType: 'p2p' }));
-        await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli done'), deps, LARK_APP_ID);
+        await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli i18n-bd done'), deps, LARK_APP_ID);
 
         const text = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
         expect(text).toContain('还没检测到授权完成');
@@ -11331,7 +11501,7 @@ describe('handleCommand', () => {
       it('tells them to start one when done arrives with no challenge', async () => {
         vi.mocked(pendingBytedcliChallenge).mockReturnValue(null);
         const deps = makeDeps(makeDaemonSession({ chatType: 'p2p' }));
-        await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli done'), deps, LARK_APP_ID);
+        await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli i18n-bd done'), deps, LARK_APP_ID);
 
         expect(completeBytedcliLogin).not.toHaveBeenCalled();
         expect((deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1]).toContain('/login bytedcli');
@@ -11340,11 +11510,11 @@ describe('handleCommand', () => {
       // The challenge is keyed by the person who started it, so one person's
       // `done` can never complete somebody else's login.
       it('resumes the challenge belonging to the sender', async () => {
-        vi.mocked(pendingBytedcliChallenge).mockReturnValue('tok-1');
+        vi.mocked(pendingBytedcliChallenge).mockImplementation((_openId, site) => site === 'i18n-bd' ? 'tok-1' : null);
         const deps = makeDeps(makeDaemonSession({ chatType: 'p2p' }));
-        await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli done'), deps, LARK_APP_ID);
+        await handleCommand('/login', ROOT_ID, makeLarkMessage('/login bytedcli i18n-bd done'), deps, LARK_APP_ID);
 
-        expect(pendingBytedcliChallenge).toHaveBeenCalledWith('ou_sender');
+        expect(pendingBytedcliChallenge).toHaveBeenCalledWith('ou_sender', 'i18n-bd');
       });
     });
 
@@ -11354,17 +11524,17 @@ describe('handleCommand', () => {
       it('completes a pending bytedcli login while reporting lark already authorized', async () => {
         vi.mocked(pendingLarkCliChallenge).mockReturnValue(null);
         vi.mocked(hasLarkCliHome).mockReturnValue(true);
-        vi.mocked(pendingBytedcliChallenge).mockReturnValue('tok-1');
+        vi.mocked(pendingBytedcliChallenge).mockImplementation((_openId, site) => site === 'i18n-bd' ? 'tok-1' : null);
         vi.mocked(completeBytedcliLogin).mockResolvedValue({ state: 'authorized' });
         try {
           const deps = makeDeps(makeLegacyLarkSession({ chatType: 'p2p' }));
           await handleCommand('/login', ROOT_ID, makeLarkMessage('/login done'), deps, LARK_APP_ID);
 
           expect(completeLarkCliLogin).not.toHaveBeenCalled();
-          expect(completeBytedcliLogin).toHaveBeenCalledWith('ou_sender', 'tok-1');
+          expect(completeBytedcliLogin).toHaveBeenCalledWith('ou_sender', 'i18n-bd', 'tok-1');
           const text = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
           expect(text).toContain(t('cmd.login.lark_status_yes', undefined, 'zh'));
-          expect(text).toContain(t('cmd.login.bytedcli_ok', undefined, 'zh'));
+          expect(text).toContain(t('cmd.login.bytedcli_ok', { site: 'i18n-bd' }, 'zh'));
         } finally {
           vi.mocked(pendingLarkCliChallenge).mockReturnValue(null);
           vi.mocked(hasLarkCliHome).mockReturnValue(false);
@@ -11374,19 +11544,21 @@ describe('handleCommand', () => {
       });
 
       it('completes pending challenges for BOTH providers in one reply', async () => {
-        vi.mocked(pendingLarkCliChallenge).mockReturnValue({ deviceCode: 'dc-1', authUrl: 'https://lark/x', createdAt: Date.now() });
+        vi.mocked(pendingLarkCliChallenge).mockReturnValue({
+          deviceCode: 'dc-1', authUrl: 'https://lark/x', scopes: [], createdAt: Date.now(),
+        });
         vi.mocked(completeLarkCliLogin).mockResolvedValue({ state: 'authorized' });
-        vi.mocked(pendingBytedcliChallenge).mockReturnValue('tok-1');
+        vi.mocked(pendingBytedcliChallenge).mockImplementation((_openId, site) => site === 'i18n-bd' ? 'tok-1' : null);
         vi.mocked(completeBytedcliLogin).mockResolvedValue({ state: 'authorized' });
         try {
           const deps = makeDeps(makeLegacyLarkSession({ chatType: 'p2p' }));
           await handleCommand('/login', ROOT_ID, makeLarkMessage('/login done'), deps, LARK_APP_ID);
 
           expect(completeLarkCliLogin).toHaveBeenCalledWith('ou_sender');
-          expect(completeBytedcliLogin).toHaveBeenCalledWith('ou_sender', 'tok-1');
+          expect(completeBytedcliLogin).toHaveBeenCalledWith('ou_sender', 'i18n-bd', 'tok-1');
           const text = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
           expect(text).toContain(t('cmd.login.lark_ok', undefined, 'zh'));
-          expect(text).toContain(t('cmd.login.bytedcli_ok', undefined, 'zh'));
+          expect(text).toContain(t('cmd.login.bytedcli_ok', { site: 'i18n-bd' }, 'zh'));
         } finally {
           vi.mocked(pendingLarkCliChallenge).mockReturnValue(null);
           vi.mocked(completeLarkCliLogin).mockResolvedValue({ state: 'failed', detail: 'no active login — please start again' });
@@ -11395,9 +11567,8 @@ describe('handleCommand', () => {
         }
       });
 
-      it('reports both sides already authorized with no pending challenge', async () => {
+      it('reports lark status without guessing a ByteCloud site when no challenge is pending', async () => {
         vi.mocked(hasLarkCliHome).mockReturnValue(true);
-        vi.mocked(hasBytedcliHome).mockResolvedValue(true);
         try {
           const deps = makeDeps(makeLegacyLarkSession({ chatType: 'p2p' }));
           await handleCommand('/login', ROOT_ID, makeLarkMessage('/login done'), deps, LARK_APP_ID);
@@ -11406,10 +11577,9 @@ describe('handleCommand', () => {
           expect(completeBytedcliLogin).not.toHaveBeenCalled();
           const text = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
           expect(text).toContain(t('cmd.login.lark_status_yes', undefined, 'zh'));
-          expect(text).toContain(t('cmd.login.bytedcli_status_yes', undefined, 'zh'));
+          expect(text).not.toContain('ByteCloud（bytedcli，站点');
         } finally {
           vi.mocked(hasLarkCliHome).mockReturnValue(false);
-          vi.mocked(hasBytedcliHome).mockResolvedValue(false);
         }
       });
 

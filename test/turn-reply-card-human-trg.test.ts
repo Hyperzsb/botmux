@@ -87,6 +87,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
     ds.worker.send({ type: 'message', content: typeof payload === 'string' ? payload : payload.content, turnId });
     return true;
   },
+  prepareExternalTurnIdentity: vi.fn(async () => {}),
   hasQueuedActivationAdmissionGate: () => false,
   getCurrentCliVersion: vi.fn(() => 'test-cli-version'),
   withActiveSessionKeyLock: async (_map: unknown, _key: string, fn: () => any) => fn(),

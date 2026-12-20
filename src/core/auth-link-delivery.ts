@@ -37,6 +37,7 @@ export interface OutOfRangeEscalation {
   /** Ask the bot's admins to add the person; true when at least one admin was told. */
   notifyAdmins: () => Promise<boolean>;
 }
+export type PrivateAuthLinkDelivery = Extract<AuthLinkDelivery, 'dm' | 'ephemeral'>;
 
 export interface AuthLinkDeliveryInput {
   /** True only for a one-to-one chat between the initiator and the bot. */

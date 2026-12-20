@@ -15,6 +15,10 @@ import { webhookCredentialTurnId } from './workflow-event-turn.js';
 import { dispatchDidRun } from '../services/webhook-idempotency.js';
 import { outputDeliveryJournal } from '../services/output-delivery-journal.js';
 import { armTriggerStreamingCard, discardTriggerStreamingCard } from './trigger-streaming-card.js';
+import { normalizeToolIdentityPolicy } from '../services/tool-identity-config.js';
+import { assertAutomationUserAllowed, assertAutomationSession, automationTrustedCaller, resolveAutomationIdentity, type AutomationUser } from '../services/automation-identity.js';
+import { explicitAutomationIdentityTools } from '../services/automation-identity-config.js';
+import { buildAutomaticTurnDecision } from './tool-identity-decision.js';
 import { messageListenerTaskAnchor } from './message-listener-silence.js';
 import { rememberMessageListenerExecution } from '../services/message-listener-identity.js';
 import {
@@ -56,6 +60,7 @@ import {
   closeSessionForBackgroundCleanup,
   freezeSessionSandboxDecision,
   forkWorker,
+  prepareExternalTurnIdentity,
   getCurrentCliVersion,
   getDaemonBootId,
   hasQueuedActivationAdmissionGate,
@@ -136,6 +141,11 @@ export interface TriggerSessionInternalOptions {
   /** Refresh remote authorization before the final synchronous ownership
    * checks and write-ahead hook. False denies access, a failed lookup defers. */
   recheckBeforeDispatch?: () => Promise<boolean>;
+  /** Host-resolved connector policy, never a public trigger field. */
+  executionUser?: AutomationUser;
+  /** Resolve the bot-level automation default when the connector has no
+   *  explicit Run as selection. The resolved user is frozen on this turn. */
+  useBotAutomationDefault?: boolean;
   stableTurnId?: string;
   /** Trusted dashboard listener execution; never accepted from the public trigger API. */
   messageListenerRun?: import('./message-listener-silence.js').SilentMessageListenerRun;
@@ -1426,6 +1436,35 @@ async function dispatchSessionTurn(
   })) {
     rememberHumanReplyCardTriggerTurn(triggerId);
   }
+  let executionUser = internal?.executionUser;
+  let trustedCaller = executionUser ? automationTrustedCaller(executionUser) : undefined;
+  let executionUserSource: import('../services/automation-identity.js').AutomationIdentitySource =
+    executionUser ? 'connector' : 'none';
+  let executionUserTools: import('../services/trigger-user-auth.js').TriggerUserAuthTool[] | undefined;
+  const prepareExecutionIdentity = async (target: DaemonSession): Promise<void> => {
+    const botConfig = getBot(target.larkAppId).config;
+    const identityPolicy = normalizeToolIdentityPolicy(botConfig);
+    executionUserTools ??= explicitAutomationIdentityTools(botConfig);
+    const missingProvenance = !executionUser && executionUserSource === 'none'
+      && identityPolicy.perTurnTools.length > 0;
+    if (executionUser) assertAutomationSession(executionUser, target, executionUserTools);
+    inheritTriggerReplyAnchor(target, triggerId);
+    target.session.replyTargets ??= {};
+    target.session.replyTargets[triggerId] = { ...target.session.replyTargets[triggerId],
+      updatedAt: new Date().toISOString(),
+      ...(executionUser ? { automationUser: executionUser } : {}),
+      toolIdentityDecision: buildAutomaticTurnDecision({
+        user: executionUser ?? null,
+        source: executionUserSource,
+        tools: executionUserTools,
+        ...(missingProvenance ? { failure: 'missing_provenance' as const } : {}),
+        policy: identityPolicy,
+      }),
+      automationIdentitySource: executionUserSource,
+      ...(executionUserTools ? { automationIdentityTools: executionUserTools } : {}) };
+    sessionStore.updateSession(target.session);
+    await prepareExternalTurnIdentity(target, triggerId);
+  };
   // HTTP opt-in for codex-app native in-flight steer (turn/steer). The flag is
   // pure AUTHORIZATION forwarded to the worker — the live runner decides whether
   // it can actually merge into an active turn (canSteer); when it cannot, the
@@ -1501,8 +1540,8 @@ async function dispatchSessionTurn(
     && !req.options?.waitForFinalOutput
     && !req.options?.asyncReturnSessionId
     && req.options?.suppressFinalOutput === true;
-  const loudTurnId = suppressLoudFinal || req.presentation?.liveCard === 'on-start'
-    || req.presentation?.thinking === 'hidden' ? triggerId : undefined;
+  let loudTurnId = suppressLoudFinal || req.presentation?.liveCard === 'on-start'
+    || req.presentation?.thinking === 'hidden' || executionUser ? triggerId : undefined;
   const armLoudFinalSuppression = (target: DaemonSession): void => {
     if (!suppressLoudFinal) return;
     armTriggerFinalSuppression(target, triggerId);
@@ -1953,6 +1992,50 @@ async function dispatchSessionTurn(
     return { ok: false, errorCode: 'chat_not_allowed', error: 'resolved session chat is outside the webhook connector scope' };
   }
 
+  // No connector-level selection: an automation trigger may use the bot's
+  // explicit Run as default. Resolve it now that the target chat is known, and
+  // freeze it on this exact turn below. A configured but unusable default is
+  // fail-closed (no user, hence governed tools deny) — never fall through to
+  // the trigger's session owner or a host login.
+  if (!executionUser && internal?.useBotAutomationDefault) {
+    const resolved = resolveAutomationIdentity({
+      appId: larkAppId,
+      chatId,
+      config: getBot(larkAppId).config,
+    });
+    if (resolved.failure) {
+      // A configured but unusable identity must abort admission. Continuing
+      // without a user is not a safe fallback: an unsupported capability can
+      // mean the enforcing wrappers are absent entirely, so the worker would
+      // fall through to native host credentials instead of honoring the
+      // operator's selection.
+      const error = `automation_identity_unavailable:${resolved.failure}`;
+      logger.warn(
+        `[trigger] refusing turn for ${larkAppId}/${chatId}: ${error} `
+        + `(source=${resolved.source})`,
+      );
+      return { ok: false, errorCode: 'trigger_failed', error };
+    }
+    executionUserSource = resolved.source;
+    executionUserTools = resolved.tools;
+    if (resolved.user) {
+      executionUser = resolved.user;
+      trustedCaller = automationTrustedCaller(executionUser);
+      logger.info(
+        `[trigger] execution identity source=${resolved.source} user=${executionUser.openId} `
+        + `app=${larkAppId} chat=${chatId}`,
+      );
+      // A bot-default identity is resolved after the presentation decision
+      // above; keep an identity-bearing trigger on the exact-turn path just as
+      // an explicit connector selection is.
+      loudTurnId ??= triggerId;
+    }
+  }
+
+  if (executionUser) {
+    assertAutomationUserAllowed(executionUser, larkAppId, chatId);
+    if (steerRequested) return { ok: false, errorCode: 'bad_request', error: 'run_as_user_cannot_steer_another_turn' };
+  }
   const httpVirtual = isHttpVirtualSession(chatId);
   const requestedHeadlessId = req.source.type === 'headless' && chatId.startsWith('headless_')
     ? chatId.slice('headless_'.length)
@@ -2159,6 +2242,13 @@ async function dispatchSessionTurn(
     const preflightFailure = checkExistingRunnable();
     if (preflightFailure) return preflightFailure;
 
+    // Identity preparation writes the exact-turn snapshot and may publish
+    // credentials. Re-check the target after the await so an ownership change
+    // during credential preparation cannot dispatch into the old occupant.
+    await prepareExecutionIdentity(target);
+    const postIdentityFailure = checkExistingRunnable();
+    if (postIdentityFailure) return postIdentityFailure;
+
     let sharedTopicRootId: string | undefined;
     const withdrawSharedTopicSeed = (): void => {
       if (!sharedTopicRootId) return;
@@ -2192,6 +2282,7 @@ async function dispatchSessionTurn(
       withdrawSharedTopicSeed();
       throw err;
     }
+    if (trustedCaller) content.trustedCaller = trustedCaller;
     let rollbackSharedReplyState: (() => void) | undefined;
     const snapshotSharedReplyState = (): void => {
       if (!sharedTopicRootId || rollbackSharedReplyState) return;
@@ -2421,7 +2512,7 @@ async function dispatchSessionTurn(
               const dispatchAttempt = prepareExistingDispatch(false);
               armFinalOutputSuppression(target, dispatchAttempt);
               const accepted = sendWorkerInput(target, content, triggerId, {
-                ...(owner ? { trustedCaller: content.trustedCaller } : {}),
+                ...(content.trustedCaller ? { trustedCaller: content.trustedCaller } : {}),
                 ...(runAs !== undefined || operatorCorrection?.requested || (privateHistory && !steerRequested
                   && (!isHistoryInput(triggerId) || (target.session.cliLaunchSnapshot?.cliId ?? target.session.cliId) !== 'codex-app'))
                   ? { queueAfterActiveTurn: true as const } : {}),
@@ -2472,7 +2563,7 @@ async function dispatchSessionTurn(
           const dispatchAttempt = prepareExistingDispatch(false);
           armFinalOutputSuppression(target, dispatchAttempt);
           accepted = sendWorkerInput(target, content, triggerId, {
-            ...(owner ? { trustedCaller: content.trustedCaller } : {}),
+            ...(content.trustedCaller ? { trustedCaller: content.trustedCaller } : {}),
             ...(runAs !== undefined ? { queueAfterActiveTurn: true as const } : {}),
             ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
             // At-most-once: a keyed follow-up delivered to a LIVE worker must be
@@ -2538,7 +2629,7 @@ async function dispatchSessionTurn(
         armFinalOutputSuppression(target, dispatchAttempt);
         armLoudFinalSuppression(target);
         accepted = sendWorkerInput(target, content, triggerId, {
-          ...(owner ? { trustedCaller: content.trustedCaller } : {}),
+          ...(content.trustedCaller ? { trustedCaller: content.trustedCaller } : {}),
           ...(runAs !== undefined ? { queueAfterActiveTurn: true as const } : {}),
           ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
           ...(internal?.atMostOnce ? { atMostOnce: true } : {}),
@@ -2922,6 +3013,10 @@ async function dispatchSessionTurn(
     // Retain the complete opening input until a worker or repo workflow has
     // synchronously accepted it. This is both the route reservation and the
     // retry payload if a write-ahead hook/fork throws before acceptance.
+    if (trustedCaller) {
+      newDs.pendingTrustedCaller = trustedCaller;
+      newDs.pendingTurnId = triggerId;
+    }
     newDs.pendingPrompt = prompt;
     newDs.pendingPromptEnqueuedAt = now;
     newDs.pendingCodexAppText = codexAppText;
@@ -2981,6 +3076,16 @@ async function dispatchSessionTurn(
   }
   const newDs = claim.ds;
   const session = newDs.session;
+  try { await prepareExecutionIdentity(newDs); }
+  catch (error) {
+    await withActiveSessionKeyLock(deps.activeSessions, key, () => {
+      if (deps.activeSessions.get(key) === newDs) {
+        deps.activeSessions.delete(key);
+        sessionStore.closeSession(session.sessionId);
+      }
+    });
+    throw error;
+  }
 
   let sharedTopicRootId: string | undefined;
   const withdrawSharedTopicSeed = (): void => {
@@ -3172,6 +3277,7 @@ async function dispatchSessionTurn(
     if (sharedTopicRootId) await abortUnstartedNewSharedSession();
     throw err;
   }
+  if (trustedCaller) promptInput.trustedCaller = trustedCaller;
   // No await from the ownership check through forkWorker. The reservation and
   // opening buffers are released only after synchronous pre-accept succeeds.
   if (deps.activeSessions.get(key) !== newDs
@@ -3595,13 +3701,13 @@ export async function triggerSessionTurn(
       if (!req.options?.turnIdempotencyKey || req.options.asyncReturnSessionId) {
         return triggerSessionTurnAdmitted(req, deps, internal);
       }
-      if (!req.target.sessionId || req.options.waitForFinalOutput || req.options.dryRun || internal) {
+      if (!req.target.sessionId || req.options.waitForFinalOutput || req.options.dryRun || internal?.stableTurnId || internal?.beforeDispatch) {
         return Promise.resolve<TriggerResponse>({ ok: false, errorCode: 'bad_request', error: 'Lark turn idempotency requires an existing session without wait/dryRun/internal dispatch controls' });
       }
       const { turnIdempotencyKey: _key, ...options } = req.options;
       return withLarkTurnIdempotency(req, deps.larkAppId, (triggerId, beforeDispatch) =>
         triggerSessionTurnAdmitted({ ...req, options }, deps, {
-          stableTurnId: triggerId, atMostOnce: true,
+          ...internal, stableTurnId: triggerId, atMostOnce: true,
           beforeDispatch: () => {
             beforeDispatch();
             const target = activeBySessionId(deps.activeSessions, req.target.sessionId!);

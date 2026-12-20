@@ -2,6 +2,92 @@
 
 飞书话题群 ↔ AI 编程 CLI 桥接。Daemon 监听飞书消息，每个新话题自动 spawn 一个独立 CLI 进程（Claude Code / Codex / Antigravity / Grok / Pi 等 20+ 种，完整列表见 README）。
 
+本仓库是面向业务维护的 fork。本文统一记录开发、验证、部署与协作约定。
+`AGENTS.md` 是指向 `CLAUDE.md` 的符号链接，两者共享本文；更新指南时编辑正文并保留该链接。
+
+## 本 fork 的环境与分支约定
+
+### 环境清单
+
+| 环境 | ByteBox IPv6 地址 | 运行分支 | 用途 |
+|---|---|---|---|
+| online | `2605:340:cd52:700:4b1d:5870:1031:4ba0` | `feat/byte_approval/release` | 业务线上部署 |
+| preview | `2605:340:cd52:700:bf87:dee0:bd61:d0ef` | `feat/byte_approval/dev` | 日常开发与不稳定改动验证 |
+
+- 代码开发可以在本地进行，但是任何编译和测试都要在 preview 机器上执行，以节约本地资源。
+- **默认发布/部署分支是 `feat/byte_approval/release`**，也是本 fork 的 GitHub 默认分支。online 的 Botmux 必须始终从该分支的 checkout 构建、认领全局命令并启动。
+- **默认开发分支是 `feat/byte_approval/dev`**。不稳定的功能改动在该分支开发，日常运行与人工验证使用 preview；验证完成后再将准备上线的改动集成到 release。
+- 部署前确认目标机器、实际 checkout、当前分支、提交和工作区状态。保护已有未提交改动；不要将 online 切到 dev、临时 review 分支或即将删除的 worktree。
+- 远端名称按各机器的 `git remote -v` 确认，不能假设 `origin` 一定指向本 fork；本 fork 的业务部署分支与上游 npm 发版所用的 `master` 是不同约定。
+
+### Preview / Online 远程交互（最小流程）
+
+两台 ByteBox 都通过 `jump.byted.org` 登录，且每天都需要用户人工申请/审批访问权限。此前登录成功不代表当天权限仍有效。
+
+每个任务对每台目标机最多开启一个 interactive SSH Panel；同一任务的所有命令复用这条 PTY，不为每条命令重复登录。Agent 必须在非 Sandbox 的 TTY 中启动 SSH，进入目标机后再把命令逐条作为键盘输入发送，等待提示符返回后再发下一条。
+
+```bash
+# preview
+ssh -K -tt -o IdentitiesOnly=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=6 jump.byted.org ssh -6 root@2605:340:cd52:700:bf87:dee0:bd61:d0ef
+
+# online
+ssh -K -tt -o IdentitiesOnly=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=6 jump.byted.org ssh -6 root@2605:340:cd52:700:4b1d:5870:1031:4ba0
+```
+
+第二跳必须保持 `ssh -6 user@ip` 的简单形态；不要给内层 SSH 添加选项，也不要把构建、测试或部署命令拼在 SSH 命令尾部。keepalive 只减少空闲断线，不会自动重连或绕过每日审批。连接失败时说明是 preview 还是 online、保留原始错误，并提醒用户申请或续期当天权限；不能改去另一台机器继续。
+
+#### 默认：短任务直接使用 SSH
+
+查询 Hash、状态、日志、配置或执行其它分钟级操作时，不进入 tmux：
+
+1. 登录后先确认 `hostname`；只读查询再确认目标路径即可。
+2. 写代码、构建、重启或部署前，再确认 `pwd`、分支、`git rev-parse HEAD` 和 `git status --short`，保护已有未提交改动。
+3. 在同一 PTY 中逐条执行命令；任务完成后按下文统一收尾。
+
+#### 仅需断线续跑时使用 tmux
+
+全量测试、长构建、迁移或其它必须在 SSH 断开后继续的任务，才进入独立维护 server；普通只读查询和短命令不要使用 tmux。
+
+```bash
+# 先查看现状；无 server 时的报错可忽略
+tmux -L botmux-maint list-sessions -F '#{session_name} attached=#{session_attached} windows=#{session_windows}'
+
+# preview
+tmux -L botmux-maint new-session -A -s preview-dev
+
+# online
+tmux -L botmux-maint new-session -A -s online-release
+```
+
+- 只使用固定会话名；禁止按日期、任务或重连次数新建 session，也不要触碰 Botmux fleet 的 `-L botmux` server。
+- 若固定会话显示 `attached=1`、存在其它名字或用途不明的 pane，停止并先协调；不要用 `-d`、`send-keys`、`kill-session` 或 `kill-server` 猜测处理。
+- SSH 断开后重新登录并 attach 同名会话，先确认原 job 状态，不要重复启动。
+- 只有在 `list-sessions` 明确无 server、`pgrep -af botmux-maint` 无输出且精确 socket 仍阻塞启动时，才删除 `/tmp/tmux-0/botmux-maint`；禁止 glob。
+
+#### 统一收尾
+
+- 直接 SSH：清理本任务的临时文件和后台 job，然后从目标机 shell 正常 `exit`。
+- 使用 tmux：先运行 `jobs -l`。任务已完成时，正常退出本任务创建的 pane/shell；任务仍需续跑时才 `Ctrl-b d`，并在最终答复说明保留原因。只 attach 到既有现场时不得关闭用途不明的 pane。
+- 回到外层后 `exit`，等待 JumpServer SSH 与工具 PTY/session 结束。每个任务结束前必须关闭该任务创建的全部 SSH Panel，不能只关闭可见界面或把长运行 exec 留在后台。
+- 若工具调用中断或 PTY 丢失，只按本任务记录的精确 session id、PID、JumpServer 和目标地址发送 `TERM`，并确认 SSH 进程及其终端 wrapper 均已消失。禁止模糊 `pkill`，不得关闭 Flux 隧道、其它任务或用户已有连接。
+
+### IPv6 兼容
+
+两台机器对外只有 IPv6。涉及 Dashboard URL、跳转 URL、Web 终端、回调或服务对外地址的配置与改动，都必须支持 IPv6，不能依赖 IPv4 对外地址。
+
+- URL 中的 IPv6 字面地址必须加方括号，例如 `http://[2605:340:cd52:700:4b1d:5870:1031:4ba0]:7891/`；主机地址与端口分别处理，不能用简单的 `split(':')` 解析。
+- URL 的构造与解析复用现有工具（例如 `src/core/dashboard-url.ts` 的 `formatUrlHost`）及 `URL` API，避免重复拼接方括号或丢失端口、路径、查询参数。
+- 修改相关配置/链接逻辑时，在 preview 验证生成的 IPv6 链接可实际访问，并保留现有 IPv4/域名场景的兼容性。SSH 命令中的裸地址与 URL 的方括号格式应分别处理。
+
+## 影响范围评估（改前必做）
+
+任何改动落地前，先想清楚它波及的**其它平台、其它 CLI、其它会话类型**——本仓库是多 CLI × 多后端 × 多 IM 的横向架构，一处改动很容易踩到共用代码路径。默认「牵一发动全身」，主动排查回归面，别只测自己那条路。
+
+- **跨平台**：改了 macOS 相关逻辑要同时考虑 Linux（daemon 实际跑在 Linux）；涉及路径、shell、进程、PTY、编码的代码尤其要两边都想到
+- **跨 CLI**：改某个 CLI 适配器时，确认没动到 `adapters/cli/` 的共用基类/工具（`shared-hints`、`runner-input`、`registry` 等）或 worker 侧共用逻辑，否则可能连带影响其它 20+ 个 CLI。共用改动要在至少一个「别的 CLI」上验证仍可用
+- **跨后端 / 跨会话类型**：改动涉及 `PtyBackend` vs `TmuxBackend`、话题会话 vs 群会话 vs adopt/restore、sandbox on vs off、v3 workflow vs 普通会话时，逐一核对受影响的组合
+- **改公共层**（`core/`、`config.ts`、`bot-registry.ts`、`im/lark/`）时影响面最大——PR 描述里写清评估结论：动了什么共用路径、哪些平台/CLI/会话类型受影响、各自怎么验证的
+
 ## 构建 & 运行
 
 ```bash
@@ -10,7 +96,9 @@ bun run daemon:restart       # 重启 daemon（自动恢复 active sessions）
 bun run daemon:logs          # 查看日志
 ```
 
-- 每次修改后需要 `bun run build` 然后 `bun run daemon:restart`
+- 影响运行的代码或配置改动完成后，在目标环境执行 `bun run build`，再执行 `bun run daemon:restart`；日常开发默认在 preview/dev 验证，online 只运行 release。
+- 仅文档或开发指南变更不需要为此重启 daemon。重启后检查实际进程和日志，确认预期 Bot 与 Dashboard 在线，不能只依赖 CLI 打印成功。
+- `CI=1` 等仅用于构建/测试的临时环境变量不要带入 daemon 或交互式 CLI 的运行环境。
 
 ⚠️ **别用裸 `node` 起 daemon —— 用 `bun run daemon:*`。** 会话存储硬依赖 SQLite 引擎
 （`node:sqlite` 需 Node ≥ 22.13，或任意 bun 的 `bun:sqlite`），而裸 `node` 由 exec 时的
@@ -20,7 +108,7 @@ SQLite 库其实完好）。**supervisor 自身不需要 SQLite，所以它照�
 —— 这个失败形状是记在这里的唯一理由：报成功、孩子全灭，看日志前无从分辨。
 现在 preflight 会在**拆掉现有 fleet 之前**按引擎能力拒绝（逃生阀 `BOTMUX_INTERPRETER=<abs>`）。
 
-**包管理器是 bun**（`packageManager: bun@1.4.4`，锁文件 `bun.lock`）。装依赖用 `bun install --frozen-lockfile`。
+**包管理器是 bun**，版本以当前分支 `package.json` 的 `packageManager` 为准（当前分支为 `bun@1.4.4`，锁文件 `bun.lock`）。切换分支后先核对版本与依赖，再按下文的 worktree 约束决定安装位置；装依赖用 `bun install --frozen-lockfile`。
 
 ⚠️ `trustedDependencies: ["node-pty"]` **不能删**：bun 默认**不跑依赖的生命周期脚本**，而 `node-pty` 要靠它 `node-gyp` 编出 `build/Release/pty.node` —— 少了这个，PTY 全废、编译版二进制也打不出来（`pty.node` 是被嵌进去的）。
 
@@ -43,7 +131,7 @@ bun run build:bun            # 打自包含单文件二进制（scripts/build-bu
 
 **测试里 spawn 子进程必须走 `test/helpers/ts-runner.ts`**，不要写 `spawn(process.execPath, ['--import','tsx', …])`：那是 Node-only 形态，Bun 下 `process.execPath` 是 bun 二进制、`bun --import tsx` 不合法，子进程会全部起不来。helper 按运行时解析（Node 加 tsx loader、Bun 原生跑 TS）。片段里 import 仓库模块（`.js` specifier 实际是 `.ts`）时用 `spawnTsEvalWithRepoImports`，普通 `spawnTsEval` 在 Node 下会 ERR_MODULE_NOT_FOUND。
 
-**临时探针 / 变异脚本 / 自写的 vitest 配置一律套 `bun scripts/fenced-run.ts -- <命令>`。** 仓库的 HOME 围栏和 tmux 围栏只挂在 `vitest.config.ts` 与 `bunfig.toml` 上：`bun /tmp/probe.ts` 直接调真实模块、或自写一个不带 setupFiles 的 vitest 配置，都**没有围栏**，会写真实 `~/.botmux`、`~/.config/systemd/user` 和 fleet 的 `-L botmux` tmux。2026-11-06 一个评审探针不带 HOME 调了 `enableAutostart()`，把真实 botmux.service / watchdog 改成 `ExecStart=/opt/botmux`，崩溃守护静默失效 5 小时。fenced-run 给子进程临时 HOME、私有 TMUX_TMPDIR + 拒绝宿主 socket 的 tmux shim、把 SESSION_DATA_DIR 指到临时 HOME 并清掉继承的会话身份标记和 daemon IPC 端口，并默认去掉 user bus（`systemctl --user` 碰不到真实 user manager；botmux 的 scope 代码看到 `BOTMUX_FENCED_RUN=1` 时只用环境里给出的总线变量、不再从 `/run/user/<uid>/bus` 推导，strict envPolicy 也保留这个标记；确需时加 `--keep-user-bus`）；触到宿主 socket 以退出码 3 失败。围栏只拦住经 PATH 解析的 tmux 和继承来的环境：探针里不要用绝对路径调 tmux（如 `/usr/bin/tmux`）、不要 `env -i` 清空环境后再 spawn tmux——这两种写法绕过 shim，能直达 fleet 的默认 socket；需要碰 tmux 时只用私有 `-L`/`-S` 目标或仓库 test helper。仓库根目录新增 `vitest*.config.ts` 必须挂 tmux 围栏，`test/vitest-config-fences.test.ts` 守着。
+**临时探针 / 变异脚本 / 自写的 vitest 配置一律套 `bun scripts/fenced-run.ts -- -- <命令>`。** 使用当前钉定的 Bun 运行 `.ts` 脚本时，第一个 `--` 会被 Bun 自己消费，第二个才会进入 `fenced-run`；尤其子命令自己还带 `--`（如 `bun run test -- <files>`）时，少一个分隔符会让围栏报 `unknown option(s)`，并以退出码 2 结束。变异复验不能只看非零退出码，必须检查日志确认子测试实际启动且因预期行为断言失败。仓库的 HOME 围栏和 tmux 围栏只挂在 `vitest.config.ts` 与 `bunfig.toml` 上：`bun /tmp/probe.ts` 直接调真实模块、或自写一个不带 setupFiles 的 vitest 配置，都**没有围栏**，会写真实 `~/.botmux`、`~/.config/systemd/user` 和 fleet 的 `-L botmux` tmux。2026-11-06 一个评审探针不带 HOME 调了 `enableAutostart()`，把真实 botmux.service / watchdog 改成 `ExecStart=/opt/botmux`，崩溃守护静默失效 5 小时。fenced-run 给子进程临时 HOME、私有 TMUX_TMPDIR + 拒绝宿主 socket 的 tmux shim、把 SESSION_DATA_DIR 指到临时 HOME 并清掉继承的会话身份标记和 daemon IPC 端口，并默认去掉 user bus（`systemctl --user` 碰不到真实 user manager；botmux 的 scope 代码看到 `BOTMUX_FENCED_RUN=1` 时只用环境里给出的总线变量、不再从 `/run/user/<uid>/bus` 推导，strict envPolicy 也保留这个标记；确需时加 `--keep-user-bus`）；触到宿主 socket 以退出码 3 失败。围栏只拦住经 PATH 解析的 tmux 和继承来的环境：探针里不要用绝对路径调 tmux（如 `/usr/bin/tmux`）、不要 `env -i` 清空环境后再 spawn tmux——这两种写法绕过 shim，能直达 fleet 的默认 socket；需要碰 tmux 时只用私有 `-L`/`-S` 目标或仓库 test helper。仓库根目录新增 `vitest*.config.ts` 必须挂 tmux 围栏，`test/vitest-config-fences.test.ts` 守着。
 
 **单测里不碰真实 systemd。** vitest unit 项目和 bun 腿另挂 systemd 围栏（`test/helpers/systemd-fence.ts`）：测试进程自己调 `systemd-run`、`busctl`、`systemctl --user`（含 `env …`、`sh -c` 包装和绝对路径）就让该测试失败，被测代码吞掉异常也一样；子进程经 PATH 上的 shim 被拒（退出码 1）。scope / fleet-scope 代码一律注入 `run`、`readlink` 或 `pidNamespace` 假实现，不要为了测它去连真实 user manager——在独立 PID 命名空间里，交出去的 PID 会被宿主 systemd 解释成另一个进程。
 
@@ -96,15 +184,15 @@ BOTMUX_NO_CLAIM=1 bun run use:here   # 逃生阀：本次不认领
 不要仅为隔离 wrapper 将 daemon 放入新的 user namespace：恢复的 CLI 可能仍在宿主
 namespace，新 worker 无权读取它的 `/proc/<pid>/fd`，会导致 transcript 桥接失联。
 
-### 改动需用户手动测试时 → 部署本 checkout 到 live daemon
+### 人工验证与部署到目标 daemon
 
-当改动需要用户在飞书里**手动验证**（而非纯单测能覆盖），改完自测绿后执行：
+当改动需要用户在飞书里**手动验证**（而非纯单测能覆盖），改完自测绿后，在 preview 的 dev checkout 执行下列命令。部署到 online 时，必须先确认其 checkout 是 release，使用已集成并验证的提交：
 
 ```bash
 bun run switch:here && bun run daemon:restart
 ```
 
-这里故意用 `bun run daemon:restart`，确保从当前 checkout 的 `dist/cli.js` 重启；不要依赖裸 `botmux restart`，它可能被 PATH 中更靠前的 npm 全局安装抢先。否则用户测的还是旧代码（典型症状：新加的命令/配置「找不到」）。⚠️ 这会让**所有 bot** 都跑本 checkout 的 build；测试/合并完成后记得切回 canonical checkout，以免 review worktree 被删后全局 shim 失效。
+这里故意用 `bun run daemon:restart`，确保从当前 checkout 的 `dist/cli.js` 重启；不要依赖裸 `botmux restart`，它可能被 PATH 中更靠前的 npm 全局安装抢先。否则用户测的还是旧代码（典型症状：新加的命令/配置「找不到」）。⚠️ 这会让**目标机器上的所有 bot** 都跑本 checkout 的 build。preview 的临时 review/worktree 验证完成后，切回 dev 的 canonical checkout 并恢复其全局指向，避免 worktree 删除后 shim 失效；online 始终保持 release 的 canonical checkout。
 
 ## 模块结构
 
@@ -145,16 +233,50 @@ daemon 两条入口（`handleNewTopicAdmitted` / `handleThreadReplyAdmitted`）�
 - `BOTMUX_OWNER_OPEN_ID` / `__OWNER_OPEN_ID` 是 daemon 认证的 session 身份。新增 backend / runner / RPC 子进程时，必须通过 `applySessionOwnerEnv` 在可配置 env 合并完成后注入并冻结，不能让 bot/backend 配置覆盖它；ownerless session 必须同时删除两个变量。
 - 回归测试必须覆盖 managed-Agent 场景（source app 的 `BOTMUX_OWNER_OPEN_ID=ou_*` 创建 target app），并验证真人 owner 在目标 Bot 下的 `canOperate`；Bot-to-Bot 消息通、权限 scope 通或参数格式合法，都不能证明 owner 身份正确。
 
-## 影响范围评估（改前必做）
-
-任何改动落地前，先想清楚它波及的**其它平台、其它 CLI、其它会话类型**——本仓库是多 CLI × 多后端 × 多 IM 的横向架构，一处改动很容易踩到共用代码路径。默认「牵一发动全身」，主动排查回归面，别只测自己那条路。
-
-- **跨平台**：改了 macOS 相关逻辑要同时考虑 Linux（daemon 实际跑在 Linux）；涉及路径、shell、进程、PTY、编码的代码尤其要两边都想到
-- **跨 CLI**：改某个 CLI 适配器时，确认没动到 `adapters/cli/` 的共用基类/工具（`shared-hints`、`runner-input`、`registry` 等）或 worker 侧共用逻辑，否则可能连带影响其它 20+ 个 CLI。共用改动要在至少一个「别的 CLI」上验证仍可用
-- **跨后端 / 跨会话类型**：改动涉及 `PtyBackend` vs `TmuxBackend`、话题会话 vs 群会话 vs adopt/restore、sandbox on vs off、v3 workflow vs 普通会话时，逐一核对受影响的组合
-- **改公共层**（`core/`、`config.ts`、`bot-registry.ts`、`im/lark/`）时影响面最大——PR 描述里写清评估结论：动了什么共用路径、哪些平台/CLI/会话类型受影响、各自怎么验证的
-
 ## 测试原则（写/改测试必读）
+
+**所有测试必须在 preview 机器执行，包括单元测试。** 集成测试、端到端测试、浏览器测试、回归测试、smoke 以及失败用例的重跑也遵守此规则；不要在本地开发机或 online 上运行测试，也不要把本地测试结果作为验收依据。
+
+- 测试前按上文登录 preview，确认机器、dev checkout、待测提交和工作区状态；本地未提交的待测改动也必须同步到 preview 的隔离目录后验证，保护远端已有改动。
+- 测试进程使用隔离的配置、数据目录与临时环境变量，避免污染 preview 的运行中 Bot；遵守下文共享依赖与 worktree 的安装限制。
+- preview 当天访问权限不可用时，停止依赖测试的验收，报告连接错误并提醒用户申请或续期权限；不能改在本地或 online 补跑。
+- 验证记录注明 preview 环境、实际待测提交及未提交改动、命令和结果。缺少依赖、凭据或浏览器状态的用例应明确记录为未完成，不得宣称全量测试通过。
+
+### Preview 测试的最小执行协议
+
+测试统一按“需断线续跑”的任务处理：进入 `-L botmux-maint` 的固定 `preview-dev` 会话，在单一 pane 中串行执行；不要为不同测试新建 session，也不要并行跑全量 Vitest、Bun runner 或 e2e。
+
+会 spawn CLI / PTY / watcher 的测试和所有全量测试统一使用下面的模板，避免子进程读取控制终端后收到 `SIGTTIN`：
+
+```bash
+test_log=/tmp/botmux-test-<task>.log
+setsid --wait env NO_COLOR=1 bun run test </dev/null >"$test_log" 2>&1
+test_rc=$?
+tail -n 200 "$test_log"
+printf 'test exit=%s log=%s\n' "$test_rc" "$test_log"
+```
+
+将 `bun run test` 替换为本次所需的定向命令即可。`setsid --wait`、`/dev/null` 和明确日志缺一不可；命令保持前台运行，不加 `&` / `nohup`。需要暂离时 detach tmux，重连后恢复同一 job，不要重启一套。
+
+全量测试前只做两个快速资源检查：当前维护 shell 执行 `ulimit -n 8192`，再运行一次 `bun scripts/fenced-run.ts -- -- bun -e 'const fs=require("node:fs"); const w=fs.watch("."); w.close()'`。任一步失败或出现 `EMFILE` 就停止并报告 Preview 资源不足；不要设置 `CI=1`、`BOTMUX_TEST_GATE=0`、降低 worker 或绕过仓库并发闸。
+
+退出码为 0 且日志包含完整汇总才算通过；`Stopped (tty input)`、SSH 中断、部分文件计数或缺少最终汇总都算未完成。结束后删除本任务的精确日志路径，并按远程交互的统一收尾规则关闭 SSH Panel。
+
+#### 按影响面选择命令
+
+`test:all` 不是默认验收命令；它包含可能需要浏览器、外部服务或凭据的其它 project。选择覆盖当前改动的最小完整集合：
+
+| 变更范围 | 必跑命令 |
+| --- | --- |
+| 任意 TypeScript / 构建产物改动 | `bun run build` |
+| 已修改模块及直接回归路径 | 对应 `vitest run --project unit <files...>` |
+| 公共层、daemon、worker、身份/授权、调度、IM、适配器或跨 CLI 改动 | `bun run test` 与 `bun run test:bun`，串行执行 |
+| e2e 覆盖的行为或用户明确要求 e2e | 对应 e2e 文件；先确认真实 CLI、PostgreSQL URL、Chrome 等前置条件 |
+| 新增或修改持久状态语义 | 前述集合 + fenced mutation / 探针 + 独立对抗复核 |
+
+- e2e 前先用显式文件 allowlist 对账并运行可满足依赖的文件；缺少前置条件的用例如实记录为未完成，不用重复 `--exclude` 或伪称通过。
+- 涉及 user namespace、Bubblewrap、mount namespace 或 sandbox bind 的隔离 checkout 放在 `/root/<task-worktree>`，不要放 `/tmp`；继续复用 canonical `node_modules`，禁止在 worktree 中 install。新增未跟踪源码/fixture 在测试 worktree 中只按精确路径 `git add`，避免被 sandbox mask。
+- 失败时先从完整日志定位并定向重跑；本次改动相关失败必须修复，独立环境或历史失败要记录命令、日志和与当前 diff 的关系。
 
 测试要证明**行为**，不是给实现拍照。下面几类已经集中治理过，不要再新增：
 
@@ -179,13 +301,14 @@ daemon 两条入口（`handleNewTopicAdmitted` / `handleThreadReplyAdmitted`）�
 
 - 标题与 commit message 同格式：`type(scope): 中文描述`
 - 描述用**中文说明**：改了什么、为什么、影响面（涉及哪些模块/会话类型）
-- 附**实际测试验证**：贴出跑过的命令和关键结果（`bun run build`、`bun run test`、相关 e2e），不要只写「应该没问题」；需要 live 验证的先 `bun run switch:here && bun run daemon:restart` 在飞书里实测并注明结果
+- 附**实际测试验证**：贴出跑过的命令和关键结果（`bun run build`、`bun run test`、相关 e2e），不要只写「应该没问题」；需要 live 验证的按「人工验证与部署到目标 daemon」在 preview/dev 执行 `bun run switch:here && bun run daemon:restart`，在飞书里实测并注明环境与结果；online 的部署验证只能使用 release
 - UI 类改动（飞书卡片 / dashboard / web 终端）附**截图示意**，让 reviewer 不用跑代码就能看到效果
 - **不写飞书群内真人名字，也不写机器人协作花名/内部 review 编排**：commit message 与 PR 标题/描述进的是**公开 git 历史**，读者不需要知道群里谁参与、谁审的。① 不出现群成员真名——验证描述用中性客观表述（如「矮视口下成员/机器人行都能滚动可见」，而不是「某某/某某两行成员」）；② 不出现 `@Codex`、`Codex 复审`、`双审`、`首审`、`双审收敛` 这类多 bot 协作花名，验证只陈述**做了什么验证、结果如何**的客观事实，不写「谁审的」。（`Co-authored-by` git 署名 trailer 属正常署名规范，不在此列。）
 
-## Git 提交 & 发版规范
+## Git 提交 & npm 发版规范
 
 - commit message 格式：`type(scope): 中文描述`。`type`（feat/fix/docs/chore 等）和 `scope`（模块名）保留英文，冒号后的描述用中文；同样**不带飞书真人名字与机器人协作花名**（见上「PR 规范」）
 - 日常 `git commit` + `git push` 不会触发发版；打 `v*` annotated tag 并 push 才发版（**仅在用户明确要求时**），CI 自动从 tag 提取版本号发布 npm + 创建 GitHub Release
 - **不要**手动修改 `package.json` 的 `version` 字段；tag message 用中文撰写，CI 会用作 Release body
+- 以下 npm 发版约束沿用上游 CI；本 fork 的业务部署以 release 为准，部署分支的改变不等于修改 npm 发版流程。
 - **正式版（latest）必须从 master 出**：正式版 tag 必须是规范的 `vX.Y.Z`，并按版本号递增的顺序打（origin 上已有更高的正式版 tag 就拒）。在此前提下，CI 放行两种 tag —— ① 被打 tag 的 commit 包含最新 `origin/master`（在 master tip、或 rebase 到最新 master 的子分支上打 tag）；② 被打 tag 的 commit 在 master 的 first-parent 链上（可以不是 tip，但 merge 进来的分支内部提交不算），且包含 npm latest 对应的 tag，以及版本号介于 npm latest 与本版之间的所有正式版（只有 tag 的、已发到 npm 的都算）的 tag；npm 上已发布过更高版本号的正式版时 ② 不成立。所以打完 tag 后 master 照常合 PR 不会让发版被拒、发版期间不用按住合码，后合入的进下一版（Actions 里 preflight 的 summary 会列出没进这一版的 master 提交）；拿不到 npm latest 或对应 tag 时只认 ①。② 被拒、提示缺的基线 tag 不在 master 上时（比如一个误打在个人分支上的正式版 tag），只能在当前 master tip 上按 ① 重打。这套判定在 preflight 先跑一次（尽早拒绝），签名审批之后、任何包发布之前在 `publish-gate` 按当时的 master、tag 和 npm 再跑一次并固定结论，`binary-subpackages` 在第一次发包前、本版本的子包还一个都没发时再判一次（应对「Re-run failed jobs」只重跑它），子包发出去之后的 `release` 只复核 publish-gate 的固定值（#1150）；这几个 job 都要 `fetch-depth: 0`，浅克隆里守门直接拒绝；所以审批期间就算有更低的版本发布、tag 被删重建或 latest 被回滚，审批后也会在发包前拒掉。例外（已知局限）：本版本只要已有任何包上了 npm，续发就沿用原判定（此时重判只能烧掉版本号），这时删 tag、发更低的热修、再在同一提交重建 tag 去续发，发出的版本会不含热修——**某个版本只要有包上了 npm，就不要删它的 tag，热修改发更高的版本号**。要删掉误打、且还没有任何包上 npm 的正式版 tag 时，先取消它那次可能还在等签名审批的 Release 运行。恢复失败的正式版只用「Re-run failed jobs」，不用「Re-run all jobs」。审批之后点 Cancel 能拦住还没开始的发包（发包 job 用 `!cancelled()`，不用 `always()`）；发到一半被取消的，用「Re-run failed jobs」续发。判定见 `.github/scripts/release-master-guard.mjs`，规则与理由见 `release.yml` preflight 的「Guard — stable release must come from master」。非 master 分支灰度用 `-canary.N`/`-beta.N`/`-rc.N` 后缀（CI 自动路由到对应 npm dist-tag，其它 `-` 后缀兜底到 `next`，都不污染 latest）；验证 canary：`botmux update canary`（或 `npm i -g botmux@canary`）

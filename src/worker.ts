@@ -31,8 +31,8 @@ import { CLAUDE_NATIVE_WAKE_MARKER } from './services/claude-native-wake.js';
 import { readLatestNativeGoal, readNativeGoalForRollout } from './services/native-goal-state.js';
 import { WorkerSessionEventScope, type RuntimeEventBinding, type CapturedSessionOrigin } from './services/session-event-scope.js';
 import { admitSessionCommand } from './services/session-command-gateway.js';
-import { contractTerminalStatus, executionObserverSupported, sameExecution, sameRuntime, TRAEX_CONTINUATION_BACKENDS, type RuntimeIdentity, type ExecutionRef,
-  type RuntimeExecutionContinuation, type RuntimeExecutionContinuationFailure } from './services/session-contract.js';
+import { confirmedRuntimeIdentityChanged, contractTerminalStatus, executionObserverSupported, reusableRuntimeIdentity, sameExecution, samePhysicalRuntimeIdentity, sameRuntime, TRAEX_CONTINUATION_BACKENDS, type RuntimeIdentity, type ExecutionRef,
+  type RuntimeExecutionContinuation, type RuntimeExecutionContinuationFailure, type RuntimeRefinementProof } from './services/session-contract.js';
 import { RestoredObserverGrantWait } from './services/restored-observer-grant-wait.js';
 import { readClaudeCapacityObservationPrefix, readClaudeCapacityObservationAppend, selectClaudeCapacityObservationReplay } from './services/claude-capacity-observation.js';
 import {
@@ -135,12 +135,12 @@ import { BoundedLogFile } from './utils/bounded-log-file.js';
 import { atomicWriteFileSync } from './utils/atomic-write.js';
 import { join, basename, dirname, delimiter, relative, extname, isAbsolute, resolve } from 'node:path';
 import { resolveBotmuxWrapperBinDir, prependBotmuxBin } from './core/botmux-wrapper.js';
-import { sessionIdentityBinDir, publishActiveTurn, canonicalPathNearest, GIT_ASKPASS_BASENAME, prepareTurnGitConfigEnv, resolveBytedcliAuditRunnerRuntime } from './core/cli-identity.js';
+import { sessionIdentityBinDir, publishActiveTurn, canonicalPathNearest, GIT_ASKPASS_BASENAME, prepareTurnGitConfigEnv, resolveBytedcliAuditRunnerRuntime, identityShellTransportEnv } from './core/cli-identity.js';
 import { workerCliExecutionReport } from './core/cli-execution-mode.js';
 import { prepareLarkToolEnv, usesLarkToolBinding, cleanupLarkToolBinding, larkToolBindingPath, resolveLarkToolDataDir, resolveIdentityStorageModel, larkToolLoopbackService, type WorkflowLarkBindingMode } from './core/lark-tool-binding.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { protectedResultProfileAvailable } from './services/protected-result-delivery.js';
-import { tokenStoreProtection, capabilityOn, larkUserNative } from './services/trigger-user-auth.js';
+import { larkToolBindingEnabled, tokenStoreProtection, triggerUserAuthApplies, capabilityOn, larkUserNative } from './services/trigger-user-auth.js';
 import { installAidenCodexShim, writeAidenCodexShellConfigs } from './services/aiden-codex-shim.js';
 import { scanCredentialBearingMcpServers, credentialBearingMcpAdvisory } from './services/credential-bearing-mcp.js';
 import { homedir, tmpdir, userInfo } from 'node:os';
@@ -265,7 +265,7 @@ import { CodexAppEngineRootWaitCancelled, parseCodexAppEngineIdentityClaim, veri
 import { cliSurvivesWorkerExit, handsCliPidMarkerToSuccessor } from './core/cli-pid-marker-handoff.js';
 import { assertWorkingDirStaysInRoleLibrary, roleLibraryRoot, roleLibrarySubtree } from './core/role-library.js';
 import { assistantAttachmentsBucket, assistantUserHome, assistantWorkDir, isValidAssistantOpenId, removeTopLevelSymlinks, stripRefreshToken, syncAssistantTemplate } from './core/assistant-mode.js';
-import { applySessionTempEnv, ensureSessionTempDir, setWorkerSessionTempRoot } from './core/session-temp.js';
+import { applySessionTempEnv, ensureSessionTempDir, sessionTempRootDir, setWorkerSessionTempRoot } from './core/session-temp.js';
 // Central no-transport predicate. Aliased because a local `const larkTransportEnabled`
 // (the role-library gate) already binds that name in one function scope.
 import { isHttpVirtualSession, larkTransportEnabled as sessionLarkTransportEnabled } from './core/types.js';
@@ -2468,12 +2468,16 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     // RPC shell tools execute here, before the viewer CLI is even spawned.
     const boundLark = !!process.env.SESSION_DATA_DIR && usesLarkToolBinding(cfg, process.env.SESSION_DATA_DIR, workflowLarkBindingMode(cfg));
     if (!boundLark && process.env.SESSION_DATA_DIR) {
-      cleanupLarkToolBinding(process.env.SESSION_DATA_DIR, cfg.sessionId);
+      cleanupLarkToolBinding(process.env.SESSION_DATA_DIR, cfg.sessionId, {
+        preserveDelegations: triggerUserAuthApplies(cfg.triggerUserAuth, 'lark-cli'),
+      });
       delete engineEnv.BOTMUX_LARK_TOOL_BINDING;
     }
-    const identityPolicy = boundLark && cfg.triggerUserAuth
-      ? { ...cfg.triggerUserAuth, tools: cfg.triggerUserAuth.tools.filter(tool => tool !== 'lark-cli') }
-      : cfg.triggerUserAuth;
+    // Wrapper TRANSPORT scope: the per-turn tools plus the fixed bot user's
+    // tools (plan §12.1). The extra tools install the interception needed to
+    // enforce a fixed personal account; they do NOT turn the per-turn sender
+    // policy on — the daemon's per-tool decision picks who executes.
+    const identityPolicy = identityPolicyForSpawn(cfg, boundLark);
     // RPC engines are host-side processes (codexRpcEligible forbids sandboxes),
     // so the loopback proof channel is reachable whenever the binding applies.
     // This decision is the single source the daemon publishes identity from;
@@ -2953,6 +2957,196 @@ const internalParentParkControl = new InternalParentParkControl(() => {
   dispatchAttempt: request.dispatchAttempt, outcome: 'confirmed' }));
 
 const pendingRuntimeReservations = new Map<string, (mayStart: boolean, refusal?: import('./services/runtime-reservation.js').RuntimeStartRefusal) => void>();
+interface ObservedRuntimeBindingHandshake {
+  scope: WorkerSessionEventScope;
+  physicalId: string;
+  predecessorPhysicalId?: string;
+  continuesBindingId?: string;
+  refinementProof?: RuntimeRefinementProof;
+  backend: SessionBackend | null;
+  spawnGeneration: number;
+  identity: RuntimeIdentity;
+  configuredExecutable?: RuntimeIdentity['configuredExecutable'];
+  authorizationPending?: boolean;
+  continuation?: RuntimeExecutionContinuation;
+  binding?: RuntimeEventBinding;
+  operationId?: string;
+  probeId?: string;
+  timer?: ReturnType<typeof setTimeout>;
+}
+/** Desired native identity keyed by the physical CLI lineage. A refused or
+ * stale semantic binding is only one attempt: the desired identity survives
+ * until a fresh binding is durably assigned or the physical CLI changes. */
+const observedRuntimeBindingHandshakes = new Map<string, ObservedRuntimeBindingHandshake>();
+function clearObservedRuntimeBindingTimer(handshake: ObservedRuntimeBindingHandshake): void {
+  if (handshake.timer) clearTimeout(handshake.timer);
+  handshake.timer = undefined;
+}
+function observedRuntimeBindingStillCurrent(handshake: ObservedRuntimeBindingHandshake): boolean {
+  const current = handshake.scope.currentBinding();
+  const expectedPhysicalId = handshake.binding ? handshake.physicalId : handshake.predecessorPhysicalId ?? handshake.physicalId;
+  if (observedRuntimeBindingHandshakes.get(handshake.physicalId) !== handshake
+      || workerSessionEventScope !== handshake.scope
+      || backend !== handshake.backend
+      || cliSpawnGeneration !== handshake.spawnGeneration
+      || closeRequested
+      || !current
+      || current.physicalId !== expectedPhysicalId) return false;
+  // nativeSessionId is a one-shot observation. After a refusal restores the
+  // launcher binding it may no longer be derivable from that predecessor, so
+  // fence the still-live physical executor here and keep the frozen native id
+  // as the desired semantic identity for the successor attempt.
+  return samePhysicalRuntimeIdentity(runtimeIdentityForContract(current), handshake.identity);
+}
+function retireObservedRuntimeBindingAttempt(
+  handshake: ObservedRuntimeBindingHandshake,
+  reportAbort: boolean,
+): void {
+  clearObservedRuntimeBindingTimer(handshake);
+  const binding = handshake.binding;
+  handshake.binding = undefined;
+  handshake.operationId = undefined;
+  if (!binding || binding.runtime || !reportAbort) return;
+  handshake.scope.restoreAfterAbortedStart(binding);
+  handshake.scope.reportAbortedStart(binding, () => send({
+    type: 'runtime_binding_aborted',
+    bindingId: binding.bindingId,
+    ...(binding.operationId ? { operationId: binding.operationId } : {}),
+  }));
+}
+function finishObservedRuntimeBindingHandshake(handshake: ObservedRuntimeBindingHandshake, reportAbort = false): void {
+  retireObservedRuntimeBindingAttempt(handshake, reportAbort);
+  handshake.probeId = undefined;
+  if (observedRuntimeBindingHandshakes.get(handshake.physicalId) === handshake) {
+    observedRuntimeBindingHandshakes.delete(handshake.physicalId);
+  }
+}
+function publishObservedRuntimeBindingProbe(handshake: ObservedRuntimeBindingHandshake): void {
+  clearObservedRuntimeBindingTimer(handshake);
+  if (!observedRuntimeBindingStillCurrent(handshake)) {
+    finishObservedRuntimeBindingHandshake(handshake, true);
+    return;
+  }
+  const current = handshake.scope.currentBinding()!;
+  const probeId = randomUUID(); handshake.probeId = probeId;
+  handshake.timer = setTimeout(() => publishObservedRuntimeBindingProbe(handshake), 1_000);
+  handshake.timer.unref?.();
+  // A refusal receipt and its retry timer can both inherit the refused
+  // binding's AsyncLocalStorage context. Freeze this read-only probe under the
+  // restored live predecessor instead, or the host will reject it forever.
+  if (handshake.scope.currentBinding() !== current || !observedRuntimeBindingStillCurrent(handshake)) {
+    finishObservedRuntimeBindingHandshake(handshake, true);
+    return;
+  }
+  handshake.scope.run(current, () => send({ type: 'runtime_binding_probe', probeId }));
+}
+function settleObservedRuntimeBindingProbe(probeId: string, mayStart: boolean): boolean {
+  const handshake = [...observedRuntimeBindingHandshakes.values()]
+    .find(candidate => candidate.probeId === probeId);
+  if (!handshake) return false;
+  if (!observedRuntimeBindingStillCurrent(handshake)) {
+    finishObservedRuntimeBindingHandshake(handshake, true);
+    return true;
+  }
+  if (!mayStart) return true;
+  clearObservedRuntimeBindingTimer(handshake);
+  handshake.probeId = undefined;
+  startObservedRuntimeBindingAttempt(handshake);
+  return true;
+}
+function publishObservedRuntimeBindingAttempt(handshake: ObservedRuntimeBindingHandshake): void {
+  const binding = handshake.binding;
+  if (!binding || !observedRuntimeBindingStillCurrent(handshake)) {
+    finishObservedRuntimeBindingHandshake(handshake, true);
+    return;
+  }
+  // A retry may only reuse the operation frozen into this binding while that
+  // exact restart is live. Once it settles, abandon the unconfirmed semantic
+  // binding and mint a clean no-operation successor. A different/new restart
+  // supersedes this observation and will publish its own CLI generation.
+  if (activeRestartAttemptId !== handshake.operationId) {
+    const retryAfterSettledRestart = !!handshake.operationId && !activeRestartAttemptId;
+    retireObservedRuntimeBindingAttempt(handshake, true);
+    if (retryAfterSettledRestart && observedRuntimeBindingStillCurrent(handshake)) {
+      publishObservedRuntimeBindingProbe(handshake);
+    } else {
+      finishObservedRuntimeBindingHandshake(handshake);
+    }
+    return;
+  }
+  handshake.scope.run(binding, () => {
+    send({ type: 'runtime_binding_started', bindingId: binding.bindingId,
+      physicalLineageId: binding.physicalId,
+      ...(binding.refinesBindingId ? { refinesBindingId: binding.refinesBindingId } : {}),
+      ...(binding.refinementProof ? { refinementProof: binding.refinementProof } : {}),
+      ...(handshake.operationId ? { operationId: handshake.operationId } : {}) });
+    send({ type: 'runtime_binding', bindingId: binding.bindingId, identity: binding.identity!,
+      physicalLineageId: binding.physicalId,
+      ...(handshake.continuesBindingId ? { continuesBindingId: handshake.continuesBindingId } : {}),
+      ...(binding.refinesBindingId ? { refinesBindingId: binding.refinesBindingId } : {}),
+      ...(binding.refinementProof ? { refinementProof: binding.refinementProof } : {}),
+      ...(handshake.operationId ? { operationId: handshake.operationId } : {}) });
+  });
+  if (handshake.binding !== binding) return;
+  handshake.timer = setTimeout(() => publishObservedRuntimeBindingAttempt(handshake), 1_000);
+  handshake.timer.unref?.();
+}
+function startObservedRuntimeBindingAttempt(handshake: ObservedRuntimeBindingHandshake): void {
+  clearObservedRuntimeBindingTimer(handshake);
+  handshake.probeId = undefined;
+  if (!observedRuntimeBindingStillCurrent(handshake)) {
+    finishObservedRuntimeBindingHandshake(handshake, true);
+    return;
+  }
+  const operationId = activeRestartAttemptId;
+  const binding = handshake.scope.beginRuntime(operationId, handshake.physicalId, handshake.refinementProof, handshake.continuesBindingId);
+  binding.identity = handshake.identity;
+  binding.configuredExecutable = handshake.configuredExecutable ?? handshake.identity.configuredExecutable;
+  binding.authorizationPending = handshake.authorizationPending;
+  binding.continuation = handshake.continuation;
+  handshake.binding = binding;
+  handshake.operationId = operationId;
+  handshake.scope.enterRuntime(binding);
+  publishObservedRuntimeBindingAttempt(handshake);
+}
+function retryObservedRuntimeBindingAfterRefusal(bindingId: string): boolean {
+  const handshake = [...observedRuntimeBindingHandshakes.values()]
+    .find(candidate => candidate.binding?.bindingId === bindingId);
+  if (!handshake) return false;
+  clearObservedRuntimeBindingTimer(handshake);
+  handshake.binding = undefined;
+  handshake.operationId = undefined;
+  handshake.scope.refuseBinding(bindingId);
+  if (observedRuntimeBindingStillCurrent(handshake)) publishObservedRuntimeBindingProbe(handshake);
+  else finishObservedRuntimeBindingHandshake(handshake);
+  return true;
+}
+function settleObservedRuntimeBindingAssignment(bindingId: string, mayExecute: boolean): 'none' | 'accepted' | 'retrying' | 'rejected' {
+  const handshake = [...observedRuntimeBindingHandshakes.values()]
+    .find(candidate => candidate.binding?.bindingId === bindingId);
+  if (!handshake) return 'none';
+  clearObservedRuntimeBindingTimer(handshake);
+  const staleSettledRestart = !mayExecute && !!handshake.operationId && !activeRestartAttemptId;
+  handshake.binding = undefined;
+  handshake.operationId = undefined;
+  if (mayExecute) {
+    finishObservedRuntimeBindingHandshake(handshake);
+    return 'accepted';
+  }
+  if (staleSettledRestart) {
+    // The host has durably classified this operation-scoped attempt as
+    // retiring. Remove it from the worker's current lineage before another
+    // physical ready edge can inherit that dead scope, then publish the clean
+    // successor synchronously so an intervening edge is deferred to it.
+    handshake.scope.retireBinding(bindingId);
+    if (observedRuntimeBindingStillCurrent(handshake)) {
+      startObservedRuntimeBindingAttempt(handshake);
+      return 'retrying';
+    }
+  }
+  finishObservedRuntimeBindingHandshake(handshake);
+  return 'rejected';
+}
 const contractWriteBackends = new WeakSet<SessionBackend>();
 function hasCurrentSessionRuntime(): boolean { return !workerSessionEventScope || workerSessionEventScope.isCurrentContext(); }
 function fenceContractBackendWrites(): void {
@@ -2969,6 +3163,36 @@ function fenceContractBackendWrites(): void {
 function bindSessionRuntimeCallback<T extends (...args: any[]) => any>(callback: T, livePhysical = false): T {
   fenceContractBackendWrites();
   return workerSessionEventScope ? livePhysical ? workerSessionEventScope.bindLivePhysical(callback) : workerSessionEventScope.bind(callback) : callback;
+}
+/** A ready edge belongs to the live executor behind this backend, not to the
+ * provisional semantic identity captured while its launcher was starting.
+ * Follow same-lineage PID/native-id refinement, but let bindLivePhysical drop
+ * the callback after a genuine backend replacement with a new lineage. */
+function bindSessionRuntimeReadyCallback<T extends (...args: any[]) => any>(callback: T): T {
+  return bindSessionRuntimeCallback(((...args: Parameters<T>) => {
+    const scope = workerSessionEventScope; const binding = scope?.currentBinding();
+    if (!scope || !binding) return callback(...args);
+    const observed = runtimeIdentityForContract(binding);
+    // A fast CLI can reach its first prompt before spawnCli's final contract
+    // publication. Refine the launcher identity first so this one-shot ready
+    // edge is deferred/replayed against the real runtime instead of marooning
+    // a later replacement in `starting` forever.
+    if (!binding.runtime || confirmedRuntimeIdentityChanged(binding.identity, observed)) {
+      void publishRuntimeContract(binding);
+    }
+    const current = scope.currentBinding();
+    if (!current || current.physicalId !== binding.physicalId) return;
+    // The host can still refuse this semantic binding while a cancel/suspend
+    // is applying. Do not let ready trigger a literal input write until the
+    // exact binding is assigned; the physical ready edge follows a clean
+    // same-lineage retry, but never crosses a genuine backend replacement.
+    if (!current.runtime) {
+      scope.deferReady(current, () => callback(...args));
+      return;
+    }
+    if (scope.isReadyDenied(current.bindingId)) return;
+    return scope.run(current, () => callback(...args));
+  }) as T, true);
 }
 function bindSessionInputCallback<T extends (...args: any[]) => any>(callback: T): T {
   return ((...args: Parameters<T>) => {
@@ -3010,9 +3234,56 @@ function observeContractNativeSession(nativeSessionId: string): void {
   const scope = workerSessionEventScope;
   const active = scope?.currentBinding();
   if (!scope || !active || scope.contextBinding() !== active || !nativeSessionId) return;
-  // The PID may have resolved from the launcher to the real CLI since the
-  // first binding. Check the full identity before enriching the native ID.
-  void publishRuntimeContract(active, nativeSessionId);
+  const identity = { ...runtimeIdentityForContract(active),
+    ...(active.configuredExecutable ? { configuredExecutable: active.configuredExecutable } : {}),
+    nativeSessionId };
+  // A planned Auto continuation may bind only the actual native CLI, not a
+  // launcher/opaque startup observation whose process proof is still pending.
+  if (active.continuation && (!identity.nativeSessionId || identity.proof === 'opaque')) return;
+  // A buffered observation can arrive after the process disappears. Preserve
+  // its proven binding so the captured physical exit still stops the runtime.
+  if (active.identity && active.identity.proof !== 'opaque' && identity.proof === 'opaque') return;
+  if (lastInitConfig?.executionCapacityObservation) {
+    assertExecutionCapacityObservationIdentity(lastInitConfig.executionCapacityObservation, identity, lastInitConfig.persistentBackendTarget);
+  }
+  // The binding may retain the operation that created it after that operation
+  // has settled. A later native identity observation must only join a restart
+  // that is still live, otherwise the daemon correctly classifies the new
+  // runtime as historical/retiring under the stale operation id.
+  if (confirmedRuntimeIdentityChanged(active.identity, identity)) {
+    const refinementProof = takeRuntimeRefinementProof(active, active.identity!, identity);
+    const physicalId = refinementProof ? active.physicalId : randomUUID();
+    const previous = observedRuntimeBindingHandshakes.get(physicalId);
+    if (previous && reusableRuntimeIdentity(previous.identity, identity)
+        && previous.scope === scope && previous.backend === backend
+        && previous.spawnGeneration === cliSpawnGeneration) {
+      if (!previous.binding) startObservedRuntimeBindingAttempt(previous);
+      return;
+    }
+    if (previous) finishObservedRuntimeBindingHandshake(previous, true);
+    const handshake: ObservedRuntimeBindingHandshake = {
+      scope,
+      physicalId,
+      predecessorPhysicalId: active.physicalId,
+      continuesBindingId: active.bindingId,
+      ...(refinementProof ? { refinementProof } : {}),
+      backend,
+      spawnGeneration: cliSpawnGeneration,
+      identity,
+      ...(active.configuredExecutable ? { configuredExecutable: active.configuredExecutable } : {}),
+      ...(active.authorizationPending !== undefined ? { authorizationPending: active.authorizationPending } : {}),
+      ...(active.continuation ? { continuation: active.continuation } : {}),
+    };
+    observedRuntimeBindingHandshakes.set(physicalId, handshake);
+    startObservedRuntimeBindingAttempt(handshake);
+  } else {
+    active.identity = identity;
+    send({ type: 'runtime_binding', bindingId: active.bindingId, identity: active.identity,
+      physicalLineageId: active.physicalId,
+      ...(active.refinesBindingId ? { refinesBindingId: active.refinesBindingId } : {}),
+      ...(active.refinementProof ? { refinementProof: active.refinementProof } : {}),
+      ...(activeRestartAttemptId ? { operationId: activeRestartAttemptId } : {}) });
+  }
 }
 function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigin): WorkerToDaemon {
   if (!workerSessionEventScope) return msg;
@@ -3077,7 +3348,7 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
   // its turnId is display context, not proof that this attempt was accepted.
   // Frozen-CLI evidence and turnless runtime observations concern the physical
   // process even when armed inside an earlier turn's async context.
-  if (sameProcessRuntimeObservation || msg.type === 'claude_exit' || msg.type === 'cli_frozen' || msg.type === 'local_process_attestation' || msg.type === 'bytedcli_containment' || msg.type === 'cli_session_id') delete context.scope.execution;
+  if (sameProcessRuntimeObservation || msg.type === 'claude_exit' || msg.type === 'cli_frozen' || msg.type === 'local_process_attestation' || msg.type === 'bytedcli_containment' || msg.type === 'cli_session_id' || msg.type === 'session_identity_decision') delete context.scope.execution;
   // Queue observations belong to this worker process, not to a turn or a
   // runtime: they span turns (including admissions not yet bound to the
   // runtime) and runtimes too. Whatever callback publishes one, it reports the
@@ -3264,6 +3535,36 @@ function runtimeIdentityForContract(binding: RuntimeEventBinding): RuntimeIdenti
   }
   return opaque();
 }
+function authorizedRefinementTargetMatches(authorized: RuntimeIdentity, observed: RuntimeIdentity): boolean {
+  return authorized.proof !== 'opaque' && authorized.backend === observed.backend
+    && authorized.proof === observed.proof && authorized.physicalId === observed.physicalId
+    && (authorized.nativeSessionId === undefined || authorized.nativeSessionId === observed.nativeSessionId)
+    && (authorized.nativeGeneration === undefined || authorized.nativeGeneration === observed.nativeGeneration);
+}
+function takeRuntimeRefinementProof(binding: RuntimeEventBinding, previous: RuntimeIdentity,
+  next: RuntimeIdentity): RuntimeRefinementProof | undefined {
+  const authorization = binding.identityRefinementAuthorization;
+  if (authorization && reusableRuntimeIdentity(authorization.from, previous)
+      && authorizedRefinementTargetMatches(authorization.to, next)) {
+    binding.identityRefinementAuthorization = undefined;
+    return 'attested_spawn_descendant';
+  }
+  if (authorization) binding.identityRefinementAuthorization = undefined;
+  return undefined;
+}
+/** The caller must be a bounded launcher→descendant resolver. Generic backend
+ * PID/native-generation changes never mint this one-shot transfer proof. */
+function applyAttestedRuntimeIdentityRefinement(apply: () => void): void {
+  const scope = workerSessionEventScope; const binding = scope?.currentBinding();
+  const previous = binding?.identity;
+  apply();
+  if (!scope || !binding || !previous || scope.currentBinding() !== binding || previous.proof !== 'process_start') return;
+  const next = runtimeIdentityForContract(binding);
+  if (next.proof === 'process_start' && next.backend === previous.backend
+      && confirmedRuntimeIdentityChanged(previous, next)) {
+    binding.identityRefinementAuthorization = { from: structuredClone(previous), to: structuredClone(next) };
+  }
+}
 async function publishRuntimeContract(binding: RuntimeEventBinding, nativeSessionId?: string, expectedProcess?: RuntimeIdentity): Promise<void> {
   if (!workerSessionEventScope || workerSessionEventScope.currentBinding() !== binding) return;
   const observed = runtimeIdentityForContract(binding);
@@ -3286,23 +3587,34 @@ async function publishRuntimeContract(binding: RuntimeEventBinding, nativeSessio
   }
 
   let continuesBindingId: string | undefined;
-  if (previous && previous.proof !== 'opaque' && (previous.backend !== identity.backend || previous.physicalId !== identity.physicalId
-    || previous.proof !== identity.proof || (previous.nativeGeneration !== undefined && previous.nativeGeneration !== identity.nativeGeneration)
-    || (previous.nativeSessionId !== undefined && previous.nativeSessionId !== identity.nativeSessionId))) {
+  if (confirmedRuntimeIdentityChanged(previous, identity)) {
     const scope = workerSessionEventScope;
-    continuesBindingId = binding.bindingId;
     const continuation = binding.continuation;
     const authorizationPending = binding.authorizationPending;
-    binding = scope.beginRuntime(binding.operationId, binding.physicalId);
+    const refinementProof = takeRuntimeRefinementProof(binding, previous!, identity);
+    continuesBindingId = binding.bindingId;
+    // A binding keeps the operation that created it for historical event
+    // attribution, but an identity refinement is a new semantic binding. Do
+    // not let a restart that has already settled retire the live CLI again.
+    const operationId = binding.operationId === activeRestartAttemptId ? binding.operationId : undefined;
+    binding = scope.beginRuntime(operationId, refinementProof ? binding.physicalId : undefined, refinementProof, continuesBindingId);
     binding.configuredExecutable = identity.configuredExecutable;
     binding.authorizationPending = authorizationPending;
     binding.continuation = continuation;
     scope.enterRuntime(binding);
-    send({ type: 'runtime_binding_started', bindingId: binding.bindingId, ...(binding.operationId ? { operationId: binding.operationId } : {}) });
+    send({ type: 'runtime_binding_started', bindingId: binding.bindingId,
+      physicalLineageId: binding.physicalId,
+      ...(binding.refinesBindingId ? { refinesBindingId: binding.refinesBindingId } : {}),
+      ...(binding.refinementProof ? { refinementProof: binding.refinementProof } : {}),
+      ...(binding.operationId ? { operationId: binding.operationId } : {}) });
   }
   binding.identity = identity;
   send({ type: 'runtime_binding', bindingId: binding.bindingId, identity: binding.identity,
-    ...(continuesBindingId ? { continuesBindingId } : {}), ...(binding.operationId ? { operationId: binding.operationId } : {}) });
+    physicalLineageId: binding.physicalId,
+    ...(continuesBindingId ? { continuesBindingId } : {}),
+    ...(binding.refinesBindingId ? { refinesBindingId: binding.refinesBindingId } : {}),
+    ...(binding.refinementProof ? { refinementProof: binding.refinementProof } : {}),
+    ...(binding.operationId ? { operationId: binding.operationId } : {}) });
 }
 function refreshActiveRuntimeContract(): void {
   const scope = workerSessionEventScope;
@@ -10845,8 +11157,8 @@ function frozenTurnLinkRefMode(
   return mode === 'observe' || mode === 'enabled' ? mode : undefined;
 }
 /** Open id of the human whose turn currentBotmuxTurnId belongs to. Published
- *  alongside the live-turn marker so the identity wrapper can keep a
- *  same-principal credential across consecutive turns. */
+ *  alongside the live-turn marker for principal audit and revocation; wrapper
+ *  authorization remains bound to the exact identity turn. */
 let currentBotmuxCallerOpenId: string | undefined;
 /** Monotonic per worker PROCESS (never reset by a CLI restart). Bumped only
  * when the capture tuple really changes; frames carry the revision they were
@@ -12736,6 +13048,28 @@ async function refreshGatewayInternalTaskIdentity(): Promise<GatewayTrustedTurnI
   currentInternalTaskAuthority = document;
   return currentGatewayTrustedTurnIdentity();
 }
+/**
+ * A reserved turn can disappear after startup readiness preserved its
+ * authority but before the literal CLI write marks it started.  Retire only
+ * that exact, still-unstarted reservation when the corresponding queue item is
+ * removed; a started turn or a newer attempt must keep its live authority.
+ */
+function releaseUnstartedAuthorityForRemovedInput(
+  reason: string,
+  input: { turnId?: string; dispatchAttempt?: number },
+): boolean {
+  if (!input.turnId) return false;
+  const active = activeTurnAuthority.snapshot();
+  if (!active || active.started
+      || active.turnId !== input.turnId
+      || active.dispatchAttempt !== input.dispatchAttempt) return false;
+  return releaseActiveTurnAuthority(reason, {
+    turnId: input.turnId,
+    ...(input.dispatchAttempt !== undefined
+      ? { dispatchAttempt: input.dispatchAttempt }
+      : {}),
+  });
+}
 
 function currentGatewayTrustedTurnIdentity(): GatewayTrustedTurnIdentity {
   const identity = activeTurnAuthority.identity();
@@ -13193,9 +13527,8 @@ function adoptInitialActiveTurn(parsed: {
   setCaptureIdentity(
     parsed.turnId,
     typeof parsed.dispatchAttempt === 'number' ? parsed.dispatchAttempt : undefined,
-    // Fall back to the durable trusted provenance when the marker predates
-    // caller persistence: an empty caller would refuse a same-principal
-    // continuation the marker itself already witnessed.
+    // Fall back to durable trusted provenance when the marker predates caller
+    // persistence, so audit/revocation still names the admitted principal.
     parsed.callerOpenId ?? parsed.trustedCaller?.requestUserOpenId,
   );
   currentBotmuxLinkRefMode = parsed.linkRefMode;
@@ -36538,6 +36871,10 @@ async function retireCodexAppDispatchForDurableReplay(
         pendingMessages.splice(index, 1);
       }
     }
+    releaseUnstartedAuthorityForRemovedInput('durable queued input retired', {
+      turnId,
+      dispatchAttempt,
+    });
     return true;
   }
   const reservation = codexAppTurnDispatchQueue.findExact(turnId, dispatchAttempt);
@@ -36574,6 +36911,10 @@ async function retireCodexAppDispatchForDurableReplay(
   codexAppRecoveredDispatches = codexAppRecoveredDispatches.filter(
     entry => entry.dispatchId !== dispatchId,
   );
+  releaseUnstartedAuthorityForRemovedInput('Codex App durable queued input retired', {
+    turnId,
+    dispatchAttempt,
+  });
   return true;
 }
 
@@ -40547,11 +40888,34 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
     preSyncAntigravityReconcile = reconcileCompletedAntigravityTurnsAtPromptReady();
   }
   const observedQueuedAdvanceGeneration = queuedTurnAdvanceConsumedForPrompt?.outputGeneration;
+  // A cold worker can reach its empty startup prompt before init finishes
+  // materialising a QUEUED opening input.  That turn already owns a
+  // reservation, but it has not crossed the literal CLI submission edge yet.
+  // This ready is therefore transport/startup readiness, not that turn's
+  // terminal boundary: revoking it here leaves the real first tool call with
+  // no live execution authority.  The startup ready may land either while
+  // init still owns prompt placement, or just after init puts the prompt at
+  // the queue head and hands ownership to flushPending. Keep both sides of
+  // that handoff covered until markActiveTurnStarted records the real write.
+  //
+  // Do not infer this from `started === false` alone.  An argv-baked opening
+  // prompt is submitted by backend.spawn while init still awaits spawnCli();
+  // its fast first ready can be the REAL completion edge even though the late
+  // init bookkeeping has not called markActiveTurnStarted yet.  In that case
+  // spawnArgvNeedsWorkingSeed is already armed before the backend starts, so
+  // the ready must release/revoke the old origin instead of preserving it.
+  const openingAuthority = activeTurnAuthority.snapshot();
+  const openingQueuedTurnAwaitingSubmission = !spawnArgvNeedsWorkingSeed
+    && openingAuthority?.started === false
+    && (initialInputOwnershipPending
+      || (!!openingAuthority.turnId
+        && pendingMessages[0]?.turnId === openingAuthority.turnId
+        && pendingMessages[0]?.dispatchAttempt === openingAuthority.dispatchAttempt));
   const readyTransition = (syncedFromDisk: boolean) => decideQueuedReadyTransition({
     observedOutputGeneration: observedQueuedAdvanceGeneration,
     currentOutputGeneration: ptyOutputGeneration.snapshot(),
     durableTurnInFlight,
-    preserveActiveTurnAuthority: preserveActiveTurnAuthorityForReady,
+    preserveActiveTurnAuthority: preserveActiveTurnAuthorityForReady || openingQueuedTurnAwaitingSubmission,
     syncedFromDisk,
     hasQueuedTurn: queuedTypeAheadTurns.length > 0,
   });
@@ -44279,6 +44643,7 @@ async function flushPending(): Promise<void> {
             recheck: durableArgvActivationRecheck(item),
           });
         }
+        releaseUnstartedAuthorityForRemovedInput('queued input rejected before CLI write', item);
         if (item.turnId) send({ type: 'turn_input_rejected', turnId: item.turnId, ...(item.dispatchAttempt !== undefined ? { dispatchAttempt: item.dispatchAttempt } : {}), reason: 'execution_reconciliation_required' });
         // An unproven activation remains the FIFO owner. Its receipt observer
         // holds the exact head; do not let later queued inputs overtake it.
@@ -48702,6 +49067,35 @@ function confirmAntigravitySpawnAccount(
 let hasLoggedTmuxVersionSelfCheck = false;
 let observationAttachmentAttempted = false;
 
+/**
+ * The identity policy a spawn enforces locally (wrapper install, git
+ * attribution): the per-turn sender policy plus the fixed bot user's tools as
+ * pure TRANSPORT. Extra tools extend the wrapped set without turning the
+ * per-turn sender policy on — the daemon's per-tool decision picks who
+ * executes; this only guarantees the interception exists (plan §12.1).
+ */
+export function identityPolicyForSpawn(
+  cfg: {
+    triggerUserAuth?: import('./services/trigger-user-auth.js').TriggerUserAuthConfig;
+    identityTools?: readonly import('./services/trigger-user-auth.js').TriggerUserAuthTool[];
+  },
+  boundLark: boolean,
+): import('./services/trigger-user-auth.js').TriggerUserAuthConfig | undefined {
+  const base = boundLark && cfg.triggerUserAuth
+    ? { ...cfg.triggerUserAuth, tools: cfg.triggerUserAuth.tools.filter(tool => tool !== 'lark-cli') }
+    : cfg.triggerUserAuth;
+  const extra = cfg.identityTools ?? [];
+  if (!extra.length) return base;
+  const tools = new Set(base?.enabled ? base.tools : []);
+  for (const tool of extra) tools.add(tool);
+  return {
+    enabled: true,
+    tools: [...tools],
+    ...(base?.legacyFallback ? { legacyFallback: base.legacyFallback } : {}),
+    credentialSource: base?.credentialSource ?? 'auto',
+  };
+}
+
 async function spawnCli(
   cfg: Extract<DaemonToWorker, { type: 'init' }>,
   opts: {
@@ -48784,7 +49178,11 @@ async function spawnCli(
       + `waiting for the daemon up to ${RUNTIME_RESERVATION_DEADLINE_MS / 1000}s`,
     ));
     send({ type: 'runtime_binding_started', bindingId: binding.bindingId,
-      ...(continuation ? { continuation } : {}), ...(binding.operationId ? { operationId: binding.operationId } : {}) });
+      ...(continuation ? { continuation } : {}),
+      physicalLineageId: binding.physicalId,
+      ...(binding.refinesBindingId ? { refinesBindingId: binding.refinesBindingId } : {}),
+      ...(binding.refinementProof ? { refinementProof: binding.refinementProof } : {}),
+      ...(binding.operationId ? { operationId: binding.operationId } : {}) });
     const outcome = await reserved;
     const superseded = closeRequested || workerSessionEventScope?.currentBinding() !== binding;
     if (outcome !== 'granted' || superseded) {
@@ -49992,7 +50390,7 @@ async function spawnCliBody(
         delete env.BOTMUX_LARK_APP_SECRET;
         delete env.BOTMUX_LARK_TOOL_BINDING;
         applyOncallTraceDirEnv(env, cfg.oncallTraceDir);
-        if (cfg.larkToolBinding !== false) {
+        if (larkToolBindingEnabled(cfg)) {
           prepareLarkToolEnv({ env, dataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
             sessionId, appId: cfg.larkAppId, brand: cfg.brand, userNative: larkUserNative(cfg.larkToolTriggerUserAuth ?? cfg.triggerUserAuth) });
         }
@@ -52108,8 +52506,11 @@ async function spawnCliBody(
   if (cfg.bytedcliContainment) scrubBytedcliBrokerEnv(perBotInjectEnv);
   const boundLark = !!process.env.SESSION_DATA_DIR && usesLarkToolBinding(cfg, process.env.SESSION_DATA_DIR, workflowLarkBindingMode(cfg));
   if (!boundLark && process.env.SESSION_DATA_DIR) {
-    cleanupLarkToolBinding(process.env.SESSION_DATA_DIR, cfg.sessionId);
+    cleanupLarkToolBinding(process.env.SESSION_DATA_DIR, cfg.sessionId, {
+        preserveDelegations: triggerUserAuthApplies(cfg.triggerUserAuth, 'lark-cli'),
+      });
   }
+  const identityPolicy = identityPolicyForSpawn(cfg, boundLark);
   // A bwrap sandbox only mounts canonical paths: on a symlinked home/data root
   // (`/home/u` -> `/data00/home/u`) a lexical helper path (GIT_ASKPASS, git
   // credential helper, ZDOTDIR, ...) does not exist inside. The lark-bound
@@ -52244,21 +52645,8 @@ async function spawnCliBody(
   applyOncallTraceDirEnv(identityShellEnv, cfg.oncallTraceDir);
   if (cfg.chatType) identityShellEnv.BOTMUX_CHAT_TYPE = cfg.chatType;
   if (cfg.rootMessageId?.startsWith('om_') || isMessageListenerTaskAnchor(cfg.rootMessageId)) identityShellEnv.BOTMUX_ROOT_MESSAGE_ID = cfg.rootMessageId;
-  if ((cfg.triggerUserAuth?.enabled || cfg.bytedcliContainment || boundLark) && process.env.SESSION_DATA_DIR) {
-    const dir = sessionIdentityBinDir(identityDataDir!, cfg.sessionId);
-    identityShellEnv.SESSION_DATA_DIR = identityDataDir!;
-    identityShellEnv.BOTMUX_IDENTITY_BIN = dir;
-    identityShellEnv.ZDOTDIR = join(dir, 'shell');
-    identityShellEnv.BASH_ENV = join(dir, 'shell', 'bash_env.sh');
-    // git runs as a shell subprocess too, so askpass needs the same forwarding
-    // or a push carries the machine's identity. Declared only when bytedcli is
-    // governed — that is the exact condition under which installGitAskpass
-    // writes the file, and pointing GIT_ASKPASS at a missing path would break
-    // git prompts rather than fall back.
-    if (cfg.bytedcliContainment || capabilityOn(cfg.triggerUserAuth, 'bytecloud')) {
-      identityShellEnv.GIT_ASKPASS = join(dir, GIT_ASKPASS_BASENAME);
-    }
-  }
+  Object.assign(identityShellEnv,
+    identityShellTransportEnv(identityPolicy, identityDataDir, cfg.sessionId, boundLark, { bytedcliContainment: !!cfg.bytedcliContainment }));
   if (boundLark) {
     identityShellEnv.BOTMUX_LARK_TOOL_BINDING = larkToolBindingPath(identityDataDir!, cfg.sessionId);
     if (process.env.BOTMUX_DAEMON_IPC_PORT) identityShellEnv.BOTMUX_DAEMON_IPC_PORT = process.env.BOTMUX_DAEMON_IPC_PORT;
@@ -52744,9 +53132,6 @@ async function spawnCliBody(
   if (!boundLark) {
     delete childEnv.BOTMUX_LARK_TOOL_BINDING;
   }
-  const identityPolicy = boundLark && cfg.triggerUserAuth
-    ? { ...cfg.triggerUserAuth, tools: cfg.triggerUserAuth.tools.filter(tool => tool !== 'lark-cli') }
-    : cfg.triggerUserAuth;
   // The identity model is the worker's spawn decision, from the resolved
   // sandbox mode (BOTMUX_SANDBOX override and remote bypass included) and the
   // actual spawn's loopback reachability (spawnNetworkShape feeds the bwrap
@@ -53250,11 +53635,19 @@ async function spawnCliBody(
     );
   }
   if (cliAdapter.id === 'ebsd') assertEbsdPerBotEnv(perBotInjectEnv);
-  if (boundLark) {
+  // Pane backends rebuild PATH from shell rcfiles and only carry injectEnv
+  // into the final exec. Keep every installed tool wrapper in that carrier,
+  // including sender-auth sessions without an application binding. Direct
+  // tool spawns must retain the same identity route as shell tool calls.
+  if (childEnv.BOTMUX_IDENTITY_BIN) {
     const dir = childEnv.BOTMUX_IDENTITY_BIN!;
-    perBotInjectEnv.PATH = [dir, ...(perBotInjectEnv.PATH ?? childEnv.PATH ?? '').split(':').filter(p => p !== dir)].join(':');
+    // Keep pane rcfile additions when no PATH override was requested. The
+    // terminal backend prepends this identity bin after loading those rcfiles.
+    if (boundLark || perBotInjectEnv.PATH !== undefined) {
+      perBotInjectEnv.PATH = [dir, ...(perBotInjectEnv.PATH ?? childEnv.PATH ?? '').split(':').filter(p => p !== dir)].join(':');
+    }
     perBotInjectEnv.BOTMUX_IDENTITY_BIN = dir;
-    perBotInjectEnv.BOTMUX_LARK_TOOL_BINDING = childEnv.BOTMUX_LARK_TOOL_BINDING!;
+    if (boundLark) perBotInjectEnv.BOTMUX_LARK_TOOL_BINDING = childEnv.BOTMUX_LARK_TOOL_BINDING!;
     perBotInjectEnv.ZDOTDIR = join(dir, 'shell');
     perBotInjectEnv.BASH_ENV = join(dir, 'shell', 'bash_env.sh');
     if (isCliIdentityPath(childEnv.SHELL)) {
@@ -53459,7 +53852,7 @@ async function spawnCliBody(
     // silently run tool shells as the machine owner, so fail the launch
     // explicitly instead of degrading. Plain aiden-codex sessions (BOTMUX_*
     // collaboration vars only) keep the old best-effort WARN behavior.
-    const aidenCodexIdentityShellEnv = cfg.triggerUserAuth?.enabled || boundLark;
+    const aidenCodexIdentityShellEnv = identityPolicy?.enabled || boundLark;
     const wiring = wrapperLaunchWiring({
       insideSandbox: !!opts.insideSandbox,
       sessionDataDir: process.env.SESSION_DATA_DIR,
@@ -53972,6 +54365,21 @@ async function spawnCliBody(
       // Materialize before the policy existence filter. buildFsPolicy adds the
       // read-only directory grant for this exact frozen session decision.
       mkdirSync(join(canonical(dataDir), 'protected-results-v1'), { recursive: true, mode: 0o700 });
+    }
+    // Every bot/session for this OS account shares this cache parent. Seal it
+    // unconditionally: a session with trigger-user auth disabled must still be
+    // unable to read a credential snapshot left by another session. This
+    // session's own deeper sessionScratchDir grant is re-opened below.
+    mandatoryDenyPaths.push(canonical(sessionTempRootDir()));
+    if (identityPolicy?.enabled && identityPolicy.tools.includes('larkdev')) {
+      // The wrapper injects sender JWTs and uses a fresh LARKDEV_AUTH_DIR. Keep
+      // the machine SDK login outside the sandbox for both sender-auth and
+      // fixed-user assignments, even when workingDir=HOME or an explicit user
+      // allow-list would otherwise reopen it.
+      hostOnlyDenyPaths.push(canonical(join(hostHomeDir, '.larkdev', 'auth')));
+      if (process.env.LARKDEV_AUTH_DIR?.startsWith('/')) {
+        hostOnlyDenyPaths.push(canonical(process.env.LARKDEV_AUTH_DIR));
+      }
     }
     // Linux: the per-session sandbox tree (`sandboxes/<sid>`) holds the deny-mask
     // cleanup manifest + the mode-000 empty ro-bind SOURCES. If SESSION_DATA_DIR
@@ -54752,6 +55160,7 @@ async function spawnCliBody(
         maskHostBytedcliCredentials: scratchBytedcliMask,
         hostBytedcliNativeReadOnlyPaths: scratchBytedcliNativePaths,
       } : {}),
+      sessionScratchDir,
     });
     const scratchHostAuthorityDataDirs = [...new Set([
       scratchCanonical(scratchDataDir),
@@ -54798,6 +55207,7 @@ async function spawnCliBody(
       ...scratchNativeCowCarves,
       ...(piScratchOwnDir ? [piScratchOwnDir] : []),
     ];
+    const scratchWritableCarves = scratchSecrets.writableCarvePaths.map(scratchCanonical);
 
     scratchNativeCodexHome = nativeCodexHome;
     scratchNativeTraeHome = nativeTraeHome;
@@ -54864,6 +55274,7 @@ async function spawnCliBody(
         denyPaths: scratchDeny,
         subpathDenyPaths: scratchBytedcliDenyPaths,
         subpathNativeReadOnlyPaths: scratchBytedcliNativeCarves,
+        writableCarvePaths: scratchWritableCarves,
         mcpGatewaySocketPath: sessionMcpGatewayHost?.socketPath,
         net: spawnNetworkShape.netEnabled,
       });
@@ -54920,6 +55331,7 @@ async function spawnCliBody(
         childEnvForce: { CODEX_HOME: nativeCodexHome, TRAE_HOME: nativeTraeHome },
         readOnlyCarvePaths: scratchReadOnlyCarves,
         readWriteCarvePaths: scratchReadWriteCarves,
+        writableCarvePaths: scratchWritableCarves,
         useBwrapArgsFile: effectiveBackendType === 'tmux' || effectiveBackendType === 'hc',
       });
       if (!prepared.ok) {
@@ -56540,24 +56952,27 @@ async function spawnCliBody(
     const previousCliPid = observed.cliPid;
     const previousBridgeCliPid = bridgeCliPid;
     log(`${label}: resolved real CLI pid ${realPid} under launcher ${launcherPid} (cliId=${cfg.cliId}); rewiring session discovery + bridge`);
-    observed.cliPid = realPid;
-    // Per-tick maybeFollowSessionRotationViaPid (bridge 1s poller) reads the
-    // module-level bridgeCliPid and re-points to the real CLI's jsonl.
-    bridgeCliPid = realPid;
+    let published = false;
+    const mismatched = () => !!expectedProcStart && readProcessStartIdentity(realPid) !== expectedProcStart;
+    applyAttestedRuntimeIdentityRefinement(() => {
+      observed.cliPid = realPid;
+      // Per-tick maybeFollowSessionRotationViaPid (bridge 1s poller) reads the
+      // module-level bridgeCliPid and re-points to the real CLI's jsonl.
+      bridgeCliPid = realPid;
+      published = !publishAttestation ? true
+        : expectedProcStart || statuslineReattach || nativeStatusRelayWitness
+          ? publishLocalProcessAttestation(realPid, undefined, { expectedCliProcStart: expectedProcStart, statuslineReattach, nativeStatusRelayWitness })
+          : publishLocalProcessAttestation(realPid);
+      if (mismatched()) {
+        // The publisher refuses to substitute a replacement's birth. Roll back
+        // the numeric PID rewiring as well; the daemon can retain only the old,
+        // now-mismatched token and therefore fails closed for the replacement.
+        observed.cliPid = previousCliPid;
+        bridgeCliPid = previousBridgeCliPid;
+      }
+    });
     if (typeof refreshActiveRuntimeContract === 'function') refreshActiveRuntimeContract();
-    const published = !publishAttestation ? true
-      : expectedProcStart || statuslineReattach || nativeStatusRelayWitness
-        ? publishLocalProcessAttestation(realPid, undefined, { expectedCliProcStart: expectedProcStart, statuslineReattach, nativeStatusRelayWitness })
-        : publishLocalProcessAttestation(realPid);
-    if (expectedProcStart && readExpectedProcStart(realPid) !== expectedProcStart) {
-      // The publisher refuses to substitute a replacement's birth. Roll back
-      // the numeric PID rewiring as well; the daemon can retain only the old,
-      // now-mismatched token and therefore fails closed for the replacement.
-      observed.cliPid = previousCliPid;
-      bridgeCliPid = previousBridgeCliPid;
-      if (typeof refreshActiveRuntimeContract === 'function') refreshActiveRuntimeContract();
-      return false;
-    }
+    if (mismatched()) return false;
     // Attest the process that actually runs TRAE, not a launcher layer that
     // may exit before the CLI does.
     return published;
@@ -57105,13 +57520,15 @@ async function spawnCliBody(
         }
         lastSpawnTraexAppliedProcess = { pid: realPid, procStart: readAttestedProcessStartIdentity(realPid) };
         log(`TRAE launcher: resolved real traex leaf pid ${realPid} under launcher ${launcherPid}; rewiring ownership pid`);
-        (backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend).cliPid = realPid;
-        (backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend).cliCwd = cfg.workingDir;
-        // Same pair applyResolvedCliPid keeps in step: a launch-payload binding
-        // may already have pointed the bridge pid at a layer above this leaf.
-        bridgeCliPid = realPid;
+        applyAttestedRuntimeIdentityRefinement(() => {
+          (backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend).cliPid = realPid;
+          (backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend).cliCwd = cfg.workingDir;
+          // Same pair applyResolvedCliPid keeps in step: a launch-payload binding
+          // may already have pointed the bridge pid at a layer above this leaf.
+          bridgeCliPid = realPid;
+          publishLocalProcessAttestation(realPid);
+        });
         if (typeof refreshActiveRuntimeContract === 'function') refreshActiveRuntimeContract();
-        publishLocalProcessAttestation(realPid);
       },
       schedule: (fn, ms) => { setTimeout(fn, ms); },
     });
@@ -57142,11 +57559,13 @@ async function spawnCliBody(
       getChildPid: () => lastSpawnCodexLauncherPid,
       applyRealPid: (realPid) => {
         log(`Codex launcher: resolved real codex leaf pid ${realPid} under launcher ${launcherPid}; rewiring ownership pid`);
-        (backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend).cliPid = realPid;
-        (backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend).cliCwd = cfg.workingDir;
-        bridgeCliPid = realPid;
+        applyAttestedRuntimeIdentityRefinement(() => {
+          (backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend).cliPid = realPid;
+          (backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend).cliCwd = cfg.workingDir;
+          bridgeCliPid = realPid;
+          codexOwnershipAttestationPending = !publishLocalProcessAttestation(realPid);
+        });
         if (typeof refreshActiveRuntimeContract === 'function') refreshActiveRuntimeContract();
-        codexOwnershipAttestationPending = !publishLocalProcessAttestation(realPid);
       },
       schedule: (fn, ms) => { setTimeout(fn, ms); },
     });
@@ -57188,8 +57607,10 @@ async function spawnCliBody(
     if (cfg.cliId === 'traex' && traexLauncherActive) {
       lastSpawnTraexAppliedProcess = { pid: wiredPid, procStart: readAttestedProcessStartIdentity(wiredPid) };
     }
-    (backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend).cliPid = wiredPid;
-    (backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend).cliCwd = cfg.workingDir;
+    applyAttestedRuntimeIdentityRefinement(() => {
+      (backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend).cliPid = wiredPid;
+      (backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend).cliCwd = cfg.workingDir;
+    });
     if (cfg.cliId === 'traex' && wiredPid !== ownershipPid) {
       // Publish the synchronous ownership correction together with the
       // binding: bridgeCliPid and the attestation must not keep naming the
@@ -57242,8 +57663,10 @@ async function spawnCliBody(
           if (cfg.cliId === 'traex' && traexLauncherActive) {
             lastSpawnTraexAppliedProcess = { pid: wiredPid, procStart: readAttestedProcessStartIdentity(wiredPid) };
           }
-          (backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend).cliPid = wiredPid;
-          (backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend).cliCwd = cfg.workingDir;
+          applyAttestedRuntimeIdentityRefinement(() => {
+            (backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend).cliPid = wiredPid;
+            (backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend).cliCwd = cfg.workingDir;
+          });
           if (cfg.cliId === 'traex' && wiredPid !== ownershipPid) {
             applyResolvedCliPid(wiredPid, 'TRAE ownership', ownershipPid);
           }
@@ -58280,7 +58703,7 @@ async function spawnCliBody(
       todos,
     });
   }));
-  backend.onReady?.(bindSessionRuntimeCallback(() => {
+  backend.onReady?.(bindSessionRuntimeReadyCallback(() => {
     if (backend !== observedBackend || fatalWorkerErrorPending) return;
     if (effectiveBackendType === 'remote-runner') {
       const controls = backend.activeTurnControls?.();
@@ -66293,7 +66716,13 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       break;
     }
     case 'runtime_binding_refused': {
-      workerSessionEventScope?.refuseBinding(msg.bindingId);
+      if (!retryObservedRuntimeBindingAfterRefusal(msg.bindingId)) {
+        workerSessionEventScope?.refuseBinding(msg.bindingId);
+      }
+      break;
+    }
+    case 'runtime_binding_probe_result': {
+      settleObservedRuntimeBindingProbe(msg.probeId, msg.mayStart);
       break;
     }
     case 'runtime_contract_reserved': {
@@ -66309,6 +66738,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
     case 'runtime_contract_assigned': {
       const scope = workerSessionEventScope;
+      workerSessionEventScope?.confirmAbortedStart(msg.bindingId);
       if (scope && !scope.bindingSharesCurrentProcess(msg.bindingId)) break;
       scope?.assign(msg.bindingId, msg.runtime);
       const assignedBinding = scope?.bindingById(msg.bindingId) ?? scope?.currentBinding();
@@ -66329,6 +66759,9 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       for (const observed of msg.observedExecutions ?? []) {
         scope?.rememberObservedExecution(msg.bindingId, observed.runtime, observed.execution);
       }
+      const observedAssignment = settleObservedRuntimeBindingAssignment(msg.bindingId, msg.mayExecute);
+      if (!msg.mayExecute) workerSessionEventScope?.discardReady(msg.bindingId);
+      if (msg.mayExecute) workerSessionEventScope?.flushReady(msg.bindingId);
       const hasLiveTurn = typeof currentBotmuxTurnId === 'string' && currentBotmuxTurnId.length > 0
         && (typeof retiredTurnIds === 'undefined' || !retiredTurnIds.has(currentBotmuxTurnId));
       const hasLiveTurnCapability = hasLiveTurn
@@ -66406,7 +66839,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           && item.traexAutoModelContinuation?.execution.executionId === continuation.execution.executionId);
         if (recovery?.traexAutoModelContinuation) abandonTraexAutoModelContinuation(recovery.traexAutoModelContinuation, msg.bindingId, 'rejected');
       }
-      if (!msg.mayExecute && (!scope || scope.currentBinding()?.bindingId === msg.bindingId)) {
+      if (!msg.mayExecute && observedAssignment !== 'retrying'
+        && (!scope || scope.currentBinding()?.bindingId === msg.bindingId)) {
         log(`Daemon retired runtime binding ${msg.bindingId} (mayExecute=false); closing the transcript bridge and the CLI backend`);
         // A close already under way ends this worker itself. Otherwise nothing
         // can bring the retired worker back (the close fence aborts every later
@@ -67649,6 +68083,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             pendingMessages.splice(i, 1);
           }
         }
+        releaseUnstartedAuthorityForRemovedInput('recovery-held durable queued input retired', {
+          turnId: msg.turnId,
+          dispatchAttempt: msg.dispatchAttempt,
+        });
         ambiguousSubmissionRecoveryHold = null;
         log(
           `Expiring recovery-held durable input turn=${msg.turnId.slice(0, 12)} `
@@ -68817,6 +69255,7 @@ function dispatchDaemonMessage(raw: unknown, handle: unknown): unknown {
   if (msg.type !== 'request_next_step') restoreFocusForDaemonMessage(msg);
   const execution = msg.sessionCommand?.execution;
   if (execution) workerSessionEventScope?.rememberExecution(execution);
+  if (msg.type === 'raw_input' && msg.followUpExecution) workerSessionEventScope?.rememberExecution(msg.followUpExecution);
   if (binding && workerSessionEventScope && msg.type !== 'init') return workerSessionEventScope.run(binding, () => handleContractDaemonMessage(msg, handle), execution, msg.sessionCommand?.operationId);
   return handleContractDaemonMessage(msg, handle);
 }

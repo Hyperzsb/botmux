@@ -30,8 +30,21 @@ export interface DelegatedScheduleRuntimeDependencies {
   listChatMemberOpenIds: (chatId: string) => Promise<readonly string[]>;
 }
 
+/** In-memory-only marker on an authorized delegated task copy.
+ *
+ * A delegated run must stay anonymous as a current actor even when the bot has
+ * an automation default. A symbol survives object spreads used by
+ * follow-active/recovery, but JSON persistence drops it — restart paths
+ * re-authorize from the host authority record and therefore re-add it. */
+export const DELEGATED_SCHEDULE_RUN = Symbol('botmux.delegatedScheduleRun');
+export type AuthorizedDelegatedScheduleTask = ScheduledTask & { [DELEGATED_SCHEDULE_RUN]?: true };
+
+export function isDelegatedScheduleRun(task: ScheduledTask): boolean {
+  return (task as AuthorizedDelegatedScheduleTask)[DELEGATED_SCHEDULE_RUN] === true;
+}
+
 export interface AuthorizedDelegatedScheduleRun {
-  task: ScheduledTask;
+  task: AuthorizedDelegatedScheduleTask;
   targetOpenId: string;
   usesControllerToolActor: boolean;
 }
@@ -142,7 +155,14 @@ export async function authorizeDelegatedScheduleRun(
   assertBotGrantStillActive(authority, deps.validateBotGrant);
   const usesControllerToolActor = delegatedScheduleUsesControllerToolActor(task, authority);
   return {
-    task: usesControllerToolActor ? task : { ...task, ownerOpenId: undefined, ownerUnionId: undefined },
+    task: {
+      ...task,
+      // A delegated run's authority is its signed grant, not the task creator
+      // or any Run as selection. Keep both out of current-actor provenance.
+      runAsUser: undefined,
+      ...(usesControllerToolActor ? {} : { ownerOpenId: undefined, ownerUnionId: undefined }),
+      [DELEGATED_SCHEDULE_RUN]: true,
+    },
     targetOpenId,
     usesControllerToolActor,
   };

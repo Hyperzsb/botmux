@@ -7,7 +7,7 @@ import { productionFunction, productionClass, delivery, deliveryIsCurrent } from
 import { beginReplyTargetTurn, pickTurnReplyTarget, registryTurnMayAuthenticateHuman } from '../src/core/reply-target.js';
 import { admitSubstituteRoute } from '../src/services/substitute-route-audit.js';
 import { dispatchCallerFromReply } from '../src/core/dispatch-user-delegation.js';
-import { publishTurnCliIdentity } from '../src/core/turn-cli-identity.js';
+import { publishTurnCliIdentity, withDecisionBaseline } from '../src/core/turn-cli-identity.js';
 import { allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId, isUnattendedIdentityTurnId } from '../src/core/workflow-event-turn.js';
 import { clearRestoredLapses, unattendedTask } from '../src/core/capability-authorization.js';
 import { recallProvenIdentityContent, forgetProvenIdentityContent } from '../src/core/cli-identity.js';
@@ -17,16 +17,21 @@ import { ServerResponse, IncomingMessage } from 'node:http';
 import { Socket } from 'node:net';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import { managedOriginCapabilityPath, managedOriginScopedCapabilityPath, replaceManagedOriginCapabilityFile } from '../src/core/managed-origin-capability.js';
+import { toolIdentityDecisionFromReplyTarget } from '../src/core/tool-identity-decision.js';
+import { normalizeToolIdentityPolicy } from '../src/services/tool-identity-config.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { captureCodexAsyncAskOrigin } from '../src/core/codex-async-ask-origin.js';
 import { hasOncallGroupChat } from '../src/services/oncall-group-policy.js';
 
 vi.mock('../src/services/bytedcli-auth.js', () => ({
-  mintBytedcliJwts: vi.fn(async (openId: string) => {
+  mintByteCloudUserJwts: vi.fn(async (openId: string) => {
     await new Promise(resolve => setTimeout(resolve, 20));
-    return { cloudJwt: `fake-cloud-${openId}`, codeJwt: `fake-code-${openId}` };
+    return { cn: `fake-cloud-${openId}` };
   }),
+  mintBytedcliJwts: vi.fn(async (openId: string) => (
+    { cloudJwt: `fake-cloud-${openId}`, codeJwt: `fake-code-${openId}` }
+  )),
   beginBytedcliLogin: vi.fn(async () => undefined),
 }));
 
@@ -80,6 +85,9 @@ function daemonScope(): Record<string, any> {
     codexAppCleanInputAcceptedForSession: () => scope.clean, clean: true,
     sendWorkerInput: vi.fn(() => true), beginNewTurn: vi.fn(), rememberLastCliInput: vi.fn(),
     markSessionActivity: vi.fn(), sessionStore: { updateSession: vi.fn() }, logger: { info: vi.fn() },
+    toolIdentityDecisionFromReplyTarget,
+    normalizeToolIdentityPolicy,
+    withDecisionBaseline,
   };
   scope.codexAsyncAnswerSteerable = productionFunction('src/services/codex-async-user-input.ts', 'codexAsyncAnswerSteerable', scope);
   scope.codexAsyncAnswerSteerTarget = productionFunction('src/services/codex-async-user-input.ts', 'codexAsyncAnswerSteerTarget', scope);
@@ -260,6 +268,10 @@ describe('correlated async answer adversarial production probes', () => {
       beginReplyTargetTurn, identityPublicationConflicted: () => false,
       identityModelForPublication: () => 'proven', localeForBot: () => 'en',
       triggerUserAuthEnabledFor: () => true, streamingCardDisabledFor: () => false,
+      // This probe targets answer/caller freezing across the async credential
+      // wait. Session transport validation is covered independently and is a
+      // completed precondition here.
+      assertTurnIdentitySession: vi.fn(),
     });
     Object.assign(scope.askSession, { scope: 'thread', activeInteractiveTurn: {
       turnId: 'om_original', caller: { senderType: 'user', requestLarkAppId: 'app', requestUserOpenId: 'ou_other' },

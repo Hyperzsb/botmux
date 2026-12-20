@@ -2,10 +2,12 @@ import {
   capabilitiesOf,
   capabilityOn,
   credentialSourceOf,
+  governedTriggerUserAuthTools,
   type TriggerUserAuthCapability,
   type TriggerUserAuthConfig,
   type TriggerUserAuthCredentialSource,
   type TriggerUserAuthCredentialSourceCapability,
+  type TriggerUserAuthTool,
   type IdentityRouteTool,
 } from '../services/trigger-user-auth.js';
 
@@ -20,6 +22,8 @@ export function bytecloudBrokerEnabled(
 export interface IdentityPolicy {
   /** Capabilities that run as the message sender; empty while the policy is off. */
   capabilities: ReadonlySet<TriggerUserAuthCapability>;
+  /** Tools this policy actually governs; larkdev is explicit-tools opt-in only. */
+  tools: ReadonlySet<TriggerUserAuthTool>;
   credentialSources: Readonly<Record<TriggerUserAuthCredentialSourceCapability, TriggerUserAuthCredentialSource>>;
 }
 
@@ -28,6 +32,7 @@ export function policyFromConfig(
 ): IdentityPolicy {
   return {
     capabilities: capabilitiesOf(config),
+    tools: new Set(governedTriggerUserAuthTools(config)),
     credentialSources: {
       'lark-user': credentialSourceOf(config, 'lark-user'),
       bytecloud: credentialSourceOf(config, 'bytecloud'),

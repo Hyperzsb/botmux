@@ -296,6 +296,10 @@ function forkedPayload(): any {
 
 beforeEach(() => {
   BOT.config.topicUnavailablePolicy = 'legacy';
+  delete (BOT.config as any).triggerUserAuth;
+  delete (BOT.config as any).automationIdentity;
+  delete (BOT.config as any).toolIdentity;
+  delete (BOT.config as any).larkToolBinding;
   store.clear();
   sessionSeq = 0;
   forkWorkerMock.mockClear();
@@ -474,6 +478,65 @@ describe('executeScheduledTask — silent thread fire', () => {
     expect(store.get(ds.session.sessionId)?.turnReplyContexts?.[secondTurnId]).toEqual(
       ds.session.turnReplyContexts?.[secondTurnId],
     );
+  });
+
+  it('defers a creator identity to schedule authority without freezing an empty provenance denial', async () => {
+    const c = BOT.config as any;
+    c.triggerUserAuth = { enabled: true, tools: ['bytedcli'], fallback: 'none' };
+    try {
+      const prepareTurnIdentity = vi.fn(async (session: DaemonSession, turnId: string) => {
+        expect(session.session.replyTargets?.[turnId]?.toolIdentityDecision).toMatchObject({
+          authority: 'automatic',
+          mode: 'host',
+          source: 'none',
+        });
+        expect(session.session.replyTargets?.[turnId]?.toolIdentityDecision).not.toHaveProperty('failure');
+      });
+      await executeScheduledTask(
+        baseTask({
+          rootMessageId: ROOT,
+          scope: 'thread',
+          ownerOpenId: 'ou_creator',
+          ownerUnionId: 'on_creator',
+        }),
+        new Map(),
+        refreshCliVersion,
+        undefined,
+        { prepareTurnIdentity },
+      );
+
+      expect(prepareTurnIdentity).toHaveBeenCalledOnce();
+      expect(forkWorkerMock).toHaveBeenCalledOnce();
+    } finally {
+      delete c.triggerUserAuth;
+    }
+  });
+
+  it.each([false, true])('preserves a fixed tool identity scope when lark binding is %s', async larkToolBinding => {
+    const c = BOT.config as any;
+    const fixedUser = { larkAppId: APP, openId: 'ou_fixed', unionId: 'on_fixed' };
+    c.triggerUserAuth = { enabled: false, tools: [], fallback: 'none' };
+    c.toolIdentity = { user: fixedUser, tools: ['bytedcli'], credentialSource: 'local' };
+    c.larkToolBinding = larkToolBinding;
+    const access = await import('../src/im/lark/event-dispatcher.js');
+    const gate = vi.spyOn(access, 'canOperate').mockReturnValue(true);
+    try {
+      const active = new Map<string, DaemonSession>();
+      await executeScheduledTask(
+        baseTask({ rootMessageId: ROOT, scope: 'thread', silent: true }),
+        active,
+        refreshCliVersion,
+      );
+      const turnId = forkedTurnId();
+      const ds = active.get(sessionKey(ROOT, APP))!;
+      expect(ds.session.replyTargets?.[turnId]).toMatchObject({
+        automationUser: fixedUser,
+        automationIdentitySource: 'automatic_default',
+        automationIdentityTools: ['bytedcli'],
+      });
+    } finally {
+      gate.mockRestore();
+    }
   });
 
   it('posts nothing, anchors at rootMessageId, arms the exact forked turn, wraps the prompt', async () => {
@@ -2376,6 +2439,49 @@ describe('task-position restart recovery', () => {
 
     expect(sessionStoreCloseMock).toHaveBeenCalledWith('sess-restore-unmaterialized');
     expect(daemonActiveSessions.size).toBe(0);
+  });
+
+  it('keeps a delegated scheduled turn anonymous despite a configured bot default', async () => {
+    const c = BOT.config as any;
+    c.larkToolBinding = true;
+    c.triggerUserAuth = { enabled: true, tools: ['lark-cli', 'bytedcli'], fallback: 'none' };
+    c.automationIdentity = {
+      user: { larkAppId: APP, openId: 'ou_default', unionId: 'on_default' },
+      tools: ['lark-cli'],
+    };
+    const access = await import('../src/im/lark/event-dispatcher.js');
+    const gate = vi.spyOn(access, 'canOperate').mockReturnValue(true);
+    try {
+      const { authorizeDelegatedScheduleRun } = await import('../src/core/schedule-delegated-runtime.js');
+      const task = baseTask({ ownerOpenId: 'ou_controller', ownerUnionId: 'on_controller' });
+      const auth = await authorizeDelegatedScheduleRun(
+        task,
+        {
+          kind: 'delegated', state: 'active',
+          controlOpenId: 'ou_controller', controlUnionId: 'on_controller',
+          runScopes: [], task,
+        } as any,
+        {
+          runEnabled: true, hostRunScopes: [],
+          triggerUserAuth: { enabled: true, tools: ['lark-cli', 'bytedcli'] },
+          adminOpenIds: ['ou_controller'],
+          resolveTargetOpenId: async () => 'ou_controller',
+          listChatMemberOpenIds: async () => ['ou_controller'],
+        },
+      );
+
+      await executeScheduledTask(auth.task, new Map(), refreshCliVersion);
+
+      // The signed delegated grant is the only authority; a bot automation
+      // default must not manufacture a human trusted caller or frozen user.
+      expect(forkWorkerMock).toHaveBeenCalled();
+      expect(forkedPayload().trustedCaller).toBeUndefined();
+    } finally {
+      delete c.automationIdentity;
+      delete c.triggerUserAuth;
+      delete c.larkToolBinding;
+      gate.mockRestore();
+    }
   });
 });
 

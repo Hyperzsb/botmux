@@ -68,7 +68,10 @@ beforeAll(async () => {
   const dataDir = join(home, '.local', 'share', 'lark-cli');
   mkdirSync(dataDir, { recursive: true });
   mkdirSync(join(home, '.lark-cli'), { recursive: true });
-  writeFileSync(join(home, '.lark-cli', 'config.json'), JSON.stringify({ apps: [] }));
+  writeFileSync(join(home, '.lark-cli', 'config.json'), JSON.stringify({
+    apps: [{ appId: APP, brand: 'feishu', lang: 'zh', users: [] }],
+  }));
+  writeFileSync(join(home, '.botmux-personal-app'), 'v1\n');
   writeFileSync(join(dataDir, `${APP}_${OPEN}.enc`), ENC);
 
   handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
@@ -98,7 +101,7 @@ describe('authorization roster through the real daemon IPC', () => {
     const bin = join(dir, 'roster-bin');
     mkdirSync(bytedHome, { recursive: true });
     mkdirSync(bin);
-    writeFileSync(join(bin, 'bytedcli'), '#!/bin/sh\ncase "$1 $2" in\n"auth status") printf \'%s\\n\' \'{"status":"success","data":{"authenticated":true,"access_token":"provider-secret-must-not-leak"}}\';;\n"auth logout") exit 0;;\n*) exit 1;;\nesac\n', { mode: 0o755 });
+    writeFileSync(join(bin, 'bytedcli'), '#!/bin/sh\ncase " $* " in\n*" auth status "*) printf \'%s\\n\' \'{"status":"success","data":{"authenticated":true,"access_token":"provider-secret-must-not-leak"}}\';;\n*" auth logout "*) exit 0;;\n*) exit 1;;\nesac\n', { mode: 0o755 });
     recordPerson(APP, person, `on_roster${randomBytes(4).toString('hex')}`);
     const previousPath = process.env.PATH;
     process.env.PATH = bin;

@@ -779,7 +779,7 @@ describe('scheduled turn one-shot child creation', () => {
 
   it('requires identity isolation before committing the controller-bound child', async () => {
     const h = childHarness();
-    h.scope.getBot = () => ({ config: {} });
+    h.scope.getBot = () => ({ config: { triggerUserAuth: { enabled: true, tools: ['lark-cli'] } } });
     expect(await h.run()).toMatchObject({
       status: 403, value: { error: 'schedule_child_one_shot_identity_isolation_required' },
     });

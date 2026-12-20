@@ -579,7 +579,7 @@ console.log(
     : options.filesFrom
       ? `bun test TARGETED: ${runnable.length} file(s) from ${options.filesFrom} (of ${allRunnable.length} runnable; ${targetSelectionSkipped.length} requested entry/entries deferred or absent), ${executionDescription}, ${concurrency} at a time`
       : `bun test: ${runnable.length} files${options.shard ? ` (shard ${options.shard.index}/${options.shard.count} of ${allRunnable.length})` : ''}, ${executionDescription}, ${concurrency} at a time `
-        + `(${skipped.length} deferred to vitest — module-registry APIs)`,
+        + `(${skipped.length} explicitly skipped or deferred to vitest)`,
 );
 
 // Every child currently running, mapped to the scratch dir minted for it, so a

@@ -81,6 +81,7 @@ import {
   MAX_FEEDBACK_REASONS, MAX_FEEDBACK_REVIEWERS, MAX_NEW_FEEDBACK_REASON_LENGTH, ONCALL_FEEDBACK_PRESET_REASONS, type FeedbackDraft,
 } from './feedback-policy-editor.js';
 import { CodexProfilePicker } from './codex-profile-picker.js';
+import { AutomationUserPicker } from './automation-user-picker.js';
 import { afterNextPaint } from './deferred-task.js';
 import { BotMemoryPanel } from './bot-memory-panel.js';
 import { BotSectionRail, useSectionRail } from './bot-section-rail.js';
@@ -275,6 +276,10 @@ import {
   resolveStreamingCardFoldedLayout,
   type StreamingCardButtonId,
 } from '../../im/lark/streaming-card-buttons.js';
+import {
+  TRIGGER_USER_AUTH_TOOLS,
+  type TriggerUserAuthTool,
+} from '../../services/trigger-user-auth.js';
 
 /** The reasoning-effort selector, its option list and the save payload must all
  *  agree on which CLIs are configurable — they were three separate inline
@@ -2990,6 +2995,7 @@ export function BotDefaultsCard(props: {
             {!bot.apiOnly && bot.brand !== 'lark' ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('approval-compat')}><AutoAvoidApprovalSection bot={bot} patchBot={patchBot} /></section>
             ) : null}
+            <section className="bd-tile" id={botDefaultsSectionDomId('tool-identity')}><ToolIdentitySection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('grant')}><GrantSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('blocked-users')}><BlockedUsersEditor larkAppId={bot.larkAppId} tr={tr}
               onConfiguredChange={blockedUsersConfigured => patchBot(providerBotKey(bot), { blockedUsersConfigured })} /></section>
@@ -9026,7 +9032,7 @@ export function WorkingDirSection(props: {
       </div>}
       {props.capabilities?.autoStart !== false && !props.onOpenOncall && <div>
         <OwnerGroupFollowControls bot={bot} patchBot={props.patchBot} />
-        <AutoStartControls bot={bot} putCardPref={props.putCardPref} />
+        <AutoStartControls bot={bot} putCardPref={props.putCardPref} patchBot={props.patchBot} />
       </div>}
     </BotSettingSection>
   );
@@ -9378,7 +9384,7 @@ const OWNER_GROUP_FOLLOW_RESULT_KEYS: Record<OwnerGroupFollowMatchResult['reason
   excluded_chat_id: 'botDefaults.ownerGroupFollowTestExcludedId',
 };
 
-function OwnerGroupFollowTester(props: { config: OwnerGroupFollowConfig; invalidDraft?: string; defaultOncallEnabled: boolean; flat?: boolean }) {
+function OwnerGroupFollowTester(props: { config: OwnerGroupFollowConfig; invalidDraft?: string; defaultOncallEnabled: boolean; flat?: boolean; patchBot?: PatchBot }) {
   const tr = useT();
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -9407,7 +9413,7 @@ function OwnerGroupFollowTester(props: { config: OwnerGroupFollowConfig; invalid
   </details>;
 }
 
-export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patch: CardPrefPatch): Promise<JsonResponse>; flat?: boolean }) {
+export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patch: CardPrefPatch): Promise<JsonResponse>; flat?: boolean; patchBot?: PatchBot }) {
   const tr = useT();
   const { bot, putCardPref } = props;
   const [inviteOwner, setInviteOwner] = useState(bot.autoInviteOwnerOnGroupAdd !== false);
@@ -9422,6 +9428,9 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   const [seed, setSeed] = useState(bot.autoStartOnGroupJoinSeed || bot.autoStartOnGroupJoinSeedDefault || '');
   const [joinCmdOn, setJoinCmdOn] = useState(bot.groupJoinCommandEnabled === true);
   const [joinCmd, setJoinCmd] = useState(typeof bot.groupJoinCommand === 'string' ? bot.groupJoinCommand : '');
+  // Bot-level automatic-turn Run as default. Clearing it restores native
+  // group-entry execution unless a fixed bot user is explicitly configured.
+  const [automationUser, setAutomationUser] = useState(bot.automationIdentity?.user?.openId ?? '');
   const [status, setStatus] = useState<StatusMessage>(null);
   // 同一块里有两排按钮，状态提示跟着最后操作的那一排显示。
   const [statusKey, setStatusKey] = useState<string | null>(null);
@@ -9438,6 +9447,7 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
     setSeed(bot.autoStartOnGroupJoinSeed || bot.autoStartOnGroupJoinSeedDefault || '');
     setJoinCmdOn(bot.groupJoinCommandEnabled === true);
     setJoinCmd(typeof bot.groupJoinCommand === 'string' ? bot.groupJoinCommand : '');
+    setAutomationUser(bot.automationIdentity?.user?.openId ?? '');
   }, [
     bot.larkAppId,
     bot.autoInviteOwnerOnGroupAdd,
@@ -9451,6 +9461,7 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
     bot.autoStartExcludedChats,
     bot.groupJoinCommandEnabled,
     bot.groupJoinCommand,
+    bot.automationIdentity,
   ]);
 
   async function savePatch(patch: CardPrefPatch, key: string): Promise<void> {
@@ -9582,7 +9593,7 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
           {tr('botDefaults.autoStartJoinSeedReset')}
         </button>
       ) : null}
-      {statusKey === 'joinStatusCardBody' || statusKey === 'excluded' || statusKey?.startsWith('joincmd') || (props.flat && !['prompt', 'seed', 'seedreset'].includes(statusKey ?? '')) ? null : <StatusSpan status={status} attr={{ 'data-auto-start-status': '' }} />}
+      {statusKey === 'joinStatusCardBody' || statusKey === 'excluded' || statusKey === 'automationIdentity' || statusKey?.startsWith('joincmd') || (props.flat && !['prompt', 'seed', 'seedreset'].includes(statusKey ?? '')) ? null : <StatusSpan status={status} attr={{ 'data-auto-start-status': '' }} />}
     </div>
   </>;
   const command = <>
@@ -9616,9 +9627,26 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
       {statusKey?.startsWith('joincmd') ? <StatusSpan status={status} attr={{ 'data-group-join-command-status': '' }} /> : null}
     </div>
   </>;
+  const automationIdentity = <>
+    <div className="bd-row" data-field="automation-identity">
+      <AutomationUserPicker botId={bot.larkAppId} value={automationUser} onChange={setAutomationUser}
+        label={tr('botDefaults.autoStartIdentity')}
+        defaultLabel={bot.toolIdentity ? tr('botDefaults.autoStartFixedIdentity') : tr('botDefaults.autoStartHostIdentity')}
+        help={tr('botDefaults.automationIdentityHelp')} />
+      {bot.automationIdentityInvalid
+        ? <small role="alert">{tr('botDefaults.automationIdentityInvalid', { reason: bot.automationIdentityInvalid })}</small>
+        : null}
+    </div>
+    <div className="actions">
+      <button type="button" className="primary" data-action="save-automation-identity" disabled={busy === 'automationIdentity'} onClick={() => void saveAutomationIdentity()}>
+        {tr('botDefaults.save')}
+      </button>
+      {statusKey === 'automationIdentity' ? <StatusSpan status={status} /> : null}
+    </div>
+  </>;
   if (props.flat) return <div className="bd-subsection">
     <h3 className="bd-section-title" data-oc-section="reply">{tr('botDefaults.oncallV2AutoStartSection')}</h3>
-    {inviteAndJoin}{newTopic}
+    {inviteAndJoin}{newTopic}{automationIdentity}
     {['inviteOwner', 'join', 'joinStatusCard', 'topic'].includes(statusKey ?? '') && <StatusSpan status={status} />}
     <h3 className="bd-section-title" data-oc-section="greeting">{tr('oncallBoard.greeting')}</h3>
     {greeting}{promptActions}
@@ -9627,11 +9655,36 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
     <h3 className="bd-section-title" data-oc-section="exclusions">{tr('oncallBoard.exclusions')}</h3>
     {exclusions}
   </div>;
+  async function saveAutomationIdentity(): Promise<void> {
+    setStatusKey('automationIdentity');
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(bot.larkAppId)}/automation-identity`, {
+        automationUserOpenId: automationUser || null,
+      }),
+      strict: false,
+      setStatus,
+      setBusy: on => setBusy(on ? 'automationIdentity' : null),
+      saved: tr('botDefaults.automationIdentitySaved'),
+      onSaved: body => {
+        // Echo the daemon-normalized selection; it resolves the union id and
+        // tool scope server-side, so never trust the local open_id alone.
+        setAutomationUser(body?.automationIdentity?.user?.openId ?? '');
+        props.patchBot?.(bot.larkAppId, {
+          automationIdentity: body?.automationIdentity ?? null,
+          automationIdentityInvalid: null,
+        });
+      },
+      errorText: res => responseErrorText(res),
+    });
+  }
+
   return (
     <div className="bd-subsection">
       <h4 className="bd-subsection-title">{tr('botDefaults.sectionAutoStart')}</h4>
       <button type="button" data-action="toggle-auto-start-exclusions" aria-expanded={showExcluded} onClick={() => setShowExcluded(!showExcluded)}>{tr('botDefaults.autoStartExcludedChats')}</button>
-      {exclusions}{inviteAndJoin}{greeting}{newTopic}{promptActions}{command}
+{exclusions}{inviteAndJoin}
+      {automationIdentity}
+{greeting}{newTopic}{promptActions}{command}
     </div>
   );
 }
@@ -9660,6 +9713,7 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
   const policyTableId = useId();
   const { bot, patchBot } = props;
   const policy = bot.triggerUserAuth ?? null;
+  const tools = policy?.tools ?? ['lark-cli', 'bytedcli'];
   const enabled = policy?.enabled === true;
   const strict = bytecloudBrokerEnabled(policy ? { ...policy, tools: policy.tools ?? ['lark-cli', 'bytedcli'] } : undefined);
   const mode = !enabled ? 'machine' : strict ? 'mixed' : 'actor';
@@ -10232,6 +10286,9 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
           {capabilities.includes('bytecloud') && !strict ? (
             <p className="bd-section-note">{tr('botDefaults.triggerUserAuthBytedcliNote')}</p>
           ) : null}
+          {tools.includes('larkdev') ? (
+            <p className="bd-section-note">{tr('botDefaults.triggerUserAuthLarkdevNote')}</p>
+          ) : null}
           {typeof info?.authorizedCount === 'number' ? (
             <p className="bd-section-note" data-trigger-user-auth-authorized="">
               {tr('botDefaults.triggerUserAuthAuthorized', { count: String(info.authorizedCount) })}
@@ -10264,7 +10321,8 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
 export function LarkToolBindingSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   const tr = useT();
   const { bot, patchBot } = props;
-  const bound = bot.larkToolBinding !== false;
+  // 绑定为显式 opt-in：未配置显示未绑定（原生宿主行为），不再默认勾选。
+  const bound = bot.larkToolBinding === true;
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<StatusMessage>(null);
 
@@ -10522,6 +10580,114 @@ function CodexAuthSection(props: { supportsConfigInfo?:boolean; bot: BotDefaults
         <StatusSpan status={authStatus} attr={{ 'data-codex-auth-sync-status': '' }} />
       </div>
       {props.supportsConfigInfo!==false?<CodexIsolatedConfigInfo bot={bot}/>:null}
+    </section>
+  );
+}
+
+function normalizedToolIdentityTools(bot: BotDefaultsRow): TriggerUserAuthTool[] {
+  const configured = bot.toolIdentity?.tools?.filter((tool): tool is TriggerUserAuthTool =>
+    (TRIGGER_USER_AUTH_TOOLS as readonly string[]).includes(tool));
+  return configured?.length ? configured : ['lark-cli'];
+}
+
+function normalizedToolIdentityCredentialSource(bot: BotDefaultsRow): TriggerUserAuthCredentialSource {
+  const source = bot.toolIdentity?.credentialSource;
+  return source === 'local' || source === 'platform' ? source : 'auto';
+}
+
+export function ToolIdentitySection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
+  const tr = useT();
+  const { bot } = props;
+  // 固定执行用户：与自动默认同一套用户选择器；保存路径由 daemon 解析 union id。
+  const [toolUser, setToolUser] = useState(bot.toolIdentity?.user?.openId ?? '');
+  const [tools, setTools] = useState<TriggerUserAuthTool[]>(normalizedToolIdentityTools(bot));
+  const [credentialSource, setCredentialSource] = useState<TriggerUserAuthCredentialSource>(
+    normalizedToolIdentityCredentialSource(bot),
+  );
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<StatusMessage>(null);
+
+  useEffect(() => {
+    setToolUser(bot.toolIdentity?.user?.openId ?? '');
+    setTools(normalizedToolIdentityTools(bot));
+    setCredentialSource(normalizedToolIdentityCredentialSource(bot));
+  }, [bot.larkAppId, bot.toolIdentity]);
+
+  function toggleTool(tool: TriggerUserAuthTool, checked: boolean): void {
+    setTools(current => checked
+      ? [...new Set([...current, tool])]
+      : current.filter(entry => entry !== tool));
+  }
+
+  async function save(): Promise<void> {
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(bot.larkAppId)}/tool-identity`, {
+        toolUserOpenId: toolUser || null,
+        toolTools: tools,
+        credentialSource,
+      }),
+      strict: false,
+      setStatus,
+      setBusy: on => setBusy(on),
+      saved: tr('botDefaults.toolIdentitySaved'),
+      onSaved: body => {
+        // Echo the daemon-normalized selection; it resolves the union id and
+        // tool scope server-side, so never trust the local open_id alone.
+        setToolUser(body?.toolIdentity?.user?.openId ?? '');
+        props.patchBot?.(bot.larkAppId, {
+          toolIdentity: body?.toolIdentity ?? null,
+          toolIdentityInvalid: null,
+        });
+      },
+      errorText: res => responseErrorText(res),
+    });
+  }
+
+  return (
+    <section className="bd-section">
+      <h3 className="bd-section-title">{tr('botDefaults.sectionToolIdentity')}</h3>
+      <div className="bd-row" data-field="tool-identity">
+        <AutomationUserPicker botId={bot.larkAppId} value={toolUser} onChange={setToolUser}
+          help={tr('botDefaults.toolIdentityHelp')} />
+        {bot.toolIdentityInvalid
+          ? <small role="alert">{tr('botDefaults.toolIdentityInvalid', { reason: bot.toolIdentityInvalid })}</small>
+          : null}
+      </div>
+      <div className="bd-row" data-field="tool-identity-tools">
+        <span>{tr('botDefaults.triggerUserAuthTools')}</span>
+        {TRIGGER_USER_AUTH_TOOLS.map(tool => (
+          <label key={tool} className="bd-inline-check">
+            <input
+              type="checkbox"
+              data-action={`tool-identity-tool-${tool}`}
+              checked={tools.includes(tool)}
+              disabled={busy}
+              onChange={event => toggleTool(tool, event.currentTarget.checked)}
+            />
+            <span>{tool}</span>
+          </label>
+        ))}
+      </div>
+      <div className="bd-row" data-field="tool-identity-source">
+        <span>{tr('botDefaults.triggerUserAuthSource')}</span>
+        <select
+          data-action="tool-identity-source"
+          value={credentialSource}
+          disabled={busy}
+          onChange={event => setCredentialSource(event.currentTarget.value as TriggerUserAuthCredentialSource)}
+        >
+          <option value="auto">{tr('botDefaults.triggerUserAuthSourceAuto')}</option>
+          <option value="platform">{tr('botDefaults.triggerUserAuthSourcePlatform')}</option>
+          <option value="local">{tr('botDefaults.triggerUserAuthSourceLocal')}</option>
+        </select>
+      </div>
+      <div className="actions">
+        <button type="button" className="primary" data-action="save-tool-identity"
+          disabled={busy || (!!toolUser && tools.length === 0)} onClick={() => void save()}>
+          {tr('botDefaults.save')}
+        </button>
+        <StatusSpan status={status} attr={{ 'data-tool-identity-status': '' }} />
+      </div>
     </section>
   );
 }

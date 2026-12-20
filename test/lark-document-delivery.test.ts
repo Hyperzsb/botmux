@@ -223,7 +223,8 @@ describe('delivery recovery after partial state writes', () => {
     expect(next).toMatchObject({ document: { document_id: 'doc_created' } });
     await expect(executeTrackedLarkDocument(update, context(), restarted, recovered, async () => ({}))).rejects.toThrow('write_outcome_unknown');
   });
-  it('returns known creation output after journal failure and uses only host receipt to recover', async () => {
+  // Root bypasses DAC chmod 0500, so the journal write-failure path is only observable as non-root.
+  it.skipIf(process.getuid?.() === 0)('returns known creation output after journal failure and uses only host receipt to recover', async () => {
     // Real timers: the fake-timer + single-microtask drain in the bun shim leaves
     // the post-create journal chain unsettled, while the scenario needs no clock
     // control. The short delay only keeps execute genuinely asynchronous.
@@ -243,7 +244,8 @@ describe('delivery recovery after partial state writes', () => {
     const retry = await deliverLarkDocument(input, context(), restarted, t.deps);
     expect(retry).toMatchObject({ data: { document: { document_id: 'doc_persist_failed' } }, document_delivery: { status: 'verified' } });
     expect(creates).toBe(1);
-  });  it('does not recreate after a new daemon process loses an unpersisted host receipt', async () => {
+  });
+  it.skipIf(process.getuid?.() === 0)('does not recreate after a new daemon process loses an unpersisted host receipt', async () => {
     const t = setup();
     t.deps.execute = async () => { chmodSync(t.store.root, 0o500); return { data: { document: { document_id: 'doc_unpersisted' } } }; };
     let result: any;

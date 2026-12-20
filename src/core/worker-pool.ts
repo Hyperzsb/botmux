@@ -119,6 +119,8 @@ import { enqueueTurnTerminal } from '../services/turn-completion-events.js';
 import { canTalk, evaluateTalk } from '../im/lark/event-dispatcher.js';
 import { cancelDeploymentContinuation, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
+import { larkToolBindingEnabled } from '../services/trigger-user-auth.js';
+import { wrapperIdentityTools } from '../services/tool-identity-config.js';
 import { CliProgressNotifier, cliProgressNoticeCard } from '../services/cli-progress-notice.js';
 import { executionDisplayTurnId, sessionExecutionActivity, sessionExecutionSource } from './session-execution-activity.js';
 import { streamCardExecutionLabel } from './stream-card-activity.js';
@@ -1839,6 +1841,7 @@ import {
 import { admitScheduledInput } from './scheduled-input-admission.js';
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from './scheduled-send.js';
 import { findScheduleRunTrigger } from '../services/schedule-run-log-store.js';
+import { automationTrustedCaller } from '../services/automation-identity.js';
 import { inheritActiveTurnFinalSuppression, isTriggerFinalSuppressed } from './trigger-final-suppression.js';
 import { writeDeferredTopicBinding } from './deferred-topic-binding.js';
 import {
@@ -1861,6 +1864,10 @@ import {
   clearActiveIdentityTurns,
   releaseActiveIdentityTurn,
 } from './active-identity-turns.js';
+import {
+  untrackBytedcliIdentityRenewal,
+  untrackSessionBytedcliIdentityRenewals,
+} from './bytedcli-identity-renewal.js';
 import { clearAllSessionIdentities, collectProvenIdentityContents } from './cli-identity.js';
 import {
   identityBindingAllowsProven,
@@ -4813,9 +4820,10 @@ function isOrdinaryRecoveryTurnId(turnId: string | undefined): turnId is string 
 function scheduledContinuationTrustedCaller(
   ds: DaemonSession,
   taskId: string,
+  turnId?: string,
 ): TrustedCaller | undefined {
   const task = callbacks?.loadScheduledTaskForIdentity?.(ds.larkAppId, taskId);
-  return task ? trustedCallerForScheduledTask(task, ds.larkAppId) : undefined;
+  return task ? trustedCallerForScheduledTask(task, ds.larkAppId, turnId ? ds.session.replyTargets?.[turnId]?.automationUser : undefined) : undefined;
 }
 
 /** External-authorization waits can outlive the original terminal and its
@@ -5677,10 +5685,10 @@ export function ensureOrdinaryTurnRecoveryAttached(
     mintContinuationTurnId: logicalTurnId => mintScheduledContinuationTurnId(logicalTurnId),
     prepare: dispatch => {
       const cli = sessionCliId(ds, botCfg);
-      const scheduled = parseScheduledTurnId(dispatch.logicalTurnId);
-      const binding = !scheduled && cli === 'codex' ? listenerContinuation(ds, dispatch.logicalTurnId) : undefined;
+      const scheduledTaskId = parseScheduledTurnId(dispatch.logicalTurnId);
+      const binding = !scheduledTaskId && cli === 'codex' ? listenerContinuation(ds, dispatch.logicalTurnId) : undefined;
       if (binding === false) throw new Error('listener_recovery_unverified');
-      if (binding || (!scheduled && isCodexAppCliId(cli))) {
+      if (binding || (!scheduledTaskId && isCodexAppCliId(cli))) {
         if (binding) {
           rememberMessageListenerExecution(ds.session, retargetMessageListenerExecution(dispatch.turnId, binding.execution));
         } else if (!codexAppRecoveryCaller(ds.session, ds.larkAppId, dispatch.logicalTurnId)) {
@@ -5746,8 +5754,28 @@ export function ensureOrdinaryTurnRecoveryAttached(
         }
         return callbacks?.prepareRawInputTurn?.(ds, dispatch.turnId);
       }
-      return scheduled
-        ? callbacks?.prepareRawInputTurn?.(ds, dispatch.turnId) : undefined;
+      const prior = ds.session.replyTargets?.[dispatch.logicalTurnId];
+      const frozenAutomatic = !!scheduledTaskId
+        || prior?.automationUser !== undefined
+        || prior?.toolIdentityDecision !== undefined;
+      if (!frozenAutomatic) return;
+      if (prior) {
+        ds.session.replyTargets ??= {};
+        ds.session.replyTargets[dispatch.turnId] = { ...ds.session.replyTargets[dispatch.turnId],
+          ...(prior.automationUser !== undefined
+            ? { automationUser: prior.automationUser } : {}),
+          // The versioned decision is part of the frozen identity: a recovery
+          // re-dispatch replays the SAME admitted decision, not a re-derivation.
+          ...(prior?.toolIdentityDecision !== undefined
+            ? { toolIdentityDecision: prior.toolIdentityDecision } : {}),
+          ...(prior?.automationIdentitySource !== undefined
+            ? { automationIdentitySource: prior.automationIdentitySource } : {}),
+          ...(prior?.automationIdentityTools !== undefined
+            ? { automationIdentityTools: prior.automationIdentityTools } : {}),
+          updatedAt: new Date().toISOString() };
+        sessionStore.updateSession(ds.session);
+      }
+      return callbacks?.prepareRawInputTurn?.(ds, dispatch.turnId);
     },
     enqueue: (dispatch: OrdinaryTurnRecoveryDispatch) => {
       const prepared = ds.preparingInteractiveTurn?.turnId === dispatch.turnId
@@ -5760,8 +5788,8 @@ export function ensureOrdinaryTurnRecoveryAttached(
       // A scheduled logical turn continues as the same scheduled turn: same
       // task prefix on the id (minted above), the task creator as trustedCaller,
       // and the fire's silent flag carried over so a silent task's continuation
-      // stays silent. Ordinary IM turns take none of this and keep their
-      // inherited reply context alone.
+      // stays silent. Other automatic turns keep their frozen execution user;
+      // ordinary IM turns take neither automatic authority nor scheduled metadata.
       const scheduledTaskId = parseScheduledTurnId(dispatch.logicalTurnId);
       const appRecovery = isCodexAppCliId(sessionCliId(ds, botCfg));
       const binding = !scheduledTaskId && sessionCliId(ds, botCfg) === 'codex'
@@ -5778,10 +5806,12 @@ export function ensureOrdinaryTurnRecoveryAttached(
         if (!binding || current?.status !== 'dispatching' || current.currentTurnId !== dispatch.turnId
           || !codexRecoverableErrorCodes(codexTurnSwitches(ds)).includes(current.lastErrorCode ?? '')) return refuse();
       }
+      const prior = ds.session.replyTargets?.[dispatch.logicalTurnId];
       const trustedCaller = scheduledTaskId
-        ? scheduledContinuationTrustedCaller(ds, scheduledTaskId)
+        ? scheduledContinuationTrustedCaller(ds, scheduledTaskId, dispatch.turnId)
         : appRecovery ? codexAppRecoveryCaller(ds.session, ds.larkAppId, dispatch.logicalTurnId)
-          : prepared?.caller ?? binding?.caller;
+          : prepared?.caller ?? binding?.caller
+            ?? (prior?.automationUser ? automationTrustedCaller(prior.automationUser) : undefined);
       if (appRecovery && !trustedCaller) return refuse();
       // Silence comes from the frozen per-turn attribute in the persisted
       // state, not from the runtime registry (which a daemon restart empties).
@@ -6180,8 +6210,10 @@ export function ensureReadonlyTaskContinuationAttached(
     canEnqueue: () => {
       const workerGeneration = ds.workerGeneration;
       const proof = ds.taskContinuationRpcProof;
+      const controller = controllerForSession(ds);
       return readonlyTaskContinuationEligible(ds)
         && ordinaryTurnRecoveryStillOwnsSession(ds)
+        && (!controller || controller.acceptsUserInput())
         && !!ds.worker
         && !ds.worker.killed
         && ds.worker.connected !== false
@@ -6195,6 +6227,8 @@ export function ensureReadonlyTaskContinuationAttached(
       if (!readonlyTaskContinuationEligible(ds) || !ordinaryTurnRecoveryStillOwnsSession(ds)) {
         return false;
       }
+      const controller = controllerForSession(ds);
+      if (controller && !controller.acceptsUserInput()) return false;
       const workerGeneration = ds.workerGeneration;
       const proof = ds.taskContinuationRpcProof;
       if (!ds.worker || ds.worker.killed || ds.worker.connected === false
@@ -6215,11 +6249,15 @@ export function ensureReadonlyTaskContinuationAttached(
           && current.trustedController.requestLarkAppId !== ds.larkAppId)) return false;
       try {
         const parkedQoderSeq = ds.crashDiagnosticParked ? stageParkedQoderLaunchIntent(ds) : undefined;
+        const execution = controller && dispatch.turnId
+          ? controller.admitInput(dispatch.turnId, dispatch.dispatchAttempt)
+          : undefined;
         ds.worker.send({
           type: 'message',
           content: dispatch.prompt,
           turnId: dispatch.turnId,
           dispatchAttempt: dispatch.dispatchAttempt,
+          ...(execution ? { sessionCommand: { version: 2 as const, execution } } : {}),
           ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestLaunchCommandsForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
           ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
           ...(ds.crashDiagnosticParked ? latestQoderLaunchPatchForRespawn(ds) : {}),
@@ -10340,7 +10378,8 @@ export function turnStartingCardStatus(ds: DaemonSession, effectiveCliId: CliId)
   if (ds.usageLimit) return 'limited';
   if (effectiveCliId === 'grok' && workerHasInitialized(ds)) return 'working';
   if (workerHasProvenLiveWorking(ds)) return 'working';
-  if (isCodexAppCliId(effectiveCliId) && !ds.worker && workerHasInitialized(ds) && ds.lastScreenStatus === 'working') return 'working';
+  if ((isCodexAppCliId(effectiveCliId) || effectiveCliId === 'traex')
+    && !ds.worker && workerHasInitialized(ds) && ds.lastScreenStatus === 'working') return 'working';
   return 'starting';
 }
 
@@ -13209,7 +13248,8 @@ function latestCodexRpcInputForRespawn(ds: DaemonSession): boolean | undefined {
 
 /**
  * Live-worker /restart 或崩溃恢复携带的最新 larkToolBinding 开关。
- * 三分态返回：true = 开启/默认（未配置视为开启）；null = 明确关闭；undefined = 异常保持快照不动。
+ * 三分态返回：true = 显式开启；null = 未配置或显式关闭（新契约下两者都表示
+ * 不安装应用绑定，respawn 必须清除旧绑定而不是沿用快照）；undefined = 异常保持快照不动。
  */
 /** 与应用绑定一起随每次 CLI respawn 更新，查不到时保留旧快照。 */
 export function latestTriggerUserAuthForRespawn(ds: DaemonSession): import('../services/trigger-user-auth.js').TriggerUserAuthConfig | null | undefined {
@@ -13521,8 +13561,7 @@ export function adoptParkedQoderLaunchPatch(ds: DaemonSession, identity?: number
 
 export function latestLarkToolBindingForRespawn(ds: DaemonSession): boolean | null | undefined {
   try {
-    const binding = getBot(ds.larkAppId).config.larkToolBinding;
-    return binding === false ? null : true;
+    return larkToolBindingEnabled(getBot(ds.larkAppId).config) ? true : null;
   } catch {
     return undefined;
   }
@@ -20206,6 +20245,10 @@ async function closeSessionBody(
   // Trigger-user credentials die with the session. These files hold a live user
   // token, so a closed session must not leave one on disk for a future session
   // (or an operator inspecting the data dir) to pick up.
+  // Retire in-memory renewals first: filesystem cleanup is best-effort and a
+  // failure in its first step must not leave a closed session on the timer.
+  try { untrackSessionBytedcliIdentityRenewals(config.session.dataDir, sessionId); }
+  catch { /* best-effort; absence is the desired state */ }
   try {
     clearAllSessionIdentities(config.session.dataDir, sessionId);
     clearActiveIdentityTurns(config.session.dataDir, sessionId);
@@ -21393,13 +21436,19 @@ function sendOrdinaryImDeliveryTracked(
     ? { ...message, sessionCommand: { ...message.sessionCommand, version: 2 as const,
       execution: controller.admitInput(turnId, message.dispatchAttempt) } }
     : message;
+  // Tracked delivery bypasses sendWorkerSessionInput, which is where ordinary
+  // IPC stamps the human caller. Stamp it here too so the worker can publish
+  // the turn's caller alongside the live-turn marker.
+  const annotated: Extract<DaemonToWorker, { type: 'message' | 'init' }> = scoped.type === 'message'
+    ? withTurnCaller(ds, scoped) as Extract<DaemonToWorker, { type: 'message' | 'init' }>
+    : scoped;
   const record: OrdinaryImDelivery = {
     ...(onInputReceived ? { onInputReceived } : {}),
     key,
     ds,
     worker,
     workerGeneration: workerGeneration!,
-    message: scoped,
+    message: annotated,
     turnId,
     attempt: 0,
     received: false,
@@ -21876,9 +21925,25 @@ export function sendWorkerSessionInput(
   }
   const controller = controllerForSession(ds);
   if (controller && !controller.acceptsUserInput()) return false;
-  const scoped = controller && (message.type === 'message' || message.type === 'raw_input') && message.turnId
-    ? { ...message, sessionCommand: { version: 2 as const, execution: controller.admitInput(message.turnId, 'dispatchAttempt' in message ? message.dispatchAttempt : undefined) } }
-    : message;
+  let scoped: TransferBufferedInput = message;
+  if (controller) {
+    if (message.type === 'message' && message.turnId) {
+      scoped = {
+        ...message,
+        sessionCommand: { version: 2 as const, execution: controller.admitInput(message.turnId, message.dispatchAttempt) },
+      };
+    } else if (message.type === 'raw_input') {
+      // Admit raw_input turns in the contract store, but leave sessionCommand
+      // to sessionController.command() at send time so it always carries the
+      // live runtime target required by admitSessionCommand('raw_input') even
+      // across a routing-transfer buffer replay.
+      if (message.turnId) controller.admitInput(message.turnId);
+      if (message.followUpTurnId) {
+        const followUpExecution = controller.admitInput(message.followUpTurnId);
+        scoped = { ...message, followUpExecution };
+      }
+    }
+  }
   const annotated = withTurnCaller(ds, scoped);
   if (!assistantTransferInputDeliveryAllowed(ds, annotated, 'worker session input')) return false;
   const noteAcceptedNonSilentDirectInput = (): void => {
@@ -25388,7 +25453,7 @@ function rememberScheduledTurnCaller(
   const taskId = parseScheduledTurnId(turnId);
   if (!taskId || caller.taskId !== taskId) return;
   const task = callbacks?.loadScheduledTaskForIdentity?.(ds.larkAppId, taskId);
-  const expected = task ? trustedCallerForScheduledTask(task, ds.larkAppId) : undefined;
+  const expected = task ? trustedCallerForScheduledTask(task, ds.larkAppId, ds.session.replyTargets?.[turnId]?.automationUser) : undefined;
   if (!expected
     || expected.requestLarkAppId !== ds.larkAppId
     || expected.requestUserOpenId !== caller.requestUserOpenId
@@ -25409,6 +25474,12 @@ export function forgetScheduledTurnCaller(ds: DaemonSession, turnId: string | un
 }
 
 /** Reuse the daemon's normal per-turn credential publication, including scheduled authority checks. */
+/** Publish credentials before admitting a host-selected external turn. */
+export async function prepareExternalTurnIdentity(ds: DaemonSession, turnId: string): Promise<void> {
+  if (!callbacks?.prepareRawInputTurn) throw new Error('external_identity_preparation_unavailable');
+  await callbacks.prepareRawInputTurn(ds, turnId);
+}
+
 export async function prepareFailedTurnRecoveryIdentity(ds: DaemonSession, turnId: string): Promise<void> {
   if (!callbacks?.prepareRawInputTurn) throw new Error('recovery_identity_preparation_unavailable');
   await callbacks.prepareRawInputTurn(ds, turnId);
@@ -27379,8 +27450,9 @@ export function promoteQueuedActivationTail(
   if (ds.session.queuedActivationPending) {
     return !cancelledTurnIds.has(ds.session.queuedActivationTurnId ?? '');
   }
+  const controller = opts.send !== false ? controllerForSession(ds) : undefined;
   if (opts.send !== false
-    && (!ds.worker || ds.worker.killed)) return false;
+    && (!ds.worker || ds.worker.killed || (controller && !controller.acceptsUserInput()))) return false;
   const ordered = [...(ds.session.queuedActivationTail ?? [])]
     .filter(entry => !cancelledTurnIds.has(entry.turnId))
     .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
@@ -27596,9 +27668,9 @@ export function promoteQueuedActivationTail(
       ...(exactInput.trustedController ? { trustedController: exactInput.trustedController } : {}),
       // Take the caller from the FROZEN promote record, not a live replyTargets
       // lookup: a tail that sat in the queue past the replyTargets eviction
-      // window would find nothing and publish an empty caller, and the wrapper
-      // reads an empty caller as "not the same person" — a legitimate
-      // same-principal continuation would be refused.
+      // window would find nothing and lose principal audit/revocation data.
+      // Wrapper authorization is exact-identity-turn and never relaxed by
+      // this caller label.
       ...(exactInput.trustedCaller?.requestUserOpenId
         ? { turnCallerOpenId: exactInput.trustedCaller.requestUserOpenId }
         : {}),
@@ -31156,10 +31228,15 @@ function forkWorkerPrepared(
     cliInstanceBinding: effectiveInstanceBinding,
     // Trigger-user CLI auth: the worker needs the policy to know which tools to
     // wrap at spawn. Absent → the worker installs nothing and PATH is untouched.
+    // `identityTools` is the merged wrapper TRANSPORT scope (per-turn tools plus
+    // the fixed bot user's tools, plan §12.1): a fixed personal account stays
+    // enforceable without globally enabling sender mode. WHO executes a tool
+    // remains a daemon-side per-turn policy decision.
     ...(botCfg.triggerUserAuth ? { triggerUserAuth: botCfg.triggerUserAuth } : {}),
     ...(bytedcliContainment ? { bytedcliContainment } : {}),
     ...(ds.session.substituteReadOnly ? { substituteReadOnly: structuredClone(ds.session.substituteReadOnly) } : {}),
-    larkToolBinding: botCfg.larkToolBinding !== false,
+    ...(wrapperIdentityTools(botCfg).length ? { identityTools: wrapperIdentityTools(botCfg) } : {}),
+    larkToolBinding: larkToolBindingEnabled(botCfg),
     // Startup commands run on every fresh spawn (incl. resume) so session-only
     // settings like `/effort ultracode` are re-established. Adopt sessions are
     // observed, not driven — forkAdoptWorker intentionally omits this.
@@ -42956,9 +43033,11 @@ function setupWorkerHandlers(
         // (envelope=B executes as A); release that retained anchor here too —
         // GC re-pins it if any still-live origin references the same id.
         releaseActiveIdentityTurn(config.session.dataDir, msg.sessionId, msg.turnId);
+        untrackBytedcliIdentityRenewal(config.session.dataDir, msg.sessionId, msg.turnId);
         const terminalIdentityTurn = ds.managedTurnOrigin?.identityTurnId;
         if (terminalIdentityTurn && terminalIdentityTurn !== msg.turnId) {
           releaseActiveIdentityTurn(config.session.dataDir, msg.sessionId, terminalIdentityTurn);
+          untrackBytedcliIdentityRenewal(config.session.dataDir, msg.sessionId, terminalIdentityTurn);
         }
         collectSessionTurnGarbage(ds);
         const releasedTurnSource = hostedTurnProvenance.releaseTurn(ds.larkAppId, msg.sessionId, msg.turnId, msg.dispatchAttempt);
@@ -43960,12 +44039,32 @@ function setupWorkerHandlers(
         await handleWorkerMessage(pending);
       }
     };
+    if (msg.type === 'runtime_binding_probe') {
+      const admitted = sessionController.ingest(msg as unknown as import('./session-controller.js').ControlledWorkerMessage, contractWorker);
+      const mayStart = (): boolean => {
+        const state = sessionController.store.read(sessionController.ref);
+        const runtime = sessionController.store.runtime(sessionController.ref);
+        const binding = metadata?.bindingId
+          ? sessionController.store.binding(sessionController.ref, metadata.bindingId) : undefined;
+        return admitted.kind === 'current' && ds.worker === worker && !!state && !!runtime
+          && sameWorker(state.worker, contractWorker) && state.lifecycle === 'active' && !state.activeOperationId
+          && !!binding && sessionController.store.bindingProducer(sessionController.ref, metadata!.bindingId!, contractWorker)
+          && sameRuntime(binding.ref, state.activeRuntime) && sameRuntime(admitted.context.scope.runtime, runtime.ref)
+          && ['starting', 'ready'].includes(runtime.phase)
+          && !sessionController.store.hasPendingRuntimeReplacement(sessionController.ref, runtime.ref);
+      };
+      let allowed = mayStart();
+      if (allowed) { await sessionController.flushPrimary(); allowed = mayStart(); }
+      if (ds.worker === worker) worker.send({ type: 'runtime_binding_probe_result', probeId: msg.probeId, mayStart: allowed } as DaemonToWorker);
+      return;
+    }
     if (msg.type === 'runtime_binding_started' || msg.type === 'runtime_binding' || msg.type === 'runtime_binding_aborted') {
       if (!sessionController.admitsRegistration(msg.type, msg.bindingId, metadata, contractWorker) || ds.worker !== worker) return;
       let observationProofRefused = false;
       try {
         if (msg.type === 'runtime_binding_started') {
-          sessionController.reserveBinding(msg.bindingId, contractWorker, msg.continuation);
+          sessionController.reserveBinding(msg.bindingId, contractWorker, msg.continuation, msg.refinesBindingId,
+            msg.physicalLineageId, msg.refinementProof);
           await sessionController.flushPrimary();
           const state = sessionController.store.read(sessionController.ref)!;
           if (ds.worker !== worker || !sameWorker(state.worker, contractWorker)) return;
@@ -43988,8 +44087,32 @@ function setupWorkerHandlers(
           // A refused reservation (e.g. a TraeX continuation the contract could
           // not plan) rolled back without creating a binding. Nothing remains to
           // abandon, but the surviving worker re-reports until it is confirmed.
-          const reserved = !!sessionController.store.binding(sessionController.ref, msg.bindingId);
-          if (reserved && !sessionController.abandonBinding(msg.bindingId, contractWorker, metadata!.eventId)) return;
+          const registered = sessionController.store.binding(sessionController.ref, msg.bindingId);
+          if (registered?.identity
+            && sessionController.store.bindingProducer(sessionController.ref, msg.bindingId, contractWorker)) {
+            // The worker may have crossed its operation fence after bindRuntime
+            // committed but before the assignment receipt arrived. It cannot
+            // abort a proven runtime; replay the durable assignment so its
+            // abort reporter stops and a successor can converge idempotently.
+            await sessionController.flushPrimary();
+            if (ds.worker !== worker || !sameWorker(sessionController.store.read(sessionController.ref)!.worker, contractWorker)) return;
+            worker.send({ type: 'runtime_contract_assigned', bindingId: msg.bindingId,
+              runtime: registered.ref, mayExecute: ['starting', 'ready'].includes(registered.phase),
+              executions: sessionController.store.executions(sessionController.ref).filter(execution => execution.runtime?.runtimeId === registered.ref.runtimeId).map(execution => execution.ref),
+              admissionStates: sessionController.store.executions(sessionController.ref).map(({ ref, runtime, phase }) => ({ ref, runtime, phase })) } as DaemonToWorker);
+            return;
+          }
+          let acknowledgeAbort = !registered;
+          if (registered?.phase === 'starting') {
+            acknowledgeAbort = sessionController.abandonBinding(msg.bindingId, contractWorker, metadata!.eventId);
+          } else if (registered?.phase === 'stopped' && !registered.identity
+            && sessionController.store.bindingProducer(sessionController.ref, msg.bindingId, contractWorker)) {
+            acknowledgeAbort = true;
+          }
+          if (!acknowledgeAbort) return;
+          // The ACK is a durable no-reservation proof. Replays after a lost ACK
+          // must cross the primary flush again, including the half-written case
+          // where the local row is already stopped.
           await sessionController.flushPrimary();
           if (ds.worker !== worker || !sameWorker(sessionController.store.read(sessionController.ref)!.worker, contractWorker)) return;
           worker.send({ type: 'runtime_binding_aborted_ack', bindingId: msg.bindingId });
@@ -44127,10 +44250,20 @@ function setupWorkerHandlers(
         // to that runtime's binding.
         if (msg.type === 'runtime_binding') {
           try {
-            if (sessionController.store.binding(sessionController.ref, msg.bindingId)?.phase === 'starting'
+            const registered = sessionController.store.binding(sessionController.ref, msg.bindingId);
+            let resendRefusal = registered?.phase === 'stopped' && registered.reason === 'runtime_binding_refused';
+            if (registered?.phase === 'starting'
               && sessionController.abandonBinding(msg.bindingId, contractWorker, metadata!.eventId, 'runtime_binding_refused')) {
+              resendRefusal = true;
+            }
+            if (resendRefusal) {
+              // A stopped local row is not yet an acknowledgement: the primary
+              // snapshot may still be starting after a half-completed write.
+              // Every original or replayed refusal crosses the same durable
+              // flush before the worker is allowed to stop retrying.
               await sessionController.flushPrimary();
-              if (ds.worker === worker && sameWorker(sessionController.store.read(sessionController.ref)!.worker, contractWorker)) {
+              if (ds.worker === worker
+                && sameWorker(sessionController.store.read(sessionController.ref)!.worker, contractWorker)) {
                 worker.send({ type: 'runtime_binding_refused', bindingId: msg.bindingId } as DaemonToWorker);
                 await replayDeferredPhysicalExits();
               }
@@ -48499,7 +48632,9 @@ function forkAdoptWorkerUnmetered(
     ownerOpenId: ds.ownerOpenId,
     webPort: ds.session.webPort,
     larkAppId: botCfg.larkAppId,
-    larkToolBinding: botCfg.larkToolBinding !== false,
+    ...(botCfg.triggerUserAuth ? { triggerUserAuth: botCfg.triggerUserAuth } : {}),
+    ...(wrapperIdentityTools(botCfg).length ? { identityTools: wrapperIdentityTools(botCfg) } : {}),
+    larkToolBinding: larkToolBindingEnabled(botCfg),
     // Freeze on the session transport capability: a no-transport session
     // (apiOnly bot OR HTTP virtual chat) must not even RECEIVE the real secret —
     // withholding it removes the capability rather than gating a tamperable flag

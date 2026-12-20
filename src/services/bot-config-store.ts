@@ -40,6 +40,8 @@ import { backendSandboxCompatibilityError } from '../adapters/backend/session-ba
 import type { BackendType } from '../adapters/backend/types.js';
 import { resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { isSessionGroup } from './session-groups-store.js';
+import { parseAutomationIdentityConfig, isInvalidAutomationIdentity } from './automation-identity-config.js';
+import { parseToolIdentityConfig, isInvalidToolIdentity, serializeToolIdentityConfig } from './tool-identity-config.js';
 import type { BotConfig } from '../bot-registry.js';
 import { getBot, getOwnerOpenId, loadBotConfigsCached, readBotSkillPolicy, refreshBotOpenApiTransport } from '../bot-registry.js';
 import { MAX_TURN_INACTIVITY_TIMEOUT_MS } from './turn-inactivity-watchdog.js';
@@ -309,13 +311,15 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'codexAuthSync', configKey: 'codexAuthSync', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['shared', 'isolated'], hint: 'Codex 鉴权策略：shared=保持旧行为（非沙箱直接使用全局 ~/.codex；沙箱冷启动同步全局 auth 到 per-bot CODEX_HOME）｜isolated=无论是否启用沙箱都使用 per-bot CODEX_HOME，绝不复制全局凭证，需在该目录单独执行 codex login --with-api-key' },
   { key: 'credentialsSourceDir', configKey: 'credentialsSourceDir', kind: 'dir', effect: 'next-session', clearable: true, hint: 'CLI 凭证来源目录（如 ~/accounts/acct-b，内按 CLI 分子目录：claude/.credentials.json）：bot 每次冷启动从这里复制凭证，而不是用本机共享登录；来源不可用即拒绝启动、绝不回退共享登录；目前仅支持 claude-code；未开沙箱的 bot 会因此改用 per-bot 数据目录（旧会话转写/记忆不迁移，全局 settings 只继承 env，CLAUDE.md/skills/plugins 等不带过去），无法重定向数据目录（wrapperCli / adapter 不支持 / 缺 SESSION_DATA_DIR）则拒绝启动；token 刷新由外部负责；unset 回共享登录' },
   { key: 'codexInstancePool', configKey: 'codexInstancePool', kind: 'json', effect: 'next-session', clearable: true, hint: '会话级 Codex 实例：显式 defaultInstanceId 与 instances[{id,codexHome,weight}]，weight默认1；scope=ordinary-feishu，strategy=random。仅新会话分配，已有会话保持绑定。使用 botmux codex-instances check 检查本机目录。' },
-  { key: 'triggerUserAuth', configKey: 'triggerUserAuth', kind: 'json', effect: 'next-session', clearable: true, hint: '可选 bytecloudExecution：trigger-user（省略时的原模式）或 read-machine-write-actor（只在 enabled 且选中 ByteCloud 时启用）。新模式已审计读取用机器 profile，写入只用已核验执行人的个人授权；要求 Linux 受管 PTY/Tmux、新建冷启动、白名单文件/PID 隔离及受支持模型认证，不支持宿主 MCP、BOTMUX_AS、独立 Codebase/Bits 或 git 凭据导出。结束旧会话后新建，回退也先结束严格会话。机器 profile 在宿主 config.json 的 bytedcliBroker.machineProfile 配置，修改需新 daemon 代次。下述凭据导出与自动授权说明仅适用于原模式。按触发人身份调用 CLI（默认关闭）：开启后，勾选的能力用「发这条消息的人」自己的授权，而不是本机登录态。JSON 形如 {"enabled":true,"capabilities":["lark-user","bytecloud","meego"]}：lark-user=飞书用户身份（lark-cli --as user），bytecloud=ByteCloud（bytedcli、codebase、git push、bitscli / bits-cli，同一个开关），meego=Meego（仅 bytedcli meego，独立的 meegle 命令不受管）；bytecloud / meego 未列出时对应命令保持原生，直接用本机登录态；非法取值会被拒绝保存。省略 capabilities 时按 tools 推导（lark-cli→lark-user，bytedcli→bytecloud+meego；tools 也省略=全部）。未授权时命令一律拒绝（拒绝消息里会附授权入口，授权一次后重试即可），不会用 bot 或任何人的身份代跑；旧配置里的 fallback 字段会被忽略。可选 credentialSource：可统一设置 auto、platform 或 local，也可写 {"lark-user":"local","bytecloud":"platform"} 分别设置；对象中未指定的能力继承 default，省略 default 时用 auto。auto：未绑定平台时使用本机个人授权；绑定后使用平台，受管飞书应用优先使用已有的本应用授权。platform：只用平台，未绑定或不可达一律拒绝。local：使用本机个人授权。Meego 始终使用本机个人授权。非法取值会被拒绝保存。可选 delegateOnMention（默认 true）：本 bot 在真人直接发起的一轮里用 botmux send --mention 交接给同机 bot 时，对方以这位发起人的身份调用工具；设为 false 关闭。可选 allowSpeakerSwitch（默认 false）：设为 true 后，多人话题里可在某一条命令前加 BOTMUX_AS=<open_id> 让这一条命令用本轮另一位发言人的账号。可选 gitHost（如 code.example.com）让该代码平台的 git 推送也按当轮身份鉴权，并把 SSH 远端改写成 HTTPS；可选 gitTokenExchangeUrl（https）作为 bytedcli 取不到 JWT 时的兜底换取端点。可选 gitCommitIdentity（默认 false，仅 Linux 生效）：设为 true 后，会话 PATH 中的 git 包装器在 commit、commit-tree、merge、cherry-pick、revert、rebase、am、pull 时按本轮已核验触发人的邮箱署名，核验失败以退出码 77 拒绝（含快进 pull）；重放提交保留原作者，显式 -c/--author 身份仍生效，环境里的 GIT_AUTHOR_*/GIT_COMMITTER_* 身份变量会被清理，绝对路径 git 与别名不在覆盖范围；受管命令不支持 BOTMUX_AS，oncall 禁网或 slirp 隔离 loopback 的组合会在会话启动时拒绝。下个会话生效；unset 清除（关闭）' },
+  { key: 'triggerUserAuth', configKey: 'triggerUserAuth', kind: 'json', effect: 'next-session', clearable: true, hint: '可选 bytecloudExecution：trigger-user（省略时的原模式）或 read-machine-write-actor（只在 enabled 且选中 ByteCloud 时启用）。新模式已审计读取用机器 profile，写入只用已核验执行人的个人授权；要求 Linux 受管 PTY/Tmux、新建冷启动、白名单文件/PID 隔离及受支持模型认证，不支持宿主 MCP、BOTMUX_AS、独立 Codebase/Bits 或 git 凭据导出。结束旧会话后新建，回退也先结束严格会话。机器 profile 在宿主 config.json 的 bytedcliBroker.machineProfile 配置，修改需新 daemon 代次。下述凭据导出与自动授权说明仅适用于原模式。按触发人身份调用 CLI（默认关闭）：开启后，勾选的能力用「发这条消息的人」自己的授权，而不是本机登录态。JSON 形如 {"enabled":true,"capabilities":["lark-user","bytecloud","meego"]}：lark-user=飞书用户身份（lark-cli --as user），bytecloud=ByteCloud（bytedcli、larkdev、codebase、git push、bitscli / bits-cli，同一个开关），meego=Meego（仅 bytedcli meego，独立的 meegle 命令不受管）；bytecloud / meego 未列出时对应命令保持原生，直接用本机登录态；非法取值会被拒绝保存。省略 capabilities 时按 tools 推导（lark-cli→lark-user，bytedcli→bytecloud+meego，larkdev→bytecloud；tools 也省略时兼容旧配置只启用 lark-cli + bytedcli，larkdev 需显式加入）。未授权时命令一律拒绝（lark-cli 拒绝时附授权链接，ByteCloud 则要求按失败命令的站点执行 /login bytedcli <站点>，授权一次后重试即可），不会用 bot 或任何人的身份代跑；旧配置里的 fallback 字段会被忽略。可选 credentialSource：可统一设置 auto、platform 或 local，也可写 {"lark-user":"local","bytecloud":"platform"} 分别设置；对象中未指定的能力继承 default，省略 default 时用 auto。auto：未绑定平台时使用本机个人授权；绑定后使用平台，受管飞书应用优先使用已有的本应用授权。platform：只用平台，未绑定或不可达一律拒绝。local：使用本机个人授权。Meego 始终使用本机个人授权。非法取值会被拒绝保存。可选 delegateOnMention（默认 true）：本 bot 在真人直接发起的一轮里用 botmux send --mention 交接给同机 bot 时，对方以这位发起人的身份调用工具；设为 false 关闭。可选 allowSpeakerSwitch（默认 false）：设为 true 后，多人话题里可在某一条命令前加 BOTMUX_AS=<open_id> 让这一条命令用本轮另一位发言人的账号。可选 gitHost（如 code.example.com）让该代码平台的 git 推送也按当轮身份鉴权，并把 SSH 远端改写成 HTTPS；可选 gitTokenExchangeUrl（https）作为 bytedcli 取不到 JWT 时的兜底换取端点。可选 gitCommitIdentity（默认 false，仅 Linux 生效）：设为 true 后，会话 PATH 中的 git 包装器在 commit、commit-tree、merge、cherry-pick、revert、rebase、am、pull 时按本轮已核验触发人的邮箱署名，核验失败以退出码 77 拒绝（含快进 pull）；重放提交保留原作者，显式 -c/--author 身份仍生效，环境里的 GIT_AUTHOR_*/GIT_COMMITTER_* 身份变量会被清理，绝对路径 git 与别名不在覆盖范围；受管命令不支持 BOTMUX_AS，oncall 禁网或 slirp 隔离 loopback 的组合会在会话启动时拒绝。下个会话生效；unset 清除（关闭）' },
   { key: 'externalActorAuthorization', configKey: 'externalActorAuthorization', kind: 'json', effect: 'next-session', clearable: true, hint: '可选 per-actor 外部授权器（默认不配置=完全关闭：不启动子进程、不发卡片、不建库、不定时轮询）。JSON 形如 {"enabled":true,"command":"/absolute/path/authorizer"}：command 必须是绝对路径且带可执行位的普通文件，实现 docs/external-actor-authorization.md 的 NDJSON 协议（只收到 --app-id/--open-id/--check-only，返回一个 ≤8KiB JSON 对象）；启用时必须显式持久化 command，不使用环境变量兜底，确保 daemon/setup/doctor/restart 校验一致。可选 beginTimeoutMs(100-60000，默认15000)、checkTimeoutMs(100-60000，默认5000)、pollIntervalMs(250-60000，默认5000)、waitTimeoutMs(1000-604800000，默认86400000=24h)。enabled 必须显式为 true；配置了 enabled 但 command 缺失/不可执行/取值越界会拒绝保存与启动（不会静默关闭授权边界）。授权链接只出现在私聊卡；未授权的入站回合暂存后由本人私聊卡授权、自动复核并重放。协调器在 daemon 启动时装配，修改本字段后需重启该 bot 的 daemon 生效；unset 清除（关闭）' },
   { key: 'larkUserOwnerFallback', configKey: 'larkUserOwnerFallback', kind: 'boolean', defaultOn: true, effect: 'immediate', clearable: true, hint: '没有发起人时用主人的飞书身份 on|off（默认 on）：脚本、Webhook、平台、没有创建人的定时任务等没有真人发起的回合（以及签名派发里发起人是主人的 bot 消息）里，lark-cli --as user 使用 bot 主人对本应用的授权（主人没授权时私聊主人授权链接）；有真人发起的回合仍只用发起人自己的授权，不借主人的。off = 这类回合的 --as user 直接拒绝（原来的严格行为）。按触发人鉴权开启且勾了「飞书用户身份」时不生效。即时生效' },
   { key: 'sessionKeyProof', configKey: 'sessionKeyProof', kind: 'boolean', effect: 'immediate', clearable: true, hint: '会话密钥证明 on|off（默认 off）：开启后，内核追溯不到会话进程的调用（nohup/setsid 后台任务、被改挂父进程的子线程、进程扫描超时）可凭本会话 lark-cli 绑定文件里的访问密钥，以会话主体取 bytedcli/codebase/git 凭据、git 提交作者和 lark-cli --as user；同一 UID 的进程都能读写绑定文件，开启即把同 UID 视为同一信任域；BOTMUX_AS 指定他人仍需当前回合证明；即时生效' },
-  { key: 'larkToolBinding', configKey: 'larkToolBinding', kind: 'boolean', defaultOn: true, effect: 'next-session', clearable: true, hint: 'lark-cli 绑定当前机器人应用身份 on|off（默认 on）：会话内 lark-cli 默认使用当前 bot 凭证并允许 --profile 切换宿主 profile；设为 off 则完全不注入当前 bot 凭据；需 /restart 重启或新建会话生效' },
+  { key: 'larkToolBinding', configKey: 'larkToolBinding', kind: 'boolean', effect: 'next-session', clearable: true, hint: 'lark-cli 绑定当前机器人应用身份 on|off（显式 opt-in；未配置即 off，lark-cli 使用宿主机原生登录态，不安装应用绑定）：设为 on 后会话内 lark-cli 固定使用本轮受管 bot/user 身份，拒绝通过 --profile 切换宿主凭据；off 则完全不注入当前 bot 凭据；需 /restart 重启或新建会话生效' },
   { key: 'larkBotDocumentDelivery', configKey: 'larkBotDocumentDelivery', kind: 'boolean', effect: 'immediate', clearable: true, hint: 'Bot 创建文档并转交发起人 on|off（默认 off）：仅混合模式、未勾选飞书用户身份且应用绑定开启时生效。无真人发起人时转交机器 lark-cli 登录用户，Bot 保留编辑权限；切换模式保留休眠选择；unset 关闭' },
   { key: 'autoAvoidApproval', configKey: 'autoAvoidApproval', kind: 'boolean', defaultOn: true, effect: 'immediate', clearable: true, hint: '飞书开放平台卡审批自动避开 on|off（默认 on）：仅在提交版本前审批预判会命中企业管理员人工审批时介入，草稿态自动二分跳过需审权限并提示手动申请链接；免审账号零改动；off 则直接按原清单提交审批' },
+  { key: 'automationIdentity', configKey: 'automationIdentity', kind: 'json', effect: 'immediate', clearable: true, hint: '自动任务执行身份（Run as）：{"user":{"larkAppId":"cli_…","openId":"ou_…","unionId":"on_…","name":"…"},"tools":["lark-cli"]}。用于没有真人触发者的入群自动开工、定时任务与 Webhook；任务/连接器自己的 Run as 优先。不再要求 triggerUserAuth.enabled：托管 lark-cli 绑定即可执行 --as user；bytedcli/larkdev 仍要求该工具已启用按人鉴权。显式配置但用户被撤权或无法解析时拒绝该身份，绝不回退到操作人或本机登录；unset 清除' },
+  { key: 'toolIdentity', configKey: 'toolIdentity', kind: 'json', effect: 'next-session', clearable: true, hint: '固定执行用户（仅自动轮次的低优先级默认 + 按人鉴权关闭工具的普通会话执行身份）：{"defaultUser":{"larkAppId":"cli_…","openId":"ou_…","unionId":"on_…","name":"…"},"tools":["lark-cli"],"credentialSource":"auto"}。某工具按触发人鉴权关闭时，普通会话该工具以该用户身份执行；自动轮次里优先级为 任务 Run as → automationIdentity → 本字段。显式配置但不可用时该工具拒绝调用（不回退宿主登录）；unset 清除' },
   { key: 'backendType', configKey: 'backendType', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc', 'riff', 'mojo', 'remote-runner'], hint: '会话后端类型：pty=本地 PTY 子进程（默认）｜tmux=tmux 会话｜herdr=herdr 终端复用｜zellij=zellij 多路复用｜zmx=ZMX >=0.7.0 纯文本持久会话（无 Web TUI）｜hc=herdr-core 持久会话（显式选用，需 herdr-core >=0.1.19，支持 Linux 和 macOS，botmux 不自动安装）｜riff=远程 riff agent 服务｜mojo=远程 mojo agent（headless mojo CLI）｜remote-runner=外置 provider；选 riff 时需配置 riff 字段，mojo/remoteRunner 字段可选；unset 回 pty' },
   { key: 'hcHerdrTabs', configKey: 'hcHerdrTabs', kind: 'boolean', effect: 'next-session', clearable: true, hint: '自动为此 bot 的 hc 会话创建 Herdr 标签页 on|off（默认 off），从下次启动或重新接入 worker 起生效' },
   { key: 'herdrIdlePollMaxMs', configKey: 'herdrIdlePollMaxMs', kind: 'number', effect: 'next-session', clearable: true, min: MIN_HERDR_IDLE_POLL_MAX_MS, max: MAX_HERDR_IDLE_POLL_MAX_MS, hint: 'herdr 后端空闲会话读屏退避上限（毫秒，500–120000，默认 5000）；画面不变时轮询间隔逐步翻倍到此上限，新消息、输入或状态变化立即回到 500ms；会话多时可调大（如 30000）以减少 herdr 子进程；从下次启动或重新接入 worker 起生效；unset 回默认' },
@@ -771,6 +775,20 @@ async function applyConfigFieldInternal(
       return { ok: false, reason: 'owner_group_follow_api_only' };
     }
   }
+  if (spec.configKey === 'toolIdentity' && value !== null) {
+    const parsed = parseToolIdentityConfig(value, larkAppId);
+    if (!parsed.value || isInvalidToolIdentity(parsed.value)) {
+      return { ok: false, reason: `invalid_tool_identity: ${parsed.warning ?? 'invalid_json'}` };
+    }
+    value = parsed.value;
+  }
+  if (spec.configKey === 'automationIdentity' && value !== null) {
+    const parsed = parseAutomationIdentityConfig(value, larkAppId);
+    if (!parsed.value || isInvalidAutomationIdentity(parsed.value)) {
+      return { ok: false, reason: `invalid_automation_identity: ${parsed.warning ?? 'invalid_json'}` };
+    }
+    value = parsed.value;
+  }
   if (spec.configKey === 'envPolicy' && value !== null) {
     try { value = normalizeEnvPolicy(value); } catch { return { ok: false, reason: 'invalid_env_policy' }; }
   }
@@ -1171,6 +1189,8 @@ async function applyConfigFieldInternal(
         const { legacyFallback: _legacy, ...stored } = effective as TriggerUserAuthConfig;
         if (stored.capabilities) delete (stored as Partial<TriggerUserAuthConfig>).tools;
         entry[spec.configKey] = stored as any;
+      } else if (spec.configKey === 'toolIdentity') {
+        entry[spec.configKey] = serializeToolIdentityConfig(effective as import('./tool-identity-config.js').ToolIdentityDefaultUserConfig);
       } else entry[spec.configKey] = effective as any;
     } else if (spec.configKey === 'qoderPermissionMode') {
       if (nextQoderPermissionMode) entry.qoderPermissionMode = nextQoderPermissionMode;
@@ -1305,6 +1325,21 @@ async function applyConfigFieldInternal(
   if (!cliSelection && clearedRemoteOptions.modelBackendVariant) bot.config.modelBackendVariant = undefined;
   if (!cliSelection && clearedRemoteOptions.reasoningEffort) bot.config.reasoningEffort = undefined;
   const cleared = formatClearedRemoteRunnerOptions(clearedRemoteOptions) ? clearedRemoteOptions : undefined;
+  // Any accepted write replaces the rejected-load state: a previously invalid
+  // automationIdentity must not keep failing automatic turns after the operator
+  // saves a valid selection or clears it.
+  if (spec.configKey === 'automationIdentity') {
+    (bot.config as any).automationIdentityInvalid = undefined;
+  }
+  if (spec.configKey === 'toolIdentity') {
+    (bot.config as any).toolIdentityInvalid = undefined;
+  }
+  if (spec.configKey === 'cliId' && !isConfigurableReasoningCliId(bot.config.cliId)) {
+    bot.config.reasoningEffort = undefined;
+  }
+  if (spec.configKey === 'cliId' && !isCodexServiceTierCliId(bot.config.cliId)) {
+    bot.config.serviceTier = undefined;
+  }
   const newText = spec.kind === 'cli'
     ? cliSelection ? selectionKeyForBot(cliSelection.cliId, cliSelection.wrapperCli, cliSelection.cliLaunchMode) : oldText
     : formatFieldValue(spec, isClosedCardPrivacy ? effective : (bot.config as any)[spec.configKey], bot.config);
@@ -1672,7 +1707,7 @@ export type CoerceResult =
   | { ok: true; value: unknown }
   // A few reasons carry detail (e.g. which keys were rejected), so this is a
   // union of literals plus those prefixed forms rather than a closed literal set.
-  | { ok: false; reason: 'invalid_bool' | 'invalid_enum' | 'invalid_cli' | 'invalid_dir' | 'invalid_number' | 'invalid_json' | 'invalid_env' | 'reserved_env' | 'empty' | 'too_long' | `invalid_mojo_config: ${string}` | `invalid_herdr_config: ${string}` | `invalid_remote_runner_config: ${string}` | `invalid_trigger_user_auth: ${string}` | `invalid_external_actor_authorization: ${string}` | `invalid_no_progress_notify: ${string}` | `invalid_execution_concurrency: ${string}` | `invalid_prompt_cache: ${string}` | `invalid_bot_loop_breaker: ${string}` | `invalid_provider_recovery: ${string}` | `invalid_idle_auto_compact: ${string}` | `invalid_auto_compact: ${string}` | `invalid_steward: ${string}` | `invalid_task_routing: ${string}` | `invalid_super_agent: ${string}` | `invalid_feedback_presentation: ${string}` | `invalid_streaming_card_command_buttons: ${string}` | 'invalid_claude_advisor_button_model' | 'invalid_open_api_base_url' | 'invalid_idle_spin_suspend' };
+  | { ok: false; reason: 'invalid_bool' | 'invalid_enum' | 'invalid_cli' | 'invalid_dir' | 'invalid_number' | 'invalid_json' | 'invalid_env' | 'reserved_env' | 'empty' | 'too_long' | `invalid_mojo_config: ${string}` | `invalid_herdr_config: ${string}` | `invalid_remote_runner_config: ${string}` | `invalid_trigger_user_auth: ${string}` | `invalid_external_actor_authorization: ${string}` | `invalid_no_progress_notify: ${string}` | `invalid_execution_concurrency: ${string}` | `invalid_prompt_cache: ${string}` | `invalid_bot_loop_breaker: ${string}` | `invalid_provider_recovery: ${string}` | `invalid_idle_auto_compact: ${string}` | `invalid_auto_compact: ${string}` | `invalid_steward: ${string}` | `invalid_task_routing: ${string}` | `invalid_super_agent: ${string}` | `invalid_feedback_presentation: ${string}` | `invalid_streaming_card_command_buttons: ${string}` | 'invalid_claude_advisor_button_model' | 'invalid_open_api_base_url' | 'invalid_idle_spin_suspend' | `invalid_automation_identity: ${string}` | `invalid_tool_identity: ${string}` };
 
 /** herdr 块全部可写字段；与 normalizeHerdrBackendConfig 接受的键必须一致（有 parity 测试）。 */
 export const HERDR_FIELD_NAMES = ['sessionName', 'placement', 'workspace', 'tab', 'splitDirection', 'chatTypes'] as const;
@@ -1867,6 +1902,24 @@ export function coerceConfigValue(spec: ConfigFieldSpec, raw: unknown): CoerceRe
           return normalized
             ? { ok: true, value: normalized }
             : { ok: false, reason: 'invalid_idle_spin_suspend' };
+        }
+        if (spec.configKey === 'automationIdentity') {
+          const automation = parseAutomationIdentityConfig(parsed);
+          if (isInvalidAutomationIdentity(automation.value)) {
+            return { ok: false, reason: `invalid_automation_identity: ${automation.value.invalid}` };
+          }
+          return automation.value
+            ? { ok: true, value: automation.value }
+            : { ok: false, reason: `invalid_automation_identity: ${automation.warning ?? 'invalid_json'}` };
+        }
+        if (spec.configKey === 'toolIdentity') {
+          const toolIdentity = parseToolIdentityConfig(parsed);
+          if (isInvalidToolIdentity(toolIdentity.value)) {
+            return { ok: false, reason: `invalid_tool_identity: ${toolIdentity.value.invalid}` };
+          }
+          return toolIdentity.value
+            ? { ok: true, value: toolIdentity.value }
+            : { ok: false, reason: `invalid_tool_identity: ${toolIdentity.warning ?? 'invalid_json'}` };
         }
         if (spec.configKey === 'skills') {
           const policy = readBotSkillPolicy(parsed);

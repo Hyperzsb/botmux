@@ -386,7 +386,7 @@ describe('LarkToolBindingSection owner-fallback & TaskRoutingSection switches', 
     const fetcher = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ ok: true, larkUserOwnerFallback: false }) }));
     vi.stubGlobal('fetch', fetcher);
     const patchBot = vi.fn();
-    const view = renderLark({}, patchBot);
+    const view = renderLark({ larkToolBinding: true }, patchBot);
     expect(toggle(view).props.checked).toBe(true);
     expect(toggle(view).props.disabled).toBe(false);
     await act(async () => { toggle(view).props.onChange({ currentTarget: { checked: false } }); });
@@ -395,16 +395,20 @@ describe('LarkToolBindingSection owner-fallback & TaskRoutingSection switches', 
     }));
     expect(patchBot).toHaveBeenCalledWith('app_a', { larkUserOwnerFallback: false });
 
-    expect(toggle(renderLark({ larkUserOwnerFallback: false })).props.checked).toBe(false);
+    expect(toggle(renderLark({ larkUserOwnerFallback: false, larkToolBinding: true })).props.checked).toBe(false);
+    const defaultUnbound = renderLark({});
+    expect(toggle(defaultUnbound).props.checked).toBe(true);
+    expect(toggle(defaultUnbound).props.disabled).toBe(true);
+    expect(note(defaultUnbound)).toEqual(['unbound']);
     for (const triggerUserAuth of [{ enabled: true, capabilities: ['lark-user' as const] }, { enabled: true, tools: ['lark-cli' as const] }]) {
-      const strict = renderLark({ triggerUserAuth });
+      const strict = renderLark({ larkToolBinding: true, triggerUserAuth });
       expect(toggle(strict).props.disabled).toBe(true);
       expect(note(strict)).toEqual(['per-person']);
     }
     const unbound = renderLark({ larkToolBinding: false });
     expect(toggle(unbound).props.disabled).toBe(true);
     expect(note(unbound)).toEqual(['unbound']);
-    const other = renderLark({ triggerUserAuth: { enabled: true, capabilities: ['bytecloud'] } });
+    const other = renderLark({ larkToolBinding: true, triggerUserAuth: { enabled: true, capabilities: ['bytecloud'] } });
     expect(toggle(other).props.disabled).toBe(false);
     expect(note(other)).toEqual([]);
   });

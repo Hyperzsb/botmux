@@ -31,6 +31,7 @@ import {
   isMacConfigRootSelfReferential,
   isMacPathWithin,
   macLarkKeystoreDenies,
+  macScratchDenyHostsWritableCarve,
   planMacAtomcodeConfigRoot,
   planMacQoderConfigRoot,
   remapMacScratchCliArgs,
@@ -108,6 +109,30 @@ describe('buildMacScratchProfile — three-stage credential sealing', () => {
     // Secrets stay sealed: the final file deny still comes last.
     expect(idx(p, '(deny file-read* (subpath "/Users/u/.botmux/bots.json"))'))
       .toBeGreaterThan(idx(p, '(allow file-read-metadata (literal "/Users/u/.botmux"))'));
+  });
+
+  it('seals sibling session-tmp reads and re-opens only the trusted session after cache write seals', () => {
+    const shared = '/Users/u/.cache/botmux/session-tmp';
+    const own = `${shared}/profile/session-own`;
+    const sibling = `${shared}/profile/session-sibling`;
+    const p = join(buildMacScratchProfile({
+      net: true,
+      authorityRootDenies: [shared],
+      writable: ['/clone/home'],
+      fileWriteDenyPaths: ['/Users/u/.cache'],
+      writableCarvePaths: [own],
+    }));
+    const sharedReadDeny = idx(p, `(deny file-read* (subpath "${shared}")`);
+    const cacheWriteDeny = idx(p, '(deny file-write* (subpath "/Users/u/.cache")');
+    const ownRead = idx(p, `(allow file-read* (subpath "${own}")`);
+    const ownWrite = idx(p, `(allow file-write* (subpath "${own}")`);
+    expect(sharedReadDeny).toBeGreaterThan(0);
+    expect(p).not.toContain(`allow file-read* (subpath "${sibling}")`);
+    expect(ownRead).toBeGreaterThan(sharedReadDeny);
+    expect(ownWrite).toBeGreaterThan(cacheWriteDeny);
+    expect(macScratchDenyHostsWritableCarve(shared, [own])).toBe(true);
+    expect(macScratchDenyHostsWritableCarve('/Users/u/.cache', [own])).toBe(true);
+    expect(macScratchDenyHostsWritableCarve(sibling, [own])).toBe(false);
   });
 
   it('still denies bots.json reads through the farm symlink (final file deny wins)', () => {

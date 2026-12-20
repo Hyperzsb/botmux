@@ -65,6 +65,7 @@ beforeEach(() => {
   workerPool.initWorkerPool({
     larkAppId: APP, sessionReply: async () => '', getSessionWorkingDir: () => dir,
     getActiveCount: () => 0, closeSession: async () => {}, onWorkerGenerationRetired: async () => {},
+    prepareRawInputTurn: async () => {},
   });
   workerPool.setActiveSessionsRegistry(activeSessions);
   workerPool.resumeExecutionCapacityQueue();
@@ -135,6 +136,7 @@ it.each([false, true])('settles a queued env refusal after a daemon restart (key
   workerPool.initWorkerPool({
     larkAppId: APP, sessionReply: async () => '', getSessionWorkingDir: () => dir,
     getActiveCount: () => 0, closeSession: async () => {}, onWorkerGenerationRetired: async () => {},
+    prepareRawInputTurn: async () => {},
   });
   workerPool.setActiveSessionsRegistry(activeSessions);
   // Match daemon boot order: previous-boot idempotency leases converge before

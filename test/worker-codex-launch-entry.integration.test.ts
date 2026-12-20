@@ -134,7 +134,7 @@ process.send?.({ type: 'worker_ipc_ready' });
       workingDir: dataDir, cliId: 'codex', cliPathOverride: cliOverride, backendType, prompt: rpc ? 'fixture prompt' : '',
       ...(rpc ? { codexRpcInput: true, cliRuntime: { id: 'fixture', displayName: 'Fixture', source: 'configured', executable: cliOverride, update: { provider: 'none' } } } : {}),
       model: 'fixture-model', env: { FIXTURE_FORWARDED: 'value with spaces', PATH: `${tools}:${process.env.PATH}`, FAKE_THREAD_CONFIG_FILE: rpcThread },
-      larkAppId: 'cli_test', larkAppSecret: 'fixture-only',
+      larkAppId: 'cli_test', larkAppSecret: 'fixture-only', larkToolBinding: true,
     } satisfies DaemonToWorker);
     const deadline = Date.now() + 20_000;
     let actual: { entry: string; resource?: string; forwarded: string; cwd: string; argv: string[]; tools: Record<string, {status: number; out: string; err: string}> } | undefined;

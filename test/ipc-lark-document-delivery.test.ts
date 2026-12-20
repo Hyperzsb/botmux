@@ -25,7 +25,7 @@ beforeEach(async () => {
     managedTurnOrigin: { turnId: 'om_turn', identityTurnId: 'om_identity', capability: 'cap', callerOpenId: 'ou_requester',
       preexistingProcessIdentities: [`${process.pid}:${readProcessStartIdentity(process.pid)}`] } };
   vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 'doc-session' ? session : undefined);
-  bot = { larkAppId: 'cli_bound', larkAppSecret: 'secret', larkBotDocumentDelivery: true,
+  bot = { larkAppId: 'cli_bound', larkAppSecret: 'secret', larkToolBinding: true, larkBotDocumentDelivery: true,
     triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: ['bytecloud'], bytecloudExecution: 'read-machine-write-actor' }) };
   vi.spyOn(bots, 'getBot').mockImplementation(() => ({ config: bot }) as any);
   vi.spyOn(bots, 'getBotClient').mockReturnValue({ tokenManager: { getTenantAccessToken: async () => 'bot-token' } } as unknown as Client);

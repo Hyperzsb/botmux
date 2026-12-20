@@ -31,6 +31,10 @@ import {
   observeDelivery,
   rollbackDeliveryAdmissionAttempt,
 } from '../../src/core/message-delivery.js';
+import {
+  untrackBytedcliIdentityRenewal,
+  untrackSessionBytedcliIdentityRenewals,
+} from '../../src/core/bytedcli-identity-renewal.js';
 
 // Execute the pool's actual IPC branches without starting a daemon/fleet.
 // Compiled wrapper factories are cached by their generated clause code (see
@@ -55,6 +59,8 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('shouldEmitAntigravityBackgroundReply' in scope)) scope.shouldEmitAntigravityBackgroundReply = shouldEmitAntigravityBackgroundReply;
   if (!('sessionPromptInjection' in scope)) scope.sessionPromptInjection = sessionPromptInjection;
   if (!('effectiveReplyDelivery' in scope)) scope.effectiveReplyDelivery = effectiveReplyDelivery;
+  if (!('untrackBytedcliIdentityRenewal' in scope)) scope.untrackBytedcliIdentityRenewal = untrackBytedcliIdentityRenewal;
+  if (!('untrackSessionBytedcliIdentityRenewals' in scope)) scope.untrackSessionBytedcliIdentityRenewals = untrackSessionBytedcliIdentityRenewals;
   if (!('auxiliaryReplyPresentation' in scope)) scope.auxiliaryReplyPresentation = loadWorkerPoolFunction('auxiliaryReplyPresentation', scope);
   if (!('deliverAntigravityBackgroundCarriers' in scope)) scope.deliverAntigravityBackgroundCarriers = loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
   if (!('settleScheduledSessionRun' in scope)) scope.settleScheduledSessionRun = settleScheduledSessionRun;

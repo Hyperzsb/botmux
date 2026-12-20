@@ -210,7 +210,10 @@ function v3NodeLaunchConfig(
   // wrappers in an ephemeral attempt; their daemon session lifecycle is not
   // present here. The lark lock itself mirrors workflowLarkBindingMode.
   const resolved = resolveSessionEnv({
-    bot: { ...bot, triggerUserAuth: undefined },
+    // The init below explicitly enables the lark binding when larkIdentity is
+    // present, so the env lock must see the same decision and strip a forged
+    // ZDOTDIR / BASH_ENV from the bot's own env overlay.
+    bot: { ...bot, triggerUserAuth: undefined, ...(larkIdentity ? { larkToolBinding: true } : {}) },
     backendType: v3WorkerBackendType(),
     facts: larkIdentity ? { larkBindingOff: false } : { unwrapped: true },
   });
@@ -881,7 +884,8 @@ async function runNodeWithLogs(
         if (event.type === 'runtime_binding_started' || event.type === 'runtime_binding') {
           if (!controller.admitsRegistration(event.type, event.bindingId, event.sessionContract, bootstrap.worker)) return;
           if (event.type === 'runtime_binding_started') {
-            controller.reserveBinding(event.bindingId, bootstrap.worker);
+            controller.reserveBinding(event.bindingId, bootstrap.worker, undefined, event.refinesBindingId,
+              event.physicalLineageId, event.refinementProof);
             // The worker may have exited between emitting the binding event and
             // this reply; a broken IPC channel here must not throw into the
             // message listener (same EPIPE family as abort-close).

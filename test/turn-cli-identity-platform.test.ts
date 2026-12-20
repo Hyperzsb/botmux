@@ -30,6 +30,10 @@ const bytedcliJwts = new Map<string, { cloudJwt: string; codeJwt?: string }>();
 const beginBytedcliLogin = vi.fn(async () => ({ authUrl: 'https://cloud.example.test/local-bytedcli', completeToken: 'tok' }));
 vi.mock('../src/services/bytedcli-auth.js', () => ({
   renewBytedcliJwts: vi.fn(async () => null),
+  mintByteCloudUserJwts: vi.fn(async (openId: string) => {
+    const jwt = bytedcliJwts.get(openId);
+    return jwt ? { cn: jwt.cloudJwt } : null;
+  }),
   mintBytedcliJwts: vi.fn(async (openId: string) => bytedcliJwts.get(openId) ?? null),
   beginBytedcliLogin: (openId: string) => beginBytedcliLogin(openId),
   bytedcliHomeFor: (openId: string) => join(tmpdir(), 'mock-bytedcli-home', openId),
@@ -43,20 +47,23 @@ const resolveLarkCliHomeForTurn = vi.fn(async (openId: string) => larkHomes.get(
 const beginLarkCliLogin = vi.fn(async () => ({ authUrl: 'https://example.test/local-lark-device' }));
 vi.mock('../src/services/lark-cli-auth.js', () => ({
   resolveLarkCliHomeForTurn: (openId: string) => resolveLarkCliHomeForTurn(openId),
+  materializeLarkCliHomeForSession: async (openId: string) => resolveLarkCliHomeForTurn(openId),
   pendingLarkCliChallenge: vi.fn(() => null),
   beginLarkCliLogin: (openId: string) => beginLarkCliLogin(openId),
 }));
 
 const { publishTurnCliIdentity } = await import('../src/core/turn-cli-identity.js');
 const { sessionIdentityPath, writeSessionIdentity } = await import('../src/core/cli-identity.js');
+const { mintByteCloudUserJwts } = await import('../src/services/bytedcli-auth.js');
+const { persistBytedcliStrictSession } = await import('../src/core/bytedcli-strict-session.js');
 const { parseTriggerUserAuthConfig } = await import('../src/services/trigger-user-auth.js');
 const { __setPlatformCredentialDepsForTest, noteInboundSenderUnionId, noteSenderUnionId, UNION_ID_SHARE_MS } = await import('../src/core/platform-credential-source.js');
 const { resolveUserTokenWithScopes: resolveLocalTokenWithScopes } = await import('../src/utils/user-token.js');
 const {
-  activePlatformScopeFallback,
   rememberPlatformScopeFallback,
   __resetPlatformScopeFallbackForTest,
 } = await import('../src/core/lark-scope-fallback.js');
+const { requestCredentialGrant } = await import('../src/platform/credential-grant-client.js');
 
 const APP = 'cli_bot';
 const ALICE = 'ou_alice';
@@ -102,7 +109,7 @@ function botConfig(triggerUserAuth: unknown) {
   } as any;
 }
 const publish = (config: any, sender: string | undefined, turnId = 'om_t1') =>
-  publishTurnCliIdentity({ botConfig: config, sessionDataDir: dir, sessionId: SESSION, senderOpenId: sender, turnId, privateChat: true });
+  publishTurnCliIdentity({ botConfig: config, sessionDataDir: dir, sessionId: SESSION, senderOpenId: sender, turnId, privateChat: true, storageModel: 'single' });
 const read = (tool: 'lark-cli' | 'bytedcli') => readFileSync(sessionIdentityPath(dir, SESSION, tool), 'utf8');
 const granted = (tool: 'lark-cli' | 'bytedcli') => ({
   ok: true,
@@ -113,11 +120,6 @@ const granted = (tool: 'lark-cli' | 'bytedcli') => ({
       : { BYTEDCLI_USER_CLOUD_JWT: 'cloud-jwt', BYTEDCLI_USER_CODE_JWT: 'code-jwt' },
   },
 });
-const platformGrantWithScopes = (scopes: string[]) => {
-  const response = granted('lark-cli') as any;
-  response.value.grantedScopes = scopes;
-  return response;
-};
 const scopeSelector = { platformUrl: BINDING.platformUrl, appId: APP, openId: ALICE };
 const REQUIRED_SCOPE = 'im:message.group_msg:get_as_user';
 
@@ -138,7 +140,8 @@ describe('credentialSource = local', () => {
     const out = await publish(botConfig({ enabled: true, tools: ['bytedcli'], credentialSource: 'local' }), ALICE);
     expect(out.find(o => o.tool === 'bytedcli')?.state).toBe('user');
     expect(grantCalls).toHaveLength(0);
-    expect(read('bytedcli')).toContain("BYTEDCLI_USER_CLOUD_JWT='local-cloud'");
+    expect(read('bytedcli')).toContain("BOTMUX_IDENTITY_MODE='bytedcli-user'");
+    expect(read('bytedcli')).toContain("BYTECLOUD_CLI_API_JWT_TOKEN_CN='local-cloud'");
   });
 
   it('never consults the platform even when bound', async () => {
@@ -159,7 +162,11 @@ describe('credentialSource by capability on a bound host', () => {
       enabled: true, capabilities: ['lark-user', 'bytecloud'],
       credentialSource: { 'lark-user': 'local', bytecloud: 'platform' },
     }), ALICE);
-    expect(out).toEqual([{ tool: 'lark-cli', state: 'user' }, { tool: 'bytedcli', state: 'user' }]);
+    expect(out).toEqual([
+      { tool: 'lark-cli', state: 'user' },
+      { tool: 'bytedcli', state: 'user' },
+      { tool: 'larkdev', state: 'off' },
+    ]);
     expect(grantCalls.map(req => req.tool)).toEqual(['bytedcli']);
     expect(read('lark-cli')).toContain("BOTMUX_IDENTITY_MODE='user-home'");
     expect(read('bytedcli')).toContain("BYTEDCLI_USER_CLOUD_JWT='cloud-jwt'");
@@ -172,12 +179,17 @@ describe('credentialSource by capability on a bound host', () => {
       enabled: true, capabilities: ['lark-user', 'bytecloud'],
       credentialSource: { default: 'platform', bytecloud: 'local' },
     }), ALICE);
-    expect(out).toEqual([{ tool: 'lark-cli', state: 'needs-authorization' }, { tool: 'bytedcli', state: 'user' }]);
+    expect(out).toEqual([
+      { tool: 'lark-cli', state: 'needs-authorization' },
+      { tool: 'bytedcli', state: 'user' },
+      { tool: 'larkdev', state: 'off' },
+    ]);
     expect(grantCalls.map(req => req.tool)).toEqual(['lark-cli']);
     expect(resolveLarkCliHomeForTurn).not.toHaveBeenCalled();
     expect(beginLarkCliLogin).not.toHaveBeenCalled();
     expect(read('lark-cli')).toContain('[reason=platform_not_authorized]');
-    expect(read('bytedcli')).toContain("BYTEDCLI_USER_CLOUD_JWT='local-cloud'");
+    expect(read('bytedcli')).toContain("BOTMUX_IDENTITY_MODE='bytedcli-user'");
+    expect(read('bytedcli')).toContain("BYTECLOUD_CLI_API_JWT_TOKEN_CN='local-cloud'");
   });
 });
 
@@ -295,182 +307,100 @@ describe('credentialSource = auto, machine bound', () => {
     expect(grantCalls).toHaveLength(0);
   });
 
-  it('uses a local Bot token after a definite scope refusal only when its snapshot covers the request', async () => {
+  it('does not fall back to a remembered local token or a personal HOME after a platform refusal', async () => {
     rememberPlatformScopeFallback(scopeSelector, [REQUIRED_SCOPE], [REQUIRED_SCOPE]);
     vi.mocked(resolveLocalTokenWithScopes).mockResolvedValue({ accessToken: 'local-scoped-token', scopes: [REQUIRED_SCOPE] });
-    grantResponse = platformGrantWithScopes([]);
+    larkHomes.set(ALICE, '/homes/alice');
 
     const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' }), ALICE, 'om_local_scope');
-    expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('user');
-    expect(read('lark-cli')).toContain("LARKSUITE_CLI_APP_ID='cli_bot'");
-    expect(read('lark-cli')).toContain("LARKSUITE_CLI_USER_ACCESS_TOKEN='local-scoped-token'");
-    expect(read('lark-cli')).not.toContain('platform-user-token');
+    expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('needs-authorization');
+    const body = read('lark-cli');
+    expect(body).toContain('[reason=platform_not_authorized]');
+    expect(body).not.toContain('local-scoped-token');
+    expect(body).not.toContain('/homes/alice');
+    expect(resolveLocalTokenWithScopes).not.toHaveBeenCalled();
     expect(resolveLarkCliHomeForTurn).not.toHaveBeenCalled();
   });
 
-  it('also uses the covering local token when the platform still has no grant for the person', async () => {
-    rememberPlatformScopeFallback(scopeSelector, [REQUIRED_SCOPE], [REQUIRED_SCOPE]);
-    vi.mocked(resolveLocalTokenWithScopes).mockResolvedValue({ accessToken: 'local-scoped-token', scopes: [REQUIRED_SCOPE] });
-    const out = await publish(botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' }), ALICE);
-    expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('user');
-    expect(read('lark-cli')).toContain("LARKSUITE_CLI_USER_ACCESS_TOKEN='local-scoped-token'");
-    expect(read('lark-cli')).not.toContain('[reason=platform_not_authorized]');
-  });
-
-  it('keeps the platform grant when the local token lacks any requested scope', async () => {
-    rememberPlatformScopeFallback(scopeSelector, [REQUIRED_SCOPE, 'docx:document:readonly'], [REQUIRED_SCOPE]);
-    vi.mocked(resolveLocalTokenWithScopes).mockResolvedValue({ accessToken: 'incomplete-local-token', scopes: [REQUIRED_SCOPE] });
-    grantResponse = platformGrantWithScopes([]);
-    await publish(botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' }), ALICE);
-    expect(read('lark-cli')).toContain("LARKSUITE_CLI_USER_ACCESS_TOKEN='platform-user-token'");
-    expect(read('lark-cli')).not.toContain('incomplete-local-token');
-  });
-
-  it('restores platform routing as soon as its grant covers the remembered request', async () => {
-    rememberPlatformScopeFallback(scopeSelector, [REQUIRED_SCOPE], [REQUIRED_SCOPE]);
-    vi.mocked(resolveLocalTokenWithScopes).mockResolvedValue({ accessToken: 'local-scoped-token', scopes: [REQUIRED_SCOPE] });
-    grantResponse = platformGrantWithScopes([REQUIRED_SCOPE]);
-    await publish(botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' }), ALICE);
-    expect(read('lark-cli')).toContain("LARKSUITE_CLI_USER_ACCESS_TOKEN='platform-user-token'");
-    expect(resolveLocalTokenWithScopes).not.toHaveBeenCalled();
-    expect(activePlatformScopeFallback(scopeSelector)).toBeUndefined();
-  });
-
-  it('never applies a remembered scope fallback in explicit platform mode', async () => {
-    rememberPlatformScopeFallback(scopeSelector, [REQUIRED_SCOPE], [REQUIRED_SCOPE]);
-    vi.mocked(resolveLocalTokenWithScopes).mockResolvedValue({ accessToken: 'local-scoped-token', scopes: [REQUIRED_SCOPE] });
-    grantResponse = platformGrantWithScopes([]);
-    await publish(botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'platform' }), ALICE);
-    expect(read('lark-cli')).toContain("LARKSUITE_CLI_USER_ACCESS_TOKEN='platform-user-token'");
-    expect(resolveLocalTokenWithScopes).not.toHaveBeenCalled();
-  });
-
-  it('expires the local preference and probes the platform again', async () => {
-    const now = Date.now();
-    rememberPlatformScopeFallback(scopeSelector, [REQUIRED_SCOPE], [REQUIRED_SCOPE], now);
-    const active = activePlatformScopeFallback(scopeSelector, now)!;
-    vi.useFakeTimers();
-    vi.setSystemTime(active.expiresAt);
-    vi.mocked(resolveLocalTokenWithScopes).mockResolvedValue({ accessToken: 'local-scoped-token', scopes: [REQUIRED_SCOPE] });
-    grantResponse = platformGrantWithScopes([]);
-    await publish(botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' }), ALICE);
-    expect(read('lark-cli')).toContain("LARKSUITE_CLI_USER_ACCESS_TOKEN='platform-user-token'");
-    expect(resolveLocalTokenWithScopes).not.toHaveBeenCalled();
-  });
-
-  it('retains an earlier usable local route when a different scope is rejected later', async () => {
-    rememberPlatformScopeFallback(scopeSelector, [REQUIRED_SCOPE], [REQUIRED_SCOPE]);
-    rememberPlatformScopeFallback(scopeSelector, ['docx:document:readonly'], ['docx:document:readonly']);
-    vi.mocked(resolveLocalTokenWithScopes).mockResolvedValue({ accessToken: 'local-token-for-first-scope', scopes: [REQUIRED_SCOPE] });
-    grantResponse = platformGrantWithScopes([]);
-    await publish(botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' }), ALICE);
-    expect(read('lark-cli')).toContain("LARKSUITE_CLI_USER_ACCESS_TOKEN='local-token-for-first-scope'");
-    expect(read('lark-cli')).not.toContain('platform-user-token');
-  });
-
-  it('does not publish a fallback whose TTL expired while the token was resolving', async () => {
-    const now = Date.now();
-    vi.useFakeTimers();
-    vi.setSystemTime(now);
-    rememberPlatformScopeFallback(scopeSelector, [REQUIRED_SCOPE], [REQUIRED_SCOPE], now);
-    const active = activePlatformScopeFallback(scopeSelector, now)!;
-    let release!: (value: { accessToken: string; scopes: string[] }) => void;
-    let markEntered!: () => void;
-    const entered = new Promise<void>(resolve => { markEntered = resolve; });
-    vi.mocked(resolveLocalTokenWithScopes).mockImplementation(() => {
-      markEntered();
-      return new Promise(resolve => { release = resolve; });
-    });
-    grantResponse = platformGrantWithScopes([]);
-    const publication = publish(botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' }), ALICE);
-    await entered;
-    vi.setSystemTime(active.expiresAt);
-    release({ accessToken: 'expired-local-fallback', scopes: [REQUIRED_SCOPE] });
-    await publication;
-    expect(read('lark-cli')).toContain("LARKSUITE_CLI_USER_ACCESS_TOKEN='platform-user-token'");
-    expect(read('lark-cli')).not.toContain('expired-local-fallback');
-  });
-
-  it('drops a local fallback when live policy changes to explicit platform during token resolution', async () => {
+  it('keeps the personal HOME publication when live policy changes to explicit platform during HOME resolution', async () => {
+    bound = false;
     const config = botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' });
     let livePolicy = config.triggerUserAuth;
-    rememberPlatformScopeFallback(scopeSelector, [REQUIRED_SCOPE], [REQUIRED_SCOPE]);
-    let release!: (value: { accessToken: string; scopes: string[] }) => void;
+    let release!: (value: string | null) => void;
     let markEntered!: () => void;
     const entered = new Promise<void>(resolve => { markEntered = resolve; });
-    vi.mocked(resolveLocalTokenWithScopes).mockImplementation(() => {
+    resolveLarkCliHomeForTurn.mockImplementationOnce(() => {
       markEntered();
       return new Promise(resolve => { release = resolve; });
     });
-    grantResponse = platformGrantWithScopes([]);
     const publication = publishTurnCliIdentity({
       botConfig: config, sessionDataDir: dir, sessionId: SESSION, senderOpenId: ALICE, turnId: 'om_policy_change',
-      privateChat: true, currentPolicy: () => livePolicy,
+      privateChat: true, storageModel: 'single', currentPolicy: () => livePolicy,
     });
     await entered;
     livePolicy = parseTriggerUserAuthConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'platform' });
-    release({ accessToken: 'local-token-after-policy-change', scopes: [REQUIRED_SCOPE] });
+    release('/homes/alice');
     const out = await publication;
-    expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('off');
-    expect(existsSync(sessionIdentityPath(dir, SESSION, 'lark-cli'))).toBe(false);
+    expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('user');
+    expect(existsSync(sessionIdentityPath(dir, SESSION, 'lark-cli'))).toBe(true);
+    expect(read('lark-cli')).toContain("BOTMUX_IDENTITY_MODE='user-home'");
+    expect(read('lark-cli')).toContain('/homes/alice');
   });
 
-  it('retires a previously published local token when policy becomes explicit platform', async () => {
+  it('keeps a previously published personal HOME when live policy becomes explicit platform', async () => {
+    bound = false;
+    larkHomes.set(ALICE, '/homes/alice');
     const config = botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' });
     let livePolicy = config.triggerUserAuth;
-    rememberPlatformScopeFallback(scopeSelector, [REQUIRED_SCOPE], [REQUIRED_SCOPE]);
-    vi.mocked(resolveLocalTokenWithScopes).mockResolvedValue({ accessToken: 'old-local-token', scopes: [REQUIRED_SCOPE] });
-    grantResponse = platformGrantWithScopes([]);
     await publish(config, ALICE, 'om_republish_policy');
-    expect(read('lark-cli')).toContain('old-local-token');
+    expect(read('lark-cli')).toContain("BOTMUX_IDENTITY_MODE='user-home'");
 
-    let release!: (value: { accessToken: string; scopes: string[] }) => void;
+    let release!: (value: string | null) => void;
     let markEntered!: () => void;
     const entered = new Promise<void>(resolve => { markEntered = resolve; });
-    vi.mocked(resolveLocalTokenWithScopes).mockImplementation(() => {
+    resolveLarkCliHomeForTurn.mockImplementationOnce(() => {
       markEntered();
       return new Promise(resolve => { release = resolve; });
     });
     const publication = publishTurnCliIdentity({
       botConfig: config, sessionDataDir: dir, sessionId: SESSION, senderOpenId: ALICE, turnId: 'om_republish_policy',
-      privateChat: true, currentPolicy: () => livePolicy,
+      privateChat: true, storageModel: 'single', currentPolicy: () => livePolicy,
     });
     await entered;
     livePolicy = parseTriggerUserAuthConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'platform' });
-    release({ accessToken: 'old-local-token', scopes: [REQUIRED_SCOPE] });
+    release('/homes/alice');
     const out = await publication;
-    expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('off');
-    expect(existsSync(sessionIdentityPath(dir, SESSION, 'lark-cli'))).toBe(false);
+    expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('user');
+    expect(read('lark-cli')).toContain("BOTMUX_IDENTITY_MODE='user-home'");
+    expect(read('lark-cli')).toContain('/homes/alice');
   });
 
   it('does not delete a newer concurrent publication while retiring a superseded one', async () => {
-    const config = botConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' });
-    let livePolicy = config.triggerUserAuth;
-    rememberPlatformScopeFallback(scopeSelector, [REQUIRED_SCOPE], [REQUIRED_SCOPE]);
-    vi.mocked(resolveLocalTokenWithScopes).mockResolvedValue({ accessToken: 'old-local-token', scopes: [REQUIRED_SCOPE] });
-    grantResponse = platformGrantWithScopes([]);
+    const config = botConfig({ enabled: true, tools: ['bytedcli'], credentialSource: 'local' });
+    bytedcliJwts.set(ALICE, { cloudJwt: 'old-cloud' });
     await publish(config, ALICE, 'om_republish_concurrent');
+    expect(read('bytedcli')).toContain("BYTECLOUD_CLI_API_JWT_TOKEN_CN='old-cloud'");
 
-    let release!: (value: { accessToken: string; scopes: string[] }) => void;
+    let release!: (value: Record<string, string> | null) => void;
     let markEntered!: () => void;
     const entered = new Promise<void>(resolve => { markEntered = resolve; });
-    vi.mocked(resolveLocalTokenWithScopes).mockImplementation(() => {
+    vi.mocked(mintByteCloudUserJwts).mockImplementationOnce(() => {
       markEntered();
       return new Promise(resolve => { release = resolve; });
     });
     const publication = publishTurnCliIdentity({
       botConfig: config, sessionDataDir: dir, sessionId: SESSION, senderOpenId: ALICE, turnId: 'om_republish_concurrent',
-      privateChat: true, currentPolicy: () => livePolicy,
+      privateChat: true, storageModel: 'single',
     });
     await entered;
-    livePolicy = parseTriggerUserAuthConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'platform' });
     writeSessionIdentity(dir, SESSION, {
-      tool: 'lark-cli', appId: 'cli_platform', userAccessToken: 'newer-platform-token',
+      tool: 'bytedcli', cloudJwts: { cn: 'newer-cloud' },
       turnId: 'om_republish_concurrent', openId: ALICE,
     }, 'single');
-    release({ accessToken: 'old-local-token', scopes: [REQUIRED_SCOPE] });
+    persistBytedcliStrictSession(dir, SESSION);
+    release({ cn: 'late-cloud' });
     await publication;
-    expect(read('lark-cli')).toContain('newer-platform-token');
+    expect(read('bytedcli')).toContain("BYTECLOUD_CLI_API_JWT_TOKEN_CN='newer-cloud'");
   });
 
   it('withholds for a turn with no human sender without asking the platform', async () => {
@@ -596,7 +526,7 @@ describe('delegated identity (signed cross-bot dispatch)', () => {
   });
   const publishDelegated = (tools: Array<'lark-cli' | 'bytedcli'>, triggerUserAuth: unknown) => publishTurnCliIdentity({
     botConfig: botConfig(triggerUserAuth), sessionDataDir: dir, sessionId: SESSION,
-    senderOpenId: undefined, delegatedIdentity: delegated(tools), turnId: 'om_d',
+    senderOpenId: undefined, delegatedIdentity: delegated(tools), turnId: 'om_d', storageModel: 'single',
   });
   const contactLookups: string[] = [];
   beforeEach(() => {
@@ -635,7 +565,7 @@ describe('delegated identity (signed cross-bot dispatch)', () => {
     larkHomes.set('ou_requester', '/homes/requester');
     bytedcliJwts.set('ou_requester', { cloudJwt: 'local-requester' });
     const out = await publishDelegated(['lark-cli', 'bytedcli'], { enabled: true, tools: ['lark-cli', 'bytedcli'], credentialSource: 'platform' });
-    expect(out.map(o => o.state)).toEqual(['needs-authorization', 'needs-authorization']);
+    expect(out.filter(o => o.state !== 'off').map(o => o.state)).toEqual(['needs-authorization', 'needs-authorization']);
     expect(resolveLarkCliHomeForTurn).not.toHaveBeenCalled();
     expect(read('bytedcli')).not.toContain('local-requester');
     expect(read('bytedcli')).toContain("BOTMUX_IDENTITY_MODE='denied'");
@@ -660,7 +590,7 @@ describe('delegated identity (signed cross-bot dispatch)', () => {
     const out = await publishDelegated(['bytedcli'], { enabled: true, tools: ['bytedcli'] });
     expect(out.find(o => o.tool === 'bytedcli')?.state).toBe('needs-authorization');
     expect(read('bytedcli')).toContain("BOTMUX_IDENTITY_MODE='denied'");
-    expect(read('bytedcli')).toContain('delegated bytedcli execution refused');
+    expect(read('bytedcli')).toContain('[reason=platform_not_authorized]');
   });
 
   it('a malformed dispatch union_id is never sent to the platform', async () => {
@@ -668,7 +598,7 @@ describe('delegated identity (signed cross-bot dispatch)', () => {
       botConfig: botConfig({ enabled: true, tools: ['bytedcli'], credentialSource: 'platform' }), sessionDataDir: dir, sessionId: SESSION,
       senderOpenId: undefined, delegatedIdentity: { ...delegated(['bytedcli']), unionId: 'ou_requester' }, turnId: 'om_d',
     });
-    expect(out.find(o => o.tool === 'bytedcli')?.state).toBe('needs-authorization');
+    expect(out.find(o => o.tool === 'bytedcli')?.state).toBe('unavailable');
     expect(grantCalls).toEqual([]);
   });
 });
@@ -760,5 +690,42 @@ describe('machine authorization revocation during publication', () => {
     expect(outcomes.every(outcome => outcome.state === 'off')).toBe(true);
     expect(recallProvenIdentityContent(dir, SESSION, 'revoke-overlap', 'bytedcli')).toBeUndefined();
     expect(existsSync(sessionIdentityPath(dir, SESSION, 'bytedcli'))).toBe(false);
+  });
+});
+describe('regional tools with platform grants', () => {
+  it('rejects a larkdev platform grant that contains no regional JWT', async () => {
+    const result = await requestCredentialGrant({
+      tool: 'larkdev', unionId: 'on_alice', appId: APP, sessionId: SESSION, turnId: 'om_empty',
+    }, {
+      binding: BINDING,
+      http: { post: async () => ({ status: 200, json: {
+        ok: true, tool: 'larkdev', unionId: 'on_alice', expiresAt: Date.now() + 60_000,
+        variables: {},
+      } }) },
+    });
+    expect(result).toMatchObject({ ok: false, reason: 'invalid_response' });
+  });
+
+  it('publishes only the larkdev sites granted to this human', async () => {
+    grantResponse = { ok: true, value: {
+      tool: 'larkdev', unionId: 'on_alice', expiresAt: Date.now() + 60_000,
+      variables: { BYTECLOUD_CLI_API_JWT_TOKEN_I18N_BD: 'alice-bd' },
+    } };
+    const out = await publish(botConfig({ enabled: true, tools: ['larkdev'], credentialSource: 'platform' }), ALICE);
+    expect(out.find(o => o.tool === 'larkdev')?.state).toBe('user');
+    const body = readFileSync(sessionIdentityPath(dir, SESSION, 'larkdev'), 'utf8');
+    expect(body).toContain("BYTECLOUD_CLI_API_JWT_TOKEN_I18N_BD='alice-bd'");
+    expect(body).not.toContain('BYTECLOUD_CLI_API_JWT_TOKEN_CN=');
+    expect(grantCalls[0]).toMatchObject({ tool: 'larkdev', unionId: 'on_alice' });
+  });
+
+  it('keeps an unscoped platform JWT unscoped and publishes its Codebase companion', async () => {
+    grantResponse = granted('bytedcli');
+    await publish(botConfig({ enabled: true, tools: ['bytedcli'], credentialSource: 'platform' }), ALICE);
+    expect(read('bytedcli')).toContain("BYTEDCLI_USER_CLOUD_JWT='cloud-jwt'");
+    expect(read('bytedcli')).not.toContain('BYTECLOUD_CLI_API_JWT_TOKEN_CN=');
+    const companion = readFileSync(sessionIdentityPath(dir, SESSION, 'codebase'), 'utf8');
+    expect(companion).toContain("CODEBASE_CLI_USER_JWT='code-jwt'");
+    expect(companion).toContain("BOTMUX_IDENTITY_OPEN_ID='ou_alice'");
   });
 });

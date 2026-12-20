@@ -52,7 +52,7 @@ function fixture(options: { hook?: (command: string, phase: 'before' | 'after', 
       { cwd, env: { ...process.env, GIT_CONFIG_COUNT: '0', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8' });
     if (result.status !== 0) throw new Error(result.stderr); return result.stdout.trim();
   };
-  git(source, 'init', '-b', 'master'); git(remote, 'init', '--bare');
+  git(source, 'init'); git(source, 'symbolic-ref', 'HEAD', 'refs/heads/master'); git(remote, 'init', '--bare'); git(remote, 'symbolic-ref', 'HEAD', 'refs/heads/master');
   writeFileSync(join(source, 'file.txt'), 'base'); git(source, 'add', '.'); git(source, 'commit', '-m', 'base');
   const base = git(source, 'rev-parse', 'HEAD'); git(source, 'push', remote, 'master');
   writeFileSync(join(source, 'file.txt'), 'new'); git(source, 'add', '.'); git(source, 'commit', '-m', 'new');

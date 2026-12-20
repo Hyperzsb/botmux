@@ -16,8 +16,9 @@ import {
   type CredentialRequestReplyAnchor,
   type CredentialRequestResult,
 } from '../platform/credential-request-client.js';
-import { withHardTimeout } from '../platform/credential-grant-client.js';
-import { TRIGGER_USER_AUTH_TOOLS, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
+import { withHardTimeout, type HostedTurnGrantSource } from '../platform/credential-grant-client.js';
+import { TRIGGER_USER_AUTH_TOOLS, toolsForCapabilities, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
+import { isInvalidToolIdentity } from '../services/tool-identity-config.js';
 import { logger } from '../utils/logger.js';
 import { capabilityOfTool, policyFromConfig } from './identity-policy.js';
 import {
@@ -62,7 +63,7 @@ export type PlatformAuthorizationRequestResult =
   | { kind: 'unavailable'; guardRefused?: true; writeOutcomeUnknown?: true };
 
 export interface PlatformAuthorizationRequestArgs {
-  botConfig: Pick<BotConfig, 'larkAppId' | 'larkTransport' | 'triggerUserAuth'>;
+  botConfig: Pick<BotConfig, 'larkAppId' | 'larkTransport' | 'triggerUserAuth' | 'toolIdentity' | 'toolIdentityInvalid'>;
   /** Hosted source binding; direct callers may omit both. */
   sessionId?: string;
   turnId?: string;
@@ -143,12 +144,33 @@ function asRepeat(answer: PlatformAuthorizationRequestResult): PlatformAuthoriza
     : answer.kind === 'undeliverable' || answer.kind === 'request_cap' ? { ...answer, repeat: true } : answer;
 }
 
-/** Every platform-backed tool the bot runs as the person: one card covers all of them. */
-function platformTools(botConfig: Pick<BotConfig, 'triggerUserAuth'>): TriggerUserAuthTool[] {
-  const { capabilities, credentialSources } = policyFromConfig(botConfig.triggerUserAuth);
+/** Every platform-backed tool the bot runs as the person: one card covers all of them.
+ *  Per-turn sender policy owns its tools; otherwise a valid fixed assignment
+ *  owns its tools for that exact user only. */
+function platformTools(
+  botConfig: Pick<BotConfig, 'larkAppId' | 'triggerUserAuth' | 'toolIdentity' | 'toolIdentityInvalid'>,
+  openId?: string,
+): TriggerUserAuthTool[] {
+  const config = botConfig.triggerUserAuth;
+  const { capabilities, credentialSources } = policyFromConfig(config);
+  // larkdev is explicit opt-in: capability-derived tool lists never add it.
+  const governedTools = new Set<TriggerUserAuthTool>(config?.enabled
+    ? config.capabilities !== undefined
+      ? toolsForCapabilities(config.capabilities)
+      : config.tools ?? []
+    : []);
+  const fixed = openId && botConfig.toolIdentityInvalid === undefined
+    && botConfig.toolIdentity && !isInvalidToolIdentity(botConfig.toolIdentity)
+    && botConfig.toolIdentity.user.larkAppId === botConfig.larkAppId
+    && botConfig.toolIdentity.user.openId === openId
+    && botConfig.toolIdentity.credentialSource !== 'local'
+    ? botConfig.toolIdentity : null;
   return TRIGGER_USER_AUTH_TOOLS.filter(tool => {
-    const capability = capabilityOfTool(tool);
-    return capabilities.has(capability) && credentialSources[capability] !== 'local';
+    if (governedTools.has(tool)) {
+      const capability = capabilityOfTool(tool);
+      return capabilities.has(capability) && credentialSources[capability] !== 'local';
+    }
+    return !!fixed && fixed.tools.includes(tool);
   });
 }
 
@@ -169,7 +191,7 @@ export async function askPlatformToAuthorize(
   while (true) {
     // A cached/shared answer is never a substitute for this caller's own fence.
     if (!callerAllowed(args)) return { kind: 'unavailable' };
-    const tools = platformTools(args.botConfig).filter(tool => !args.tools || args.tools.includes(tool));
+    const tools = platformTools(args.botConfig, args.openId).filter(tool => !args.tools || args.tools.includes(tool));
     if (!tools.length) return { kind: 'unavailable' };
     const scopes = tools.includes('lark-cli') ? [...new Set(args.scopes ?? [])].sort() : [];
     // A platform-DM card is shared across turns. An in-place card belongs to the
@@ -218,7 +240,7 @@ async function ask(
   if (!callerAllowed(args)) return { kind: 'unavailable', guardRefused: true };
   // A hot edit can change another tool's route without cancelling the Lark
   // request. Do not send a card with a tool set that belongs to the old policy.
-  const liveTools = platformTools(args.botConfig).filter(tool => !args.tools || args.tools.includes(tool));
+  const liveTools = platformTools(args.botConfig, args.openId).filter(tool => !args.tools || args.tools.includes(tool));
   if (liveTools.length !== tools.length || liveTools.some((tool, index) => tool !== tools[index])) {
     return { kind: 'unavailable' };
   }

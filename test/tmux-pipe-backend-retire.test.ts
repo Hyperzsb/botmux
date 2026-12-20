@@ -17,11 +17,13 @@ import { setStartupTmuxRetrySleepForTests, TmuxPipeBackend } from '../src/adapte
 import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
 import { isTransientStartupFailure } from '../src/core/worker-startup-retry.js';
 import { rmSandboxScratch } from './helpers/rm-sandbox-scratch.js';
+import { defaultTmuxServerConflictsWithPrivateFixture } from './helpers/environment-capabilities.js';
 
 let realTmux: string | undefined;
 try { realTmux = execFileSync('which', ['tmux'], { encoding: 'utf8' }).trim(); } catch { /* optional */ }
+const defaultTmuxBlocked = Boolean(realTmux) && defaultTmuxServerConflictsWithPrivateFixture();
 
-describe.skipIf(!realTmux)('TmuxPipeBackend.retireSessionCreatedBySpawn', () => {
+describe.skipIf(!realTmux || defaultTmuxBlocked)('TmuxPipeBackend.retireSessionCreatedBySpawn', () => {
   let dir: string;
   let socket: string;
   const saved: Record<string, string | undefined> = {};

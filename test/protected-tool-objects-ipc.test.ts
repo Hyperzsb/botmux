@@ -82,7 +82,7 @@ beforeEach(() => {
     session: { sessionId: SID, status: 'active', scope: 'thread', rootMessageId: 'om_root', protectedResults: true },
     worker: { pid: 1234, killed: false, exitCode: null, connected: true },
     reportedIdentityModel: { model: 'single', sandboxEngaged: true, loopbackShared: true, workerPid: 1234, workerGeneration: 1, reportedAt: 100 },
-    initConfig: { protectedResults: true, sandbox: 'oncall', backendType: 'pty', chatId: CHAT, sessionId: SID, larkAppId: APP },
+    initConfig: { protectedResults: true, sandbox: 'oncall', backendType: 'pty', chatId: CHAT, sessionId: SID, larkAppId: APP, larkToolBinding: true },
     managedTurnOrigin: { turnId: TURN, capability: 'component', callerOpenId: 'ou_actor',
       trustedCaller: { senderType: 'user', requestLarkAppId: APP, requestUserOpenId: 'ou_actor', requestUserUnionId: 'on_actor' } },
   } as unknown as DaemonSession;

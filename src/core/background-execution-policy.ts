@@ -34,7 +34,12 @@ export function backgroundCredentialPolicyKey(bot: BotConfig): string {
     ? { ...rest, fallback: legacyFallback ?? 'bot-identity', ...(capabilities ? { capabilities: [...capabilities].sort() } : {}) }
     : null;
   return computeInputHash({ triggerUserAuth,
-    larkToolBinding: bot.larkToolBinding ?? true, apiOnly: bot.apiOnly ?? false });
+    larkToolBinding: bot.larkToolBinding === true,
+    ...(bot.automationIdentity != null ? { automationIdentity: bot.automationIdentity } : {}),
+    ...(bot.automationIdentityInvalid != null ? { automationIdentityInvalid: bot.automationIdentityInvalid } : {}),
+    ...(bot.toolIdentity != null ? { toolIdentity: bot.toolIdentity } : {}),
+    ...(bot.toolIdentityInvalid != null ? { toolIdentityInvalid: bot.toolIdentityInvalid } : {}),
+    apiOnly: bot.apiOnly ?? false });
 }
 
 /** Only task definition and authorization belong here. rootMessageId is
@@ -48,6 +53,7 @@ export function backgroundAuthorityKey(task: ScheduledTask): string {
     // Creator/claimant identify the human whose credentials the job may use.
     ownerOpenId: task.ownerOpenId, ownerUnionId: task.ownerUnionId,
     creatorLarkAppId: task.creatorLarkAppId, runAsClaim: task.runAsClaim,
+    runAsUser: task.runAsUser ?? null,
     // Editing work or its scheduling definition requires a new registration.
     prompt: task.prompt, workingDir: task.workingDir, schedule: task.schedule, parsed: task.parsed,
     calendar: task.calendar, calendarDayType: task.calendarDayType,

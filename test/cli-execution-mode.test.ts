@@ -10,13 +10,17 @@ const report = { workerPid: 90, workerGeneration: 7, cliExecution: workerCliExec
 
 describe('CLI execution mode', () => {
   it.each([
-    [{}, 'managed', false],
+    [{}, 'native', true],
     [native, 'native', true],
     [managed, 'managed', true],
     [{ larkToolBinding: false }, 'native', true],
     [{ larkToolBinding: false, triggerUserAuth: { enabled: true, tools: [], capabilities: [] } }, 'native', true],
     [{ larkToolBinding: true, triggerUserAuth: { enabled: false, tools: [] } }, 'managed', false],
     [{ larkToolBinding: false, triggerUserAuth: { enabled: true, tools: ['bytedcli'] } }, 'managed', false],
+    [{ triggerUserAuth: { enabled: false, tools: [] }, toolIdentity: {
+      user: { larkAppId: 'cli_a', openId: 'ou_a', unionId: 'on_a' },
+      tools: ['bytedcli'], credentialSource: 'local',
+    } }, 'managed', false],
   ] as const)('uses the explicit complete policy for %o', (config, mode, allowed) => {
     expect(configuredCliExecutionMode(config as CliExecutionConfig)).toBe(mode);
     expect(delegatedCliExecutionAllowed(config as CliExecutionConfig)).toBe(allowed);

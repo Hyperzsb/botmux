@@ -147,6 +147,9 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'sendSubstituteOwnerFinal') return sendSubstituteOwnerFinal;
   if (key === 'SubstituteOwnerSendError') return SubstituteOwnerSendError;
   if (key === 'activeSessionKey') return activeSessionKey;
+  if (key === 'turnCallerOpenIdFor' || key === 'withTurnCaller') {
+    return scope[key] ??= loadWorkerPoolFunction(key, scope);
+  }
   if (key === 'parseScheduledTurnId') return parseScheduledTurnId;
   if (key === 'scheduledSessionRun') return scheduledSessionRun;
   // PR #5164: managedAuxUiSuppressedFor consults the result-route seam; sliced

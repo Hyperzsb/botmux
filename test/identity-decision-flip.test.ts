@@ -50,6 +50,7 @@ function deps(overrides: Record<string, unknown> = {}) {
     logger: { error: vi.fn(), warn: vi.fn() },
     clearSingleIdentityArtifacts: vi.fn(),
     forgetProvenIdentityContent: vi.fn(),
+    untrackSessionBytedcliIdentityRenewals: vi.fn(),
     identityDecisionTurnIsLive: vi.fn((d: any, turnId: string) =>
       d.session.status === 'active' && !!d.worker && !d.worker.killed
       && !d.terminalIdentityTurnIds?.has(turnId)),

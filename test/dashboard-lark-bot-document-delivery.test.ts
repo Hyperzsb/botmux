@@ -20,7 +20,7 @@ async function load(extra: Record<string, unknown> = {}, failSave = false) {
     return Response.json({ ok: true });
   });
   function Harness() {
-    const [bot, setBot] = useState({ larkAppId: 'delivery/app', cliId: 'codex', triggerUserAuth: mixed, ...extra } as BotDefaultsRow);
+    const [bot, setBot] = useState({ larkAppId: 'delivery/app', cliId: 'codex', larkToolBinding: true, triggerUserAuth: mixed, ...extra } as BotDefaultsRow);
     current = bot;
     return React.createElement(TriggerUserAuthSection, {
       bot, patchBot: (_appId, patch) => setBot(previous => ({ ...previous, ...patch })),

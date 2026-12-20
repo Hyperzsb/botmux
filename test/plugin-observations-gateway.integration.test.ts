@@ -22,6 +22,8 @@ import {
   buildVcTranscriptObservation,
 } from '../src/core/plugins/observations/emitters.js';
 import { triggerSessionTurn } from '../src/core/trigger-session.js';
+import * as workerPool from '../src/core/worker-pool.js';
+import * as sessionStore from '../src/services/session-store.js';
 import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
 import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
 import { PLUGIN_OBSERVATIONS_TOKEN_ENV } from '../src/core/plugins/observations/protocol.js';
@@ -57,6 +59,7 @@ describe('plugin observations end-to-end loopback integration', () => {
     __testOnly_resetBotRegistry();
     dispatcher?.stop();
     dispatcher = undefined;
+    vi.restoreAllMocks();
     const activeServer = server;
     if (activeServer?.listening) {
       activeServer.closeAllConnections();
@@ -348,6 +351,10 @@ describe('plugin observations end-to-end loopback integration', () => {
       { includeTextPreview: true },
     );
     registerBot({ larkAppId: appId, larkAppSecret: 'fixture-secret', plugins: [pluginId] } as never);
+    // Identity preparation persists the exact-turn snapshot and publishes
+    // credentials; this test only exercises observation emission.
+    vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => {});
+    vi.spyOn(workerPool, 'prepareExternalTurnIdentity').mockResolvedValue(undefined);
 
     dispatcher = new PluginObservationDispatcher();
     __testOnly_setPluginObservationDispatcher(dispatcher);

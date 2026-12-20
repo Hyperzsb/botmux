@@ -64,6 +64,7 @@ vi.mock('../src/core/worker-pool.js', async importOriginal => ({
     state.sends.push({ ds, input });
     return true;
   },
+  prepareExternalTurnIdentity: vi.fn(async () => {}),
   getCurrentCliVersion: () => 'test',
 }));
 vi.mock('../src/services/message-queue.js', () => ({ ensureQueue: vi.fn() }));

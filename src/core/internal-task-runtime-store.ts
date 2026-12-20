@@ -406,7 +406,7 @@ export class InternalTaskRuntimeStore {
         const request=r as Record<string,unknown>;
         if (Object.keys(request).some(k=>!['kind','provider','scopes','tenant','question'].includes(k))
           || request.kind !== (p.reason==='credential_needed'?'authentication':'confirmation')
-          || request.provider !== undefined && !['lark-cli','bytedcli','meego','codebase','bitscli'].includes(request.provider as string)
+          || request.provider !== undefined && !['lark-cli','bytedcli','larkdev','meego','codebase','bitscli'].includes(request.provider as string)
           || request.scopes !== undefined && (!Array.isArray(request.scopes) || !request.scopes.every(s=>typeof s==='string' && s.trim()))
           || request.tenant !== undefined && (typeof request.tenant!=='string' || !request.tenant.trim())
           || request.question !== undefined && (typeof request.question!=='string' || !request.question.trim())) return 'rejected';

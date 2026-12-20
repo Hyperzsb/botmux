@@ -12,6 +12,7 @@ import {
   type RuntimeIdentity, type SessionEventContext, type ContractEvent, type ExecutionRef, type ExecutionContract, type ExecutionPhase, type ControlKind,
   type ControlOperation, type RuntimeContract, type RuntimeExecutionContinuation, type RuntimeExecutionContinuationFailure,
   TRAEX_CONTINUATION_BACKENDS,
+  type RuntimeRefinementProof,
   sessionContractsEnabled,
   contractTerminalStatus,
   samePhysicalRuntimeIdentity,
@@ -89,6 +90,9 @@ export class SessionController {
   flushPrimary(): Promise<void> {
     if (!sessionContractPrimary(this.ref.appId) || !this.ownerMatchesRef()) return Promise.resolve();
     const snapshot = this.store.snapshot(this.ref);
+    // Preserve caller-visible failure for the write that failed, but do not
+    // poison every later retry. Registration/refusal handshakes deliberately
+    // withhold their ACK until a subsequent primary commit succeeds.
     const pending = this.primaryQueue.catch(() => {}).then(async () => {
       if (snapshot.session.revision <= this.primaryRevision) return;
       // The owner may have been reused for another session while this flush
@@ -137,14 +141,15 @@ export class SessionController {
       && !cfg.adoptMode && !cfg.existingAppServerEndpoint && !cfg.wrapperCli
       && (TRAEX_CONTINUATION_BACKENDS as readonly string[]).includes(cfg.backendType);
   }
-  reserveBinding(bindingId: string, worker: WorkerRef, continuation?: RuntimeExecutionContinuation): RuntimeRef {
+  reserveBinding(bindingId: string, worker: WorkerRef, continuation?: RuntimeExecutionContinuation,
+    refinesBindingId?: string, physicalLineageId?: string, refinementProof?: RuntimeRefinementProof): RuntimeRef {
     const state = this.store.read(this.ref)!;
     if (!sameWorker(state.worker, worker)) throw new Error('stale_runtime_registration');
     if (continuation && !this.executionContinuationSupported()) {
       throw new Error('execution_continuation_not_supported');
     }
     const value = this.store.atomic(() => {
-      const runtime = this.store.reserveRuntime(this.ref, worker, bindingId);
+      const runtime = this.store.reserveRuntime(this.ref, worker, bindingId, refinesBindingId, physicalLineageId, refinementProof);
       if (continuation) this.store.planExecutionContinuation(this.ref, bindingId, runtime, worker, continuation);
       return runtime;
     });
@@ -152,13 +157,18 @@ export class SessionController {
   }
   /** Both hosts pass the admitted IPC event intact, with the worker from its channel. */
   bindReportedRuntime(event: Extract<WorkerToDaemon, { type: 'runtime_binding' }>, worker: WorkerRef): RuntimeContract {
-    return this.bindRuntime(event.bindingId, worker, event.identity, event.operationId, event.continuesBindingId);
+    return this.bindRuntime(event.bindingId, worker, event.identity, event.operationId, event.continuesBindingId,
+      event.refinesBindingId, event.physicalLineageId, event.refinementProof);
   }
-  bindRuntime(bindingId: string, worker: WorkerRef, identity: RuntimeIdentity, operationId?: string, continuesBindingId?: string): RuntimeContract {
+  bindRuntime(bindingId: string, worker: WorkerRef, identity: RuntimeIdentity, operationId?: string, continuesBindingId?: string,
+    refinesBindingId?: string, physicalLineageId?: string, refinementProof?: RuntimeRefinementProof): RuntimeContract {
     if (this.abortedBindings.has(bindingId)) throw new Error('runtime_reservation_abandoned');
     const existing = this.store.binding(this.ref, bindingId);
     if (existing && !this.store.bindingProducer(this.ref, bindingId, worker)) throw new Error('runtime_binding_producer_mismatch');
-    const proposed = existing ?? { ref: this.reserveBinding(bindingId, worker) };
+    if (existing && (refinesBindingId || physicalLineageId !== undefined || refinementProof)) {
+      this.reserveBinding(bindingId, worker, undefined, refinesBindingId, physicalLineageId, refinementProof);
+    }
+    const proposed = existing ?? { ref: this.reserveBinding(bindingId, worker, undefined, refinesBindingId, physicalLineageId, refinementProof) };
     const runtime = this.store.atomic(() => {
       // Only the worker's own active runtime can be continued in-process.
       const predecessor = continuesBindingId && this.store.bindingProducer(this.ref, continuesBindingId, worker)
@@ -177,7 +187,7 @@ export class SessionController {
       // Identity changes still go through bindRuntime's physical/native checks.
       const operation = enrichesActive ? state?.activeOperationId
         : continued && !state?.activeOperationId ? undefined : operationId;
-      const bound = this.store.bindRuntime(this.ref, proposed.ref, worker, identity, operation, continued);
+      const bound = this.store.bindRuntime(this.ref, proposed.ref, worker, identity, operation, continued, bindingId);
       if (continued && !sameRuntime(continued, bound.ref) && sameRuntime(this.store.read(this.ref)?.activeRuntime, bound.ref)) {
         this.store.continueRuntime(this.ref, continued, bound.ref, worker);
         this.store.inheritExecutionContinuation(this.ref, continuesBindingId!, bindingId, worker);
@@ -558,7 +568,10 @@ export class SessionController {
     // Native conversation IDs and frozen-CLI observations describe the runtime,
     // not execution acceptance. Never reconstruct/mint execution authority from
     // their display-only turnIds.
-    if (message.type !== 'cli_session_id' && message.type !== 'cli_frozen' && !context.scope.execution && typeof message.turnId === 'string' && context.scope.runtime && this.store.authorizedProducer(this.ref, context.scope.runtime, channel)) {
+    // Identity-model turnId is only a replay hint for publication after a
+    // model flip. The decision belongs to the spawn/binding, not to the
+    // queued opening execution, which intentionally has not been accepted yet.
+    if (message.type !== 'cli_session_id' && message.type !== 'cli_frozen' && message.type !== 'session_identity_decision' && !context.scope.execution && typeof message.turnId === 'string' && context.scope.runtime && this.store.authorizedProducer(this.ref, context.scope.runtime, channel)) {
       // Scenario 3B late-recovery final_output carries a synthetic `late-recovery-*`
       // turnId anchored to `replyTurnId`. Attach `execution_output` to the
       // originating execution instead of minting an unclosed synthetic contract.
@@ -590,9 +603,16 @@ export class SessionController {
     // submitted runtime, while the frame observes the continued live runtime.
     // Unrelated/replaced-process executions still lose scope and are fenced by
     // the gateway below; no execution is minted from an unknown turnId.
-    if (message.type === 'screen_update' && context.scope.runtime && context.scope.execution
-      && !this.sameOrContinuedRuntime(this.store.execution(this.ref, context.scope.execution.executionId)?.runtime, context.scope.runtime, channel)) {
-      delete context.scope.execution;
+    if (message.type === 'screen_update' && context.scope.runtime && context.scope.execution) {
+      const execution = this.store.execution(this.ref, context.scope.execution.executionId);
+      // A live execution must keep its scope so the gateway rejects an
+      // unproven runtime transfer instead of silently admitting the frame.
+      // A terminal execution on the same/continued runtime keeps its scope as
+      // display attribution for the closing screen frame.
+      if (!execution?.runtime || ((execution.terminal || ['succeeded', 'failed', 'cancelled'].includes(execution.phase))
+        && !this.sameOrContinuedRuntime(execution.runtime, context.scope.runtime, channel))) {
+        delete context.scope.execution;
+      }
     }
     const continuationFailure = message.continuationFailure as RuntimeExecutionContinuationFailure | undefined;
     if (continuationFailure !== undefined) {

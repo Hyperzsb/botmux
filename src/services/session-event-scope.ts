@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { sameRuntime, sameExecution, type ContractSessionRef, type WorkerRef, type RuntimeRef, type ExecutionRef, type SessionEventContext, type RuntimeIdentity, type ExecutionAdmissionState, type RuntimeExecutionContinuationFailure } from './session-contract.js';
+import { sameRuntime, sameExecution, type ContractSessionRef, type WorkerRef, type RuntimeRef, type ExecutionRef, type SessionEventContext, type RuntimeIdentity, type ExecutionAdmissionState, type RuntimeExecutionContinuationFailure, type RuntimeRefinementProof } from './session-contract.js';
 
 export interface CapturedSessionOrigin {
   bindingId: string;
@@ -11,6 +11,12 @@ export interface CapturedSessionOrigin {
 export interface RuntimeEventBinding {
   bindingId: string;
   physicalId: string;
+  /** Direct semantic predecessor within the same physical CLI lineage. */
+  refinesBindingId?: string;
+  refinementProof?: RuntimeRefinementProof;
+  /** In-process continuation predecessor when the binding took a new physical id. */
+  continuesBindingId?: string;
+  identityRefinementAuthorization?: { from: RuntimeIdentity; to: RuntimeIdentity };
   runtime?: RuntimeRef;
   proposedRuntime?: RuntimeRef;
   operationId?: string;
@@ -20,6 +26,11 @@ export interface RuntimeEventBinding {
   continuation?: import('./session-contract.js').RuntimeExecutionContinuation;
 }
 interface Context { binding?: RuntimeEventBinding; execution?: ExecutionRef; operationId?: string }
+interface PendingRuntimeReady {
+  physicalId: string;
+  bindingId: string;
+  callback: () => void;
+}
 
 /** Async work keeps the binding it was created under. Live physical screen
  * callbacks opt in separately; old async callbacks never borrow current state. */
@@ -34,13 +45,26 @@ export class WorkerSessionEventScope {
   private current?: RuntimeEventBinding;
   private readonly predecessors = new Map<string, RuntimeEventBinding | undefined>();
   private readonly aborted = new Set<string>();
+  private readonly retired = new Set<string>();
   private readonly abortReports = new Map<string, { timer?: ReturnType<typeof setTimeout> }>();
   private readonly failureReports = new Map<string, { execution: ExecutionRef; timer?: ReturnType<typeof setTimeout> }>();
+  private readonly readyDenied = new Set<string>();
+  private pendingReady?: PendingRuntimeReady;
   private sequence = 0;
   constructor(readonly session: ContractSessionRef, readonly worker: WorkerRef) {}
-  beginRuntime(operationId?: string, physicalId: string = randomUUID()): RuntimeEventBinding {
-    const value: RuntimeEventBinding = { bindingId: randomUUID(), physicalId, ...(operationId ? { operationId } : {}) };
-    this.predecessors.set(value.bindingId, this.current);
+  beginRuntime(operationId?: string, physicalId: string = randomUUID(), refinementProof?: RuntimeRefinementProof,
+    continuesBindingId?: string): RuntimeEventBinding {
+    const predecessor = this.current;
+    const value: RuntimeEventBinding = { bindingId: randomUUID(), physicalId,
+      ...(predecessor?.physicalId === physicalId && refinementProof
+        ? { refinesBindingId: predecessor.bindingId, refinementProof } : {}),
+      ...(continuesBindingId ? { continuesBindingId } : {}),
+      ...(operationId ? { operationId } : {}) };
+    if (this.pendingReady) {
+      if (this.pendingReady.physicalId === physicalId) this.pendingReady.bindingId = value.bindingId;
+      else this.pendingReady = undefined;
+    }
+    this.predecessors.set(value.bindingId, predecessor);
     this.bindings.set(value.bindingId, value); this.current = value; return value;
   }
   assign(bindingId: string, runtime: RuntimeRef): boolean {
@@ -52,7 +76,7 @@ export class WorkerSessionEventScope {
   bindingById(bindingId: string): RuntimeEventBinding | undefined { return this.bindings.get(bindingId); }
   bindingSharesCurrentProcess(bindingId: string): boolean {
     const binding = this.bindings.get(bindingId);
-    return !!binding && !!this.current && binding.physicalId === this.current.physicalId;
+    return !!binding && !!this.current && this.continues(this.current, binding);
   }
   restoreAfterAbortedStart(binding: RuntimeEventBinding, previous?: RuntimeEventBinding): void {
     if (binding.runtime) return;
@@ -60,8 +84,16 @@ export class WorkerSessionEventScope {
     this.aborted.add(binding.bindingId);
     if (this.current !== binding) return;
     let source = this.predecessors.get(binding.bindingId);
-    while (source && this.aborted.has(source.bindingId)) source = this.predecessors.get(source.bindingId);
+    while (source && (this.aborted.has(source.bindingId) || this.retired.has(source.bindingId))) source = this.predecessors.get(source.bindingId);
     this.current = source;
+  }
+  retireBinding(bindingId: string): boolean {
+    const binding = this.bindings.get(bindingId); if (!binding) return false;
+    this.retired.add(bindingId);
+    if (this.current !== binding) return true;
+    let source = this.predecessors.get(bindingId);
+    while (source && (this.aborted.has(source.bindingId) || this.retired.has(source.bindingId))) source = this.predecessors.get(source.bindingId);
+    this.current = source; return true;
   }
   reportAbortedStart(binding: RuntimeEventBinding, report: () => void): void {
     if (!this.aborted.has(binding.bindingId) || this.abortReports.has(binding.bindingId)) return;
@@ -78,6 +110,26 @@ export class WorkerSessionEventScope {
   refuseBinding(bindingId: string): void {
     const binding = this.bindings.get(bindingId);
     if (binding) this.restoreAfterAbortedStart(binding);
+  }
+  deferReady(binding: RuntimeEventBinding, callback: () => void): boolean {
+    if (binding.runtime || this.current !== binding || this.readyDenied.has(binding.bindingId)) return false;
+    this.pendingReady = { physicalId: binding.physicalId, bindingId: binding.bindingId, callback };
+    return true;
+  }
+  discardReady(bindingId: string): boolean {
+    this.readyDenied.add(bindingId);
+    if (this.pendingReady?.bindingId !== bindingId) return false;
+    this.pendingReady = undefined;
+    return true;
+  }
+  isReadyDenied(bindingId: string): boolean { return this.readyDenied.has(bindingId); }
+  flushReady(bindingId: string): boolean {
+    const binding = this.bindings.get(bindingId); const pending = this.pendingReady;
+    if (!binding?.runtime || this.current !== binding || this.readyDenied.has(bindingId) || !pending
+      || pending.bindingId !== bindingId || pending.physicalId !== binding.physicalId) return false;
+    this.pendingReady = undefined;
+    this.run(binding, pending.callback);
+    return true;
   }
   confirmAbortedStart(bindingId: string): void {
     const pending = this.abortReports.get(bindingId); if (!pending) return;
@@ -110,7 +162,7 @@ export class WorkerSessionEventScope {
     const origin = this.storage.getStore()?.binding;
     // A semantic rebind keeps the physical CLI, so callbacks started with it still drive it.
     return !origin || origin === this.current || sameRuntime(origin.runtime, this.current?.runtime)
-      || origin.physicalId === this.current?.physicalId;
+      || this.continues(this.current, origin);
   }
   noteAdmission(state: ExecutionAdmissionState): void {
     this.knownExecutions.set(state.ref.executionId, state.ref);
@@ -224,18 +276,18 @@ export class WorkerSessionEventScope {
     // A semantic rebind keeps the physical CLI. Observers started with it still
     // own the turns it was given, whichever binding they were captured under.
     const submission = this.submissions.get(this.turnKey(turnId, dispatchAttempt));
-    if (submission) return submission === origin || sameRuntime(submission.runtime, origin.runtime) || submission.physicalId === origin.physicalId;
+    if (submission) return submission === origin || sameRuntime(submission.runtime, origin.runtime) || this.sameProcessLineage(submission, origin);
     const execution = this.executionForTurn(turnId, dispatchAttempt);
     const state = execution ? this.admissionStates.get(execution.executionId) : undefined;
     if (state?.runtime) {
       const executor = this.bindingForRuntime(state.runtime);
-      if (sameRuntime(state.runtime, origin.runtime) || executor?.physicalId === origin.physicalId) return true;
+      if (sameRuntime(state.runtime, origin.runtime) || this.sameProcessLineage(executor, origin)) return true;
       // An attempt no binding of this worker ran — a predecessor's, still in
       // the CLI this worker re-attached. Whether the live CLI's runtime is the
       // one it ran on is the host's decision: it holds the events of a binding
       // it has not confirmed yet, and refuses, visibly, an attempt it cannot
       // tie to this runtime. Older generations' observers stay silent.
-      return !executor && !!this.current && origin.physicalId === this.current.physicalId;
+      return !executor && !!this.current && this.continues(this.current, origin);
     }
     return this.isCurrentContext();
   }
@@ -253,10 +305,10 @@ export class WorkerSessionEventScope {
     const origin = this.storage.getStore()?.binding;
     if (!origin) return true;
     const submission = this.submissions.get(this.turnKey(turnId, dispatchAttempt));
-    if (submission) return submission === origin || sameRuntime(submission.runtime, origin.runtime) || submission.physicalId === origin.physicalId;
+    if (submission) return submission === origin || sameRuntime(submission.runtime, origin.runtime) || this.sameProcessLineage(submission, origin);
     const execution = this.executionForTurn(turnId, dispatchAttempt);
     const state = execution ? this.admissionStates.get(execution.executionId) : undefined;
-    if (state?.runtime) return sameRuntime(state.runtime, origin.runtime) || this.bindingForRuntime(state.runtime)?.physicalId === origin.physicalId;
+    if (state?.runtime) return sameRuntime(state.runtime, origin.runtime) || this.sameProcessLineage(this.bindingForRuntime(state.runtime), origin);
     return this.isCurrentContext();
   }
   isExecutionSettled(turnId: string, dispatchAttempt?: number): boolean {
@@ -309,26 +361,32 @@ export class WorkerSessionEventScope {
     return ((...args: Parameters<T>) => this.storage.run(captured, () => callback(...args))) as T;
   }
   bindLivePhysical<T extends (...args: any[]) => any>(callback: T): T {
-    const physicalId = (this.storage.getStore()?.binding ?? this.current)?.physicalId;
+    const captured = this.storage.getStore()?.binding ?? this.current;
     return ((...args: Parameters<T>) => {
-      if (!this.current || this.current.physicalId !== physicalId) return;
+      if (!this.current || !captured || !this.continues(this.current, captured)) return;
       return this.run(this.current, () => callback(...args));
     }) as T;
   }
   bindExecutionEvent<T extends (...args: any[]) => any>(callback: T,
     select?: (args: Parameters<T>) => { turnId?: string; dispatchAttempt?: number; origin?: CapturedSessionOrigin }): T {
     const captured = this.storage.getStore() ?? { binding: this.current };
-    const physicalId = captured.binding?.physicalId;
+    const capturedBinding = captured.binding;
+    const matchesCaptured = (binding: RuntimeEventBinding | undefined): boolean => !!capturedBinding
+      && this.sameProcessLineage(binding, capturedBinding);
     return ((...args: Parameters<T>) => {
       const selected = select?.(args);
       let context = this.storage.getStore();
-      if (context?.binding?.physicalId !== physicalId) context = undefined;
+      if (context?.binding) {
+        if (!matchesCaptured(context.binding)) context = undefined;
+      } else if (capturedBinding) {
+        context = undefined;
+      }
       if (selected?.origin) {
         const binding = this.bindings.get(selected.origin.bindingId);
-        if (!binding || binding.physicalId !== physicalId) return;
+        if (!binding || !matchesCaptured(binding)) return;
         context = { binding, execution: selected.origin.execution, operationId: selected.origin.operationId };
       } else if (selected?.turnId) {
-        const candidates = [...this.origins.values()].flat().filter(value => value.binding.physicalId === physicalId
+        const candidates = [...this.origins.values()].flat().filter(value => matchesCaptured(value.binding)
           && value.execution.turnId === selected.turnId && (selected.dispatchAttempt === undefined || value.execution.dispatchAttempt === selected.dispatchAttempt));
         const unique = new Map(candidates.map(value => [value.execution.executionId, value]));
         if (unique.size === 1) { const value = [...unique.values()][0]; context = { binding: value.binding, execution: value.execution }; }
@@ -351,7 +409,7 @@ export class WorkerSessionEventScope {
   rememberObservedExecution(bindingId: string, runtime: RuntimeRef, execution: ExecutionRef): void {
     const source = this.bindings.get(bindingId);
     if (!source) return;
-    let binding = [...this.bindings.values()].find(value => value.physicalId === source.physicalId && sameRuntime(value.runtime, runtime));
+    let binding = [...this.bindings.values()].find(value => this.sameProcessLineage(value, source) && sameRuntime(value.runtime, runtime));
     if (!binding) {
       binding = { bindingId: randomUUID(), physicalId: source.physicalId, runtime: structuredClone(runtime) };
       this.bindings.set(binding.bindingId, binding);
@@ -363,7 +421,7 @@ export class WorkerSessionEventScope {
     // The daemon bound the attempt to the runtime it was submitted under.
     // Within one physical CLI that outranks the binding a callback captured.
     const submission = turnId ? this.submissions.get(this.turnKey(turnId, dispatchAttempt)) : undefined;
-    if (turnId && active?.binding && submission && submission !== active.binding && submission.physicalId === active.binding.physicalId) {
+    if (turnId && active?.binding && submission && submission !== active.binding && this.sameProcessLineage(submission, active.binding)) {
       const execution = this.executionForTurn(turnId, dispatchAttempt);
       if (execution) return this.snapshot(submission, execution);
     }
@@ -373,18 +431,20 @@ export class WorkerSessionEventScope {
       const binding = runtime ? this.bindingForRuntime(runtime) : undefined;
       // Observer grants retain the original runtime even if a successor has
       // already entered this physical CLI before the restored terminal drains.
-      if (binding && binding.physicalId === active.binding.physicalId) return this.snapshot(binding, execution);
+      if (binding && this.sameProcessLineage(binding, active.binding)) return this.snapshot(binding, execution);
     }
     if (active?.binding && active.execution && (!turnId || active.execution.turnId === turnId)) return this.snapshot(active.binding, active.execution);
     if (turnId) {
       const values = this.origins.get(this.turnKey(turnId, dispatchAttempt)) ?? [];
-      const inBinding = active?.binding ? values.filter(value => value.binding === active.binding) : values;
+      const inBinding = active?.binding ? values.filter(value => this.sameProcessLineage(value.binding, active.binding)) : values;
       if (inBinding.length === 1) return this.snapshot(inBinding[0].binding, inBinding[0].execution);
       if (inBinding.length > 1) {
         const sameExecutionAndProcess = new Set(inBinding.map(value => value.execution.executionId)).size === 1
-          && new Set(inBinding.map(value => value.binding.physicalId)).size === 1;
+          && inBinding.every(value => this.sameProcessLineage(value.binding, inBinding[0].binding));
         if (!sameExecutionAndProcess) return undefined;
-        const picked = (this.current && inBinding.find(value => value.binding === this.current)) ?? inBinding[inBinding.length - 1];
+        const picked = (this.current && inBinding.find(value => value.binding === this.current))
+          ?? inBinding.find(value => !!this.current && this.sameProcessLineage(this.current, value.binding))
+          ?? inBinding[inBinding.length - 1];
         return this.snapshot(picked.binding, picked.execution);
       }
     }
@@ -418,7 +478,7 @@ export class WorkerSessionEventScope {
     const current = this.current;
     if (!current) return undefined;
     const captured = this.storage.getStore()?.binding;
-    if (captured && captured.physicalId !== current.physicalId) return undefined;
+    if (captured && !this.continues(current, captured)) return undefined;
     return this.snapshot(current);
   }
   /**
@@ -441,13 +501,13 @@ export class WorkerSessionEventScope {
     const context = this.storage.getStore();
     const captured = context?.binding;
     const current = this.current;
-    if (!captured || !current || captured.physicalId !== current.physicalId) return undefined;
+    if (!captured || !current || !this.continues(current, captured)) return undefined;
     let binding: RuntimeEventBinding | undefined = current;
-    while (binding?.physicalId === current.physicalId) {
+    while (binding && this.continues(current, binding)) {
       if (binding.runtime && !this.aborted.has(binding.bindingId)) break;
       binding = this.predecessors.get(binding.bindingId);
     }
-    const target = binding?.physicalId === current.physicalId && binding.runtime && !this.aborted.has(binding.bindingId)
+    const target = binding && this.continues(current, binding) && binding.runtime && !this.aborted.has(binding.bindingId)
       ? binding
       : captured;
     const execution = context.execution && (!turnId || (context.execution.turnId === turnId && context.execution.dispatchAttempt === dispatchAttempt))
@@ -465,9 +525,9 @@ export class WorkerSessionEventScope {
     const current = this.current;
     if (!current) return undefined;
     const captured = this.storage.getStore()?.binding;
-    if (captured && captured.physicalId !== current.physicalId) return undefined;
+    if (captured && !this.continues(current, captured)) return undefined;
     let binding: RuntimeEventBinding | undefined = current;
-    while (binding?.physicalId === current.physicalId) {
+    while (binding && this.continues(current, binding)) {
       if (binding.runtime && !this.aborted.has(binding.bindingId)) return this.snapshot(binding);
       binding = this.predecessors.get(binding.bindingId);
     }
@@ -491,7 +551,7 @@ export class WorkerSessionEventScope {
     const observed = this.storage.getStore()?.binding
       ?? (turnId ? this.submissions.get(this.turnKey(turnId, dispatchAttempt)) : undefined);
     if (!observed) return undefined;
-    const binding = this.current?.physicalId === observed.physicalId ? this.current : observed;
+    const binding = this.current && this.continues(this.current, observed) ? this.current : observed;
     return { bindingId: binding.bindingId, ...(binding.runtime ? { runtime: structuredClone(binding.runtime) } : {}) };
   }
   capture(): CapturedSessionOrigin | undefined {
@@ -515,6 +575,23 @@ export class WorkerSessionEventScope {
         ...((value?.operationId ?? this.storage.getStore()?.operationId ?? (value && this.bindings.get(value.bindingId)?.operationId))
           ? { operationId: value?.operationId ?? this.storage.getStore()?.operationId ?? (value && this.bindings.get(value.bindingId)?.operationId) } : {}) },
     };
+  }
+  /** Directional in-process lineage: `descendant` is the same binding, shares
+   * its physical CLI, or continues it through runtime_binding
+   * `continuesBindingId` links. */
+  private continues(descendant: RuntimeEventBinding | undefined, ancestor: RuntimeEventBinding | undefined): boolean {
+    if (!descendant || !ancestor) return false;
+    const seen = new Set<string>();
+    let binding: RuntimeEventBinding | undefined = descendant;
+    while (binding && !seen.has(binding.bindingId)) {
+      if (binding === ancestor || binding.physicalId === ancestor.physicalId) return true;
+      seen.add(binding.bindingId);
+      binding = binding.continuesBindingId ? this.bindings.get(binding.continuesBindingId) : undefined;
+    }
+    return false;
+  }
+  private sameProcessLineage(left: RuntimeEventBinding | undefined, right: RuntimeEventBinding | undefined): boolean {
+    return this.continues(left, right) || this.continues(right, left);
   }
   private snapshot(binding: RuntimeEventBinding, execution?: ExecutionRef): CapturedSessionOrigin {
     const context = this.storage.getStore();

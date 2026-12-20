@@ -16,14 +16,15 @@ describe('Bot document delivery eligibility', () => {
     expect(enabled({ triggerUserAuth: mixed })).toBe(false);
     expect(enabled({ triggerUserAuth: mixed, larkBotDocumentDelivery: false })).toBe(false);
     expect(enabled({ triggerUserAuth: mixed, larkBotDocumentDelivery: 'true' as unknown as boolean })).toBe(false);
-    expect(enabled({ triggerUserAuth: mixed, larkBotDocumentDelivery: true })).toBe(true);
+    expect(enabled({ triggerUserAuth: mixed, larkBotDocumentDelivery: true, larkToolBinding: true })).toBe(true);
   });
 
   it.each(ineligiblePolicies)('keeps the dormant opt-in ineffective for an ineligible policy %j', triggerUserAuth => {
-    expect(enabled({ triggerUserAuth, larkBotDocumentDelivery: true })).toBe(false);
+    expect(enabled({ triggerUserAuth, larkBotDocumentDelivery: true, larkToolBinding: true })).toBe(false);
   });
 
-  it('requires application binding while keeping explicit and inherited binding equivalent', () => {
+  it('requires explicit application binding', () => {
+    expect(enabled({ triggerUserAuth: mixed, larkBotDocumentDelivery: true })).toBe(false);
     expect(enabled({ triggerUserAuth: mixed, larkBotDocumentDelivery: true, larkToolBinding: false })).toBe(false);
     expect(enabled({ triggerUserAuth: mixed, larkBotDocumentDelivery: true, larkToolBinding: true })).toBe(true);
   });

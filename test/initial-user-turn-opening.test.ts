@@ -551,7 +551,7 @@ describe('empty-started session — first real business turn must use the new-to
       resume: true,
       larkAppId: APP,
       larkAppSecret: 's',
-      triggerUserAuth: { enabled: true, tools: ['lark-cli'] },
+      triggerUserAuth: { enabled: true, tools: ['lark-cli'], legacyFallback: 'bot-identity' },
       larkToolBinding: false,
     };
     const bot = registerBot({
@@ -559,7 +559,7 @@ describe('empty-started session — first real business turn must use the new-to
       larkAppSecret: 's',
       cliId: 'codex',
       larkToolBinding: false,
-      triggerUserAuth: { enabled: true, tools: ['lark-cli'] },
+      triggerUserAuth: { enabled: true, tools: ['lark-cli'], legacyFallback: 'bot-identity' },
       allowedUsers: [OWNER],
       oncallChats: [{ chatId: CHAT, workingDir: '/tmp' }],
     });
@@ -573,7 +573,7 @@ describe('empty-started session — first real business turn must use the new-to
     const opening = liveInputs()[0]!.content;
     expect(opening).not.toContain('<botmux_lark_tool>');
     expect(opening).toContain('<botmux_credentials>');
-    expect(opening).not.toContain('启用按当前消息发起人身份注入授权');
+    expect(opening).toContain('已为 lark-cli 启用按当前消息发起人身份注入授权');
   });
 
   it('live resumed Codex follow-up omits repeated <botmux_formatting> and <session_id> while keeping <botmux_reminder>', async () => {

@@ -298,8 +298,8 @@ describe('machine revocation with real local state and remote barriers', () => {
     const real = join(secondDir, 'fixture-tool'), wrapper = join(secondDir, tool);
     writeFileSync(real, '#!/bin/sh\nprintf executed\n', { mode: 0o700 });
     writeFileSync(wrapper, renderIdentityWrapper(tool, real, 'single'), { mode: 0o700 });
-    writeSessionIdentity(secondDir, sessionId, { tool: 'bytedcli', cloudJwt: 'fixture', codeJwt: 'fixture', openId: secondOpenId, turnId: 'previous' }, 'single');
-    writeSessionIdentity(secondDir, sessionId, { tool: 'lark-cli', appId: 'cli_second_daemon_fixture', userAccessToken: 'fixture', openId: secondOpenId, turnId: 'previous' }, 'single');
+    writeSessionIdentity(secondDir, sessionId, { tool: 'bytedcli', cloudJwt: 'fixture', codeJwt: 'fixture', openId: secondOpenId, turnId: 'current' }, 'single');
+    writeSessionIdentity(secondDir, sessionId, { tool: 'lark-cli', appId: 'cli_second_daemon_fixture', userAccessToken: 'fixture', openId: secondOpenId, turnId: 'current' }, 'single');
     rememberProvenIdentityContent(secondDir, sessionId, 'proven', 'bytedcli', `BOTMUX_IDENTITY_OPEN_ID='${secondOpenId}'\nBOTMUX_IDENTITY_MODE='user'`);
     publishActiveTurn(secondDir, sessionId, 'current', undefined, secondOpenId);
     const args = tool === 'lark-cli' ? ['docx', 'get', '--as', 'user'] : ['some-service', 'list'];
