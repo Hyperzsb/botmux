@@ -56,6 +56,7 @@ beforeEach(async () => {
   vi.spyOn(pool, 'getDaemonBootId').mockReturnValue('synthetic-import-boot');
   vi.spyOn(pool, 'hasQueuedActivationAdmissionGate').mockReturnValue(false);
   vi.spyOn(pool, 'withActiveSessionKeyLock').mockImplementation((_map, _key, run) => run());
+  vi.spyOn(pool, 'prepareExternalTurnIdentity').mockResolvedValue(undefined);
   sourceLookup = vi.spyOn(sources, 'getProjectAttachmentSource').mockImplementation(async () => structuredClone(source));
   vi.spyOn(sessionStore, 'getSession').mockImplementation(id => id === source.sessionId ? ({
     ...source, projectRouteRevision: source.routeRevision, projectImportSource: source.source,

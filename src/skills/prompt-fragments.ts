@@ -285,6 +285,16 @@ export const PROMPT_FRAGMENT_CATALOG: readonly PromptFragmentSpec[] = [
 
   // <botmux_credentials> — trigger-user-auth sessions only
   {
+    key: 'ai.credentials.acting_identity', block: 'credentials', stage: 'new',
+    kind: 'placeholder', placeholders: ['tools'],
+    label: '凭证：当前授权身份说明', gateLabel: '仅该 bot 开启 trigger-user CLI 鉴权时注入',
+  },
+  {
+    key: 'ai.credentials.git_identity', block: 'credentials', stage: 'new',
+    kind: 'placeholder', placeholders: ['host'],
+    label: '凭证：git 鉴权身份说明', gateLabel: '仅当 bytedcli 在 tools 内且配置了 gitHost 时注入',
+  },
+  {
     key: 'ai.credentials.never_read_others', block: 'credentials', stage: 'new', kind: 'editable',
     label: '凭证：不得读取他人登录态', gateLabel: '仅 trigger-user 鉴权会话',
   },
@@ -299,6 +309,10 @@ export const PROMPT_FRAGMENT_CATALOG: readonly PromptFragmentSpec[] = [
   {
     key: 'ai.credentials.on_auth_failure', block: 'credentials', stage: 'new', kind: 'editable',
     label: '凭证：飞书鉴权失败处理流程', gateLabel: '仅当 lark-cli 在 triggerUserAuth.tools 内、且会话未启用飞书托管绑定时注入',
+  },
+  {
+    key: 'ai.credentials.on_bytedcli_auth_failure', block: 'credentials', stage: 'new', kind: 'editable',
+    label: '凭证：ByteCloud 鉴权失败处理流程', gateLabel: '仅当 bytedcli 或 larkdev 在 triggerUserAuth.tools 内时注入',
   },
   {
     key: 'ai.credentials.on_auth_link', block: 'credentials', stage: 'new', kind: 'editable',

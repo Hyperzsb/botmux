@@ -1,12 +1,11 @@
 import type { Locale } from '../i18n/index.js';
 import { deliverAuthLink, type AuthLinkDelivery, type OutOfRangeEscalation } from './auth-link-delivery.js';
-import { sessionAuthRequests } from './session-auth-requests.js';
+import { sessionAuthRequests, type SessionAuthorization } from './session-auth-requests.js';
 import {
   handleCallbackUrlDetailed,
   isCallbackUrl,
   reissueAuthorizationCodeWithLoopback,
   type UserAuthorizationPollResult,
-  type UserAuthorizationRequest,
 } from '../utils/user-token.js';
 import { logger } from '../utils/logger.js';
 import { consumeBoundBotOAuthCallback } from './bound-oauth-callback.js';
@@ -92,7 +91,7 @@ export function buildUserAuthorizationCard(input: {
   appId: string;
   botName: string;
   openId: string;
-  authorization: UserAuthorizationRequest;
+  authorization: SessionAuthorization;
   locale?: Locale;
   /** Why this local Bot-app authorization is being used after a platform refusal. */
   notice?: string;
@@ -157,13 +156,13 @@ interface CardRecord {
   openId: string;
   locale?: Locale;
   notice?: string;
-  authorization: UserAuthorizationRequest;
+  authorization: SessionAuthorization;
   expiresAt: number;
   delivery: AuthLinkDelivery;
   messageId: string;
   chatId?: string;
   isCurrent?: () => boolean;
-  restart?: (previous: UserAuthorizationRequest, delivery: AuthLinkDelivery) => Promise<UserAuthorizationRequest>;
+  restart?: (previous: SessionAuthorization, delivery: AuthLinkDelivery) => Promise<SessionAuthorization>;
   recoveryId?: string;
   recovery?: UserAuthorizationCardRecoveryDescriptor;
   recoveryHandler?: UserAuthorizationCardRecoveryHandler;
@@ -369,13 +368,13 @@ export interface DeliverUserAuthorizationCardInput {
   locale?: Locale;
   notice?: string;
   privateChat: boolean;
-  authorization: UserAuthorizationRequest;
+  authorization: SessionAuthorization;
   chatId?: string;
   replyText: (text: string) => Promise<unknown>;
   replyCard: (card: string) => Promise<string>;
   outOfRange?: () => OutOfRangeEscalation;
   isCurrent?: () => boolean;
-  restart?: (previous: UserAuthorizationRequest, delivery: AuthLinkDelivery) => Promise<UserAuthorizationRequest>;
+  restart?: (previous: SessionAuthorization, delivery: AuthLinkDelivery) => Promise<SessionAuthorization>;
   /** Opt in to durable restart. The registered feature handler owns policy and scope. */
   recovery?: UserAuthorizationCardRecoveryDescriptor;
 }
@@ -506,7 +505,7 @@ function owns(record: CardRecord | undefined, appId: string, openId: string | un
     && (record.recoveryId ? record.recoveryId === cardId : !cardId);
 }
 
-function rebind(record: CardRecord, authorization: UserAuthorizationRequest, rebindSessionRequest = true): void {
+function rebind(record: CardRecord, authorization: SessionAuthorization, rebindSessionRequest = true): void {
   if (record.disposed) return;
   const previous = record.authorization.state;
   stop(record);
@@ -586,7 +585,7 @@ function recoveryMatchesAction(
 
 function recordFromRecovery(
   binding: UserAuthorizationCardRecoveryBinding,
-  authorization: UserAuthorizationRequest,
+  authorization: SessionAuthorization,
   handler: UserAuthorizationCardRecoveryHandler,
   expiresAt: number,
 ): CardRecord {

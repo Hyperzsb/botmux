@@ -74,7 +74,7 @@ describe('loopback peer refusal diagnostics across IPC routes', () => {
       id => (id === 'diag-session-01' ? session : undefined),
     );
     vi.spyOn(bots, 'getBot').mockReturnValue({
-      config: { larkAppId: 'cli_diag', larkAppSecret: 'diag-secret' },
+      config: { larkAppId: 'cli_diag', larkAppSecret: 'diag-secret', larkToolBinding: true },
     } as any);
     warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     setIpcAuthSecret('host-diag-key');
@@ -193,6 +193,7 @@ describe('loopback peer refusal diagnostics across IPC routes', () => {
       config: {
         larkAppId: 'cli_diag',
         larkAppSecret: 'diag-secret',
+        larkToolBinding: true,
         triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: ['bytecloud'] }),
       },
     } as any);

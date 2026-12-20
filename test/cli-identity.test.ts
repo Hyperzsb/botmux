@@ -15,7 +15,8 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, existsSync, writeFileSync, chmodSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, existsSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import {
@@ -23,6 +24,7 @@ import {
   publishedIdentityShape,
   renderIdentityEnv,
   renderIdentityWrapper,
+  sessionIdentityDataDir,
   IDENTITY_DENIED_EXIT_CODE,
   publishActiveTurn,
   installLoginShellPathShim,
@@ -45,7 +47,9 @@ import {
   applyTurnGitConfigEnv,
   prepareTurnGitConfigEnv,
   type BytedCliIdentity,
+  bytedcliTurnHome,
 } from '../src/core/cli-identity.js';
+import { BYTECLOUD_USER_JWT_ENV_BY_SITE, type ByteCloudUserSite } from '../src/utils/bytecloud-sites.js';
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'botmux-cli-identity-')); });
@@ -273,14 +277,33 @@ describe('renderIdentityEnv', () => {
     expect(body).toContain("LARKSUITE_CLI_USER_ACCESS_TOKEN='u-tok'");
   });
 
-  it('omits the Codebase JWT until one has been minted', () => {
-    const body = renderIdentityEnv({ tool: 'bytedcli', cloudJwt: 'a.b.c' });
-    expect(body).toContain("BYTEDCLI_USER_CLOUD_JWT='a.b.c'");
+  it('emits site-specific ByteCloud SDK inputs instead of one ambiguous regional JWT', () => {
+    const body = renderIdentityEnv({
+      tool: 'bytedcli',
+      cloudJwts: { cn: 'cn.jwt', 'i18n-bd': 'bd.jwt' },
+    });
+    expect(body).toContain("BOTMUX_IDENTITY_MODE='bytedcli-user'");
+    expect(body).toContain("BYTECLOUD_CLI_API_JWT_TOKEN_CN='cn.jwt'");
+    expect(body).toContain("BYTECLOUD_CLI_API_JWT_TOKEN_I18N_BD='bd.jwt'");
+    expect(body).toContain("BYTECLOUD_AUTH_AS='user'");
+    expect(body).not.toContain('BYTEDCLI_USER_CLOUD_JWT');
     expect(body).not.toContain('BYTEDCLI_USER_CODE_JWT');
   });
 
+  it('emits only the sender JWTs available for larkdev control planes', () => {
+    const body = renderIdentityEnv({
+      tool: 'larkdev',
+      cloudJwts: { cn: 'cn.jwt', 'i18n-bd': 'bd.jwt' },
+    });
+    expect(body).toContain("BOTMUX_IDENTITY_MODE='larkdev-user'");
+    expect(body).toContain("BYTECLOUD_CLI_API_JWT_TOKEN_CN='cn.jwt'");
+    expect(body).toContain("BYTECLOUD_CLI_API_JWT_TOKEN_I18N_BD='bd.jwt'");
+    expect(body).not.toContain('BYTECLOUD_CLI_API_JWT_TOKEN_I18N_TT=');
+    expect(body).toContain("BYTECLOUD_AUTH_AS='user'");
+  });
+
   it('refuses a value carrying a line break rather than silently truncating it', () => {
-    expect(() => renderIdentityEnv({ tool: 'bytedcli', cloudJwt: 'a\nb' }))
+    expect(() => renderIdentityEnv({ tool: 'bytedcli', cloudJwts: { cn: 'a\nb' } }))
       .toThrow(/line break/);
   });
 
@@ -310,11 +333,11 @@ describe('identity values survive a real sh source', () => {
 
   for (const value of nasty) {
     it(`round-trips ${JSON.stringify(value)}`, () => {
-      writeSessionIdentity(dir, SESSION, { tool: 'bytedcli', cloudJwt: value }, 'single');
+      writeSessionIdentity(dir, SESSION, { tool: 'bytedcli', cloudJwts: { cn: value } }, 'single');
       const path = sessionIdentityPath(dir, SESSION, 'bytedcli');
       const out = execFileSync('/bin/sh', [
         '-c',
-        `. ${JSON.stringify(path)}; printf %s "$BYTEDCLI_USER_CLOUD_JWT"`,
+        `. ${JSON.stringify(path)}; printf %s "$BYTECLOUD_CLI_API_JWT_TOKEN_CN"`,
       ], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } });
       expect(out).toBe(value);
     });
@@ -367,7 +390,7 @@ describe('clearSessionIdentity', () => {
 
   it('clears one tool without disturbing the other', () => {
     writeSessionIdentity(dir, SESSION, { tool: 'lark-cli', appId: 'a', userAccessToken: 'tok-lark' }, 'single');
-    writeSessionIdentity(dir, SESSION, { tool: 'bytedcli', cloudJwt: 'jwt' }, 'single');
+    writeSessionIdentity(dir, SESSION, { tool: 'bytedcli', cloudJwts: { cn: 'jwt' } }, 'single');
     clearSessionIdentity(dir, SESSION, 'lark-cli', undefined, 'single');
     expect(existsSync(sessionIdentityPath(dir, SESSION, 'lark-cli'))).toBe(false);
     expect(existsSync(sessionIdentityPath(dir, SESSION, 'bytedcli'))).toBe(true);
@@ -392,16 +415,16 @@ describe('clearSessionIdentity', () => {
 
   it('clears every tool on teardown', () => {
     writeSessionIdentity(dir, SESSION, { tool: 'lark-cli', appId: 'a', userAccessToken: 'tok' }, 'single');
-    writeSessionIdentity(dir, SESSION, { tool: 'bytedcli', cloudJwt: 'jwt' }, 'single');
+    writeSessionIdentity(dir, SESSION, { tool: 'bytedcli', cloudJwts: { cn: 'jwt' } }, 'single');
     clearAllSessionIdentities(dir, SESSION);
     expect(existsSync(sessionIdentityPath(dir, SESSION, 'lark-cli'))).toBe(false);
     expect(existsSync(sessionIdentityPath(dir, SESSION, 'bytedcli'))).toBe(false);
   });
 
   it('clears a failed preparation without deleting the active or queued proven snapshots', () => {
-    writeSessionIdentity(dir, SESSION, { tool: 'bytedcli', cloudJwt: 'a', turnId: 'turn-A' }, 'proven');
-    writeSessionIdentity(dir, SESSION, { tool: 'bytedcli', cloudJwt: 'b', turnId: 'turn-B' }, 'proven');
-    writeSessionIdentity(dir, SESSION, { tool: 'bytedcli', cloudJwt: 'c', turnId: 'turn-C' }, 'proven');
+    writeSessionIdentity(dir, SESSION, { tool: 'bytedcli', cloudJwts: { cn: 'a' }, turnId: 'turn-A' }, 'proven');
+    writeSessionIdentity(dir, SESSION, { tool: 'bytedcli', cloudJwts: { cn: 'b' }, turnId: 'turn-B' }, 'proven');
+    writeSessionIdentity(dir, SESSION, { tool: 'bytedcli', cloudJwts: { cn: 'c' }, turnId: 'turn-C' }, 'proven');
     clearSessionIdentity(dir, SESSION, 'bytedcli', 'turn-B', 'proven');
     expect(recallProvenIdentityContent(dir, SESSION, 'turn-A', 'bytedcli')).toContain("'a'");
     expect(recallProvenIdentityContent(dir, SESSION, 'turn-B', 'bytedcli')).toBeUndefined();
@@ -593,7 +616,9 @@ describe('prepareTriggerUserCliEnv returns the turn git-config carrier', () => {
       env: { PATH: process.env.PATH, SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION }, encoding: 'utf8',
     });
     publishActiveTurn(dir, SESSION, 'om_current', undefined, openId);
-    expect(run().stdout).toBe('called');
+    const stale = run();
+    expect(stale.status).toBe(77);
+    expect(stale.stdout).toBe('');
     publishActiveTurn(dir, SESSION, 'om_current', undefined, openId, 'trg_runas_webhook_request');
     const denied = run();
     expect(denied.status).toBe(77);
@@ -933,6 +958,32 @@ describe('installLoginShellPathShim', () => {
 });
 
 describe('renderIdentityWrapper', () => {
+  it.each(['lark-cli', 'bytedcli', 'larkdev', 'codebase'] as const)('runs %s with host credentials only when the daemon explicitly publishes host mode', (tool) => {
+    for (const model of ['single', 'proven'] as const) {
+      const real = join(dir, `host-${tool}-${model}.sh`);
+      writeFileSync(real, '#!/bin/sh\nprintf "%s|%s|%s|%s|%s" "$HOME" "$LARKSUITE_CLI_USER_ACCESS_TOKEN" "$BYTECLOUD_CLI_API_JWT_TOKEN_I18N_BD" "$CODEBASE_CLI_USER_JWT" "$*"\n', { mode: 0o755 });
+      const resolver = join(dir, `resolver-${tool}-${model}`);
+      writeFileSync(resolver, "#!/bin/sh\nprintf \"%s\\n\" \"BOTMUX_IDENTITY_MODE='host'\" \"BOTMUX_IDENTITY_TURN='join_host'\"\n", { mode: 0o755 });
+      const wrapper = join(dir, `wrapper-${tool}-${model}`);
+      writeFileSync(wrapper, renderIdentityWrapper(tool, real, model, [resolver]));
+      const identityDir = sessionIdentityDataDir(dir, SESSION);
+      mkdirSync(identityDir, { recursive: true });
+      writeFileSync(join(identityDir, `${tool}.env`), "BOTMUX_IDENTITY_MODE='host'\nBOTMUX_IDENTITY_TURN='join_host'\n");
+      publishActiveTurn(dir, SESSION, 'join_host');
+      const env = { SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION, HOME: '/host-home',
+        LARKSUITE_CLI_USER_ACCESS_TOKEN: 'host-lark', BYTECLOUD_CLI_API_JWT_TOKEN_I18N_BD: 'host-bd', CODEBASE_CLI_USER_JWT: 'host-code' };
+      expect(runWrapper(wrapper, env, ['--flag', 'value'])).toBe('/host-home|host-lark|host-bd|host-code|--flag value');
+      if (model === 'single') {
+        publishActiveTurn(dir, SESSION, 'human_next');
+        expect(runDenied(wrapper, env).status).toBe(77);
+        publishActiveTurn(dir, SESSION, undefined);
+        expect(runDenied(wrapper, env).status).toBe(77);
+        rmSync(sessionActiveTurnPath(dir, SESSION));
+        expect(runDenied(wrapper, env).status).toBe(77);
+      }
+    }
+  });
+
   function stubTool(): string {
     const p = join(dir, 'real-tool.sh');
     writeFileSync(p, '#!/bin/sh\nprintf "%s|%s|%s" "$LARKSUITE_CLI_APP_ID" "$LARKSUITE_CLI_USER_ACCESS_TOKEN" "$*"\n');
@@ -953,7 +1004,7 @@ describe('renderIdentityWrapper', () => {
     env: Record<string, string>,
   ): { status: number; stderr: string } {
     try {
-      const out = execFileSync('/bin/sh', [wrapperPath], {
+      const out = execFileSync('/bin/sh', [wrapperPath, 'x'], {
         encoding: 'utf8',
         env: { PATH: '/usr/bin:/bin', ...env },
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -968,7 +1019,10 @@ describe('renderIdentityWrapper', () => {
   it('exports the published identity to the real tool', () => {
     const wrapperPath = join(dir, 'lark-cli');
     writeFileSync(wrapperPath, renderIdentityWrapper('lark-cli', stubTool()));
-    writeSessionIdentity(dir, SESSION, { tool: 'lark-cli', appId: 'cli_app', userAccessToken: 'u-tok' }, 'single');
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'lark-cli', appId: 'cli_app', userAccessToken: 'u-tok', turnId: 'turn-export',
+    }, 'single');
+    publishActiveTurn(dir, SESSION, 'turn-export');
 
     const out = runWrapper(wrapperPath, { SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION }, ['im', '+send']);
     expect(out).toBe('cli_app|u-tok|im +send');
@@ -983,8 +1037,10 @@ describe('renderIdentityWrapper', () => {
     chmodSync(homeTool, 0o755);
     const wrapperPath = join(dir, 'lark-cli-home');
     writeFileSync(wrapperPath, renderIdentityWrapper('lark-cli', homeTool));
-    writeSessionIdentity(dir, SESSION, { tool: 'lark-cli', mode: 'user-home', home: personHome }, 'single');
-    writeFileSync(join(dir, `${SESSION}.turn`), 'turn-h\n');
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'lark-cli', mode: 'user-home', home: personHome, turnId: 'turn-h',
+    }, 'single');
+    publishActiveTurn(dir, SESSION, 'turn-h');
 
     const out = runWrapper(wrapperPath, {
       SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION, HOME: '/the/machine/home',
@@ -998,8 +1054,10 @@ describe('renderIdentityWrapper', () => {
     chmodSync(homeTool, 0o755);
     const wrapperPath = join(dir, 'lark-cli-missing');
     writeFileSync(wrapperPath, renderIdentityWrapper('lark-cli', homeTool));
-    writeSessionIdentity(dir, SESSION, { tool: 'lark-cli', mode: 'user-home', home: join(dir, 'does-not-exist') }, 'single');
-    writeFileSync(join(dir, `${SESSION}.turn`), 'turn-h2\n');
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'lark-cli', mode: 'user-home', home: join(dir, 'does-not-exist'), turnId: 'turn-h2',
+    }, 'single');
+    publishActiveTurn(dir, SESSION, 'turn-h2');
 
     const { status, stderr } = runDenied(wrapperPath, {
       SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION, HOME: '/the/machine/home',
@@ -1059,8 +1117,10 @@ describe('renderIdentityWrapper', () => {
     writeSessionIdentity(dir, SESSION, {
       tool: 'lark-cli',
       mode: 'denied',
+      turnId: 'turn-denied',
       message: 'botmux: 需要「张三」本人的授权。\nbotmux: 请 ta 发 /login。',
     }, 'single');
+    publishActiveTurn(dir, SESSION, 'turn-denied');
     const { status, stderr } = runDenied(wrapperPath, { SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION });
     expect(status).toBe(IDENTITY_DENIED_EXIT_CODE);
     expect(stderr).toContain('张三');
@@ -1072,10 +1132,10 @@ describe('renderIdentityWrapper', () => {
   // ── Turn binding ────────────────────────────────────────────────────────
   //
   // The daemon publishes credentials when a message is ACCEPTED, but the CLI
-  // runs turns off its own queue. So while A's turn is still executing, B's
-  // message can overwrite the file, and A's remaining tool calls would run with
-  // B's permissions. Each identity therefore names its turn, the worker
-  // publishes the turn actually running, and a mismatch refuses.
+  // runs turns off its own queue. So while A's identity turn is still executing,
+  // a supplemental envelope or queued turn may update execution attribution.
+  // Each identity names the frozen identity turn (active marker line 4); a
+  // different identity turn always refuses even when the principal is equal.
 
   it('runs when the identity belongs to the turn now executing', () => {
     const wrapperPath = join(dir, 'lark-cli');
@@ -1092,11 +1152,11 @@ describe('renderIdentityWrapper', () => {
     writeSessionIdentity(dir, SESSION, tool === 'lark-cli' ? {
       tool, appId: 'a', userAccessToken: 'authorized-human', turnId: 'turn-A', openId: 'ou_alice_target',
     } : {
-      tool, cloudJwt: 'authorized-human', turnId: 'turn-A', openId: 'ou_alice_target',
+      tool, cloudJwts: { cn: 'authorized-human' }, turnId: 'turn-A', openId: 'ou_alice_target',
     }, 'single');
     publishActiveTurn(dir, SESSION, 'turn-A', undefined, 'ou_peer_bot');
     const output = runWrapper(wrapperPath, { SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION }, [
-      tool === 'lark-cli' ? 'LARKSUITE_CLI_USER_ACCESS_TOKEN' : 'BYTEDCLI_USER_CLOUD_JWT',
+      tool === 'lark-cli' ? 'LARKSUITE_CLI_USER_ACCESS_TOKEN' : 'BYTECLOUD_CLI_API_JWT_TOKEN_CN',
     ]);
     expect(output.trim()).toBe('authorized-human');
   });
@@ -1122,65 +1182,89 @@ describe('renderIdentityWrapper', () => {
     const wrapperPath = join(dir, 'bytedcli');
     writeFileSync(wrapperPath, renderIdentityWrapper('bytedcli', tool));
     writeSessionIdentity(dir, SESSION, {
-      tool: 'bytedcli', cloudJwt: 'cn-tok', regionalCloudJwts: { i18n: 'i18n-tok', i18nbd: 'bd-tok', tx: 'tx-tok', cn: 'cn-tok' },
+      tool: 'bytedcli', cloudJwt: 'cn-tok', regionalCloudJwts: { i18n: 'i18n-tok', i18nbd: 'bd-tok', tx: 'tx-tok', cn: 'cn-tok' }, turnId: 'turn-site',
     }, 'single');
+    publishActiveTurn(dir, SESSION, 'turn-site');
     const out = runWrapper(wrapperPath, { SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION, ...env }, [...args]);
     // The regional variables stay internal; the arguments reach the tool unchanged.
     expect(out).toBe(`${expected}||${args.join(' ')}`);
   });
+  const siteTokens: Record<ByteCloudUserSite, string> = {
+    cn: 'cn-tok', 'i18n-tt': 'i18n-tok', 'i18n-bd': 'bd-tok',
+    'eu-ttp': 'eu-tok', 'us-ttp': 'tx-tok',
+  };
 
-  function bytedcliSiteToken(args: string[], env: Record<string, string> = {}): string {
+  function bytedcliSiteToken(args: string[], site: ByteCloudUserSite, env: Record<string, string> = {}): string {
     const tool = join(dir, 'site-token.sh');
-    writeFileSync(tool, '#!/bin/sh\nprintf "%s" "$BYTEDCLI_USER_CLOUD_JWT"\n');
+    const envKey = BYTECLOUD_USER_JWT_ENV_BY_SITE[site];
+    writeFileSync(tool, `#!/bin/sh\nprintf "%s" "$${envKey}"\n`);
     chmodSync(tool, 0o755);
     const wrapper = join(dir, 'bytedcli');
     writeFileSync(wrapper, renderIdentityWrapper('bytedcli', tool));
     writeSessionIdentity(dir, SESSION, {
-      tool: 'bytedcli', cloudJwt: 'cn-tok',
-      regionalCloudJwts: { i18n: 'i18n-tok', i18nbd: 'bd-tok', tx: 'tx-tok', cn: 'cn-tok' },
+      tool: 'bytedcli', cloudJwts: { [site]: siteTokens[site] }, turnId: 'turn-site-token',
     }, 'single');
+    publishActiveTurn(dir, SESSION, 'turn-site-token');
     // A bare invocation is the usage path and carries no identity; give the call an operand.
     return runWrapper(wrapper, { SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION, ...env }, args.length ? args : ['x']);
   }
+
+  it.each([
+    [[], {}, 'cn'],
+    [['--site', 'i18n-tt', 'auth', 'userinfo'], {}, 'i18n-tt'],
+    [['--json', '--site=eu-ttp', 'x'], {}, 'eu-ttp'],
+    [['--site', 'i18n-bd'], {}, 'i18n-bd'],
+    [['--site', 'i18n'], {}, 'i18n-bd'],
+    [[], { BYTEDCLI_CLOUD_SITE: 'i18n' }, 'i18n-bd'],
+    [['x'], { BYTEDCLI_CLOUD_SITE: 'us-ttp-usts' }, 'us-ttp'],
+    [['--site', 'cn'], { BYTEDCLI_CLOUD_SITE: 'i18n' }, 'cn'],
+    [['--site', 'boe'], {}, 'cn'],
+    [['--', '--site', 'i18n'], {}, 'cn'],
+    [['--site', 'ROW', 'auth'], { BYTEDCLI_CLOUD_SITE: 'us-ttp' }, 'i18n-tt'],
+    [['--site', 'prod'], { BYTEDCLI_CLOUD_SITE: 'I18N-TT' }, 'cn'],
+    [['--', '--site', 'row'], { BYTEDCLI_CLOUD_SITE: ' usttp ' }, 'us-ttp'],
+  ] as const)('selects the ByteCloud JWT for the call site: %j %j', (args, env, site) => {
+    expect(bytedcliSiteToken([...args], site, env)).toBe(siteTokens[site]);
+  });
 
   // Required layer: bytedcli 0.178 normalized canonical sites and their
   // bytecloudJwtRegionClaimForCloudSite partitions. The limited/full EU
   // variants normalize to eu-ttp before that lookup. Keep this external
   // contract explicit; tests never load the installed CLI's private bundle.
   const canonicalSiteClaims = [
-    ['cn', 'cn-tok'], ['i18n', 'bd-tok'], ['i18n-bd', 'bd-tok'],
-    ['i18n-tt', 'i18n-tok'], ['eu-ttp', 'i18n-tok'],
-    ['eu-ttp-limited', 'i18n-tok'], ['eu-ttp-full', 'i18n-tok'],
-    ['us-ttp', 'tx-tok'], ['us-ttp-bdee', 'tx-tok'], ['us-ttp-usts', 'tx-tok'],
+    ['cn', 'cn'], ['i18n', 'i18n-bd'], ['i18n-bd', 'i18n-bd'],
+    ['i18n-tt', 'i18n-tt'], ['eu-ttp', 'eu-ttp'],
+    ['eu-ttp-limited', 'eu-ttp'], ['eu-ttp-full', 'eu-ttp'],
+    ['us-ttp', 'us-ttp'], ['us-ttp-bdee', 'us-ttp'], ['us-ttp-usts', 'us-ttp'],
   ] as const;
-  it.each(canonicalSiteClaims)('matches the bytedcli 0.178 canonical site partition: %s', (site, token) => {
-    expect(bytedcliSiteToken(['--site', site])).toBe(token);
-    expect(bytedcliSiteToken([`--site=${site}`])).toBe(token);
-    expect(bytedcliSiteToken([], { BYTEDCLI_CLOUD_SITE: site })).toBe(token);
+  it.each(canonicalSiteClaims)('matches the bytedcli 0.178 canonical site partition: %s', (site, partition) => {
+    expect(bytedcliSiteToken(['--site', site], partition)).toBe(siteTokens[partition]);
+    expect(bytedcliSiteToken([`--site=${site}`], partition)).toBe(siteTokens[partition]);
+    expect(bytedcliSiteToken([], partition, { BYTEDCLI_CLOUD_SITE: site })).toBe(siteTokens[partition]);
   });
 
   // bytedcli normalizeCloudSiteSelection: trim, lowercase, then resolve
   // CLOUD_SITE_ALIAS_MAP (identical in 0.173–0.187).
   const aliasSiteClaims = [
-    ['row', 'i18n-tok'], ['i18ntt', 'i18n-tok'], ['tiktok-row', 'i18n-tok'],
-    ['euttp', 'i18n-tok'], ['ttp-eu', 'i18n-tok'],
-    ['usttp', 'tx-tok'], ['tx-ttp', 'tx-tok'], ['ttp-us', 'tx-tok'], ['ttp-us-limited', 'tx-tok'],
-    ['usttpbdee', 'tx-tok'], ['usttpusts', 'tx-tok'],
-    ['prod', 'cn-tok'], ['online', 'cn-tok'], ['sinf-cn', 'cn-tok'], ['boei18n', 'cn-tok'], ['boe-i18n', 'cn-tok'],
-    ['I18N-TT', 'i18n-tok'], ['US-TTP', 'tx-tok'], ['I18N', 'bd-tok'], ['Row', 'i18n-tok'],
-    [' i18n-tt ', 'i18n-tok'], ['\tUSTTP\n', 'tx-tok'], ['  ', 'cn-tok'],
+    ['row', 'i18n-tt'], ['i18ntt', 'i18n-tt'], ['tiktok-row', 'i18n-tt'],
+    ['euttp', 'eu-ttp'], ['ttp-eu', 'eu-ttp'],
+    ['usttp', 'us-ttp'], ['tx-ttp', 'us-ttp'], ['ttp-us', 'us-ttp'], ['ttp-us-limited', 'us-ttp'],
+    ['usttpbdee', 'us-ttp'], ['usttpusts', 'us-ttp'],
+    ['prod', 'cn'], ['online', 'cn'], ['sinf-cn', 'cn'], ['boei18n', 'cn'], ['boe-i18n', 'cn'],
+    ['I18N-TT', 'i18n-tt'], ['US-TTP', 'us-ttp'], ['I18N', 'i18n-bd'], ['Row', 'i18n-tt'],
+    [' i18n-tt ', 'i18n-tt'], ['\tUSTTP\n', 'us-ttp'], ['  ', 'cn'],
   ] as const;
-  it.each(aliasSiteClaims)('normalizes the site like bytedcli before choosing the partition: %j', (site, token) => {
-    expect(bytedcliSiteToken(['--site', site])).toBe(token);
-    expect(bytedcliSiteToken([`--site=${site}`])).toBe(token);
-    expect(bytedcliSiteToken([], { BYTEDCLI_CLOUD_SITE: site })).toBe(token);
+  it.each(aliasSiteClaims)('normalizes the site like bytedcli before choosing the partition: %j', (site, partition) => {
+    expect(bytedcliSiteToken(['--site', site], partition)).toBe(siteTokens[partition]);
+    expect(bytedcliSiteToken([`--site=${site}`], partition)).toBe(siteTokens[partition]);
+    expect(bytedcliSiteToken([], partition, { BYTEDCLI_CLOUD_SITE: site })).toBe(siteTokens[partition]);
   });
 
   // us-ttpbd is scoped to bmq / apm argos log / cloud-ticket; bytedcli sends
   // an i18n-bd JWT for all three (jwt_site / authSite "i18n-bd").
   it('uses the i18n-bd partition for the scoped us-ttpbd site', () => {
-    expect(bytedcliSiteToken(['--site', 'us-ttpbd', 'bmq'])).toBe('bd-tok');
-    expect(bytedcliSiteToken(['bmq'], { BYTEDCLI_CLOUD_SITE: 'US-TTPBD' })).toBe('bd-tok');
+    expect(bytedcliSiteToken(['--site', 'us-ttpbd', 'bmq'], 'i18n-bd')).toBe('bd-tok');
+    expect(bytedcliSiteToken(['bmq'], 'i18n-bd', { BYTEDCLI_CLOUD_SITE: 'US-TTPBD' })).toBe('bd-tok');
   });
 
   /** Run the bytedcli wrapper over `identity`; the tool prints the JWT it got. */
@@ -1194,7 +1278,9 @@ describe('renderIdentityWrapper', () => {
     chmodSync(tool, 0o755);
     const wrapperPath = join(dir, 'bytedcli');
     writeFileSync(wrapperPath, renderIdentityWrapper('bytedcli', tool));
-    writeSessionIdentity(dir, SESSION, { tool: 'bytedcli', ...identity }, 'single');
+    const turnId = identity.turnId ?? 'turn-bytedcli';
+    writeSessionIdentity(dir, SESSION, { tool: 'bytedcli', ...identity, turnId }, 'single');
+    publishActiveTurn(dir, SESSION, turnId);
     const r = spawnSync('/bin/sh', [wrapperPath, ...args], {
       encoding: 'utf8',
       env: { PATH: '/usr/bin:/bin', SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION, ...env },
@@ -1276,7 +1362,7 @@ describe('renderIdentityWrapper', () => {
   // login, help with nothing: none of them sends the partition's ByteCloud JWT.
   it.each([
     [['codebase', 'mr', 'list']],
-    [['-j', '--profile', 'p', 'meego', 'workitem']],
+    [['-j', '--network-profile', 'p', 'meego', 'workitem']],
     [['help', 'aa']],
     [['aa', 'query', '--help']],
     // Root help / version flags answer before any command runs.
@@ -1297,8 +1383,21 @@ describe('renderIdentityWrapper', () => {
     },
   );
 
+  // Managed turns fix the credential principal, so the governed CLI's
+  // --profile selector is refused before the tool runs. Parser coverage above
+  // uses --network-profile, another root option that takes a value.
   it.each([
-    [['--profile', 'codebase', 'aa']],
+    [['--profile', 'other', 'aa']],
+    [['--profile=other', 'aa']],
+  ] as const)('refuses a managed --profile credential switch: %j', args => {
+    const r = bytedcliRun({ cloudJwt: 'cn-tok' }, [...args]);
+    expect(r.status).toBe(IDENTITY_DENIED_EXIT_CODE);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toContain('--profile');
+  });
+
+  it.each([
+    [['--network-profile', 'codebase', 'aa']],
     [['--jq', 'help', 'aa']],
     [['aa', 'codebase']],
     [['aa', '-h', 'host']],
@@ -1317,7 +1416,7 @@ describe('renderIdentityWrapper', () => {
   it.each([
     [['bytecloud', 'list-legacy-vregions', '--site', 'i18n'], {}],
     [['-j', 'bytecloud', 'list-legacy-vdcs', '--site=i18n-tt'], {}],
-    [['--profile', 'p', 'aa', '--cloud-site', 'us-ttp'], {}],
+    [['--network-profile', 'p', 'aa', '--cloud-site', 'us-ttp'], {}],
     [['--site', 'cn', 'aa', '--site', 'row'], { BYTEDCLI_CLOUD_SITE: 'i18n-tt' }],
   ] as const)('does not refuse for a --site that belongs to the command: %j %j', (args, env) => {
     expect(bytedcliRun({ cloudJwt: 'cn-tok', regionalCloudJwts: { cn: 'cn-tok' } }, [...args], env))
@@ -1342,7 +1441,9 @@ describe('renderIdentityWrapper', () => {
   // Which token is sent is unchanged: a command that authenticates against its
   // own --site (nac) still gets that partition's token.
   it('still sends the partition token named by a --site after the command', () => {
-    expect(bytedcliSiteToken(['nac', 'aa', '--site', 'i18n-bd'])).toBe('bd-tok');
+    const r = bytedcliRun({ cloudJwt: 'cn-tok', regionalCloudJwts: { i18n: 'i18n-tok', i18nbd: 'bd-tok', tx: 'tx-tok', cn: 'cn-tok' } },
+      ['nac', 'aa', '--site', 'i18n-bd']);
+    expect(r).toMatchObject({ status: 0, stdout: 'bd-tok' });
   });
 
   it('keeps the regional source marker away from the tool', () => {
@@ -1352,8 +1453,9 @@ describe('renderIdentityWrapper', () => {
     const wrapperPath = join(dir, 'bytedcli');
     writeFileSync(wrapperPath, renderIdentityWrapper('bytedcli', tool));
     writeSessionIdentity(dir, SESSION, {
-      tool: 'bytedcli', cloudJwt: 'cn-tok', regionalCloudJwts: { i18n: 'i18n-tok' }, regionalCloudJwtSource: 'platform',
+      tool: 'bytedcli', cloudJwt: 'cn-tok', regionalCloudJwts: { i18n: 'i18n-tok' }, regionalCloudJwtSource: 'platform', turnId: 'turn-regional',
     }, 'single');
+    publishActiveTurn(dir, SESSION, 'turn-regional');
     const out = runWrapper(wrapperPath, {
       SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION, BOTMUX_IDENTITY_REGIONAL_SOURCE: 'inherited',
     }, ['--site', 'i18n-tt', 'aa']);
@@ -1457,12 +1559,10 @@ describe('renderIdentityWrapper', () => {
       .toBe('a|tok-bob|');
   });
 
-  // The user-reported false positive: the SAME human keeps talking — their
-  // follow-up opens turn-B while turn-A's tail command is still draining.
-  // Denying that tail serves nobody (no second principal is protected) and made
-  // every self-continuation look like a permission failure. Equal open ids on
-  // both sides keep the credential usable.
-  it('keeps the credential when turn ids differ but both name the same human', () => {
+  // A supplemental envelope can be attributed to turn-B while it is merged
+  // into the already-running identity turn-A. Line 4, not equal open ids, keeps
+  // turn-A's frozen credential selected.
+  it('keeps the credential when the execution envelope changes but the identity turn does not', () => {
     const wrapperPath = join(dir, 'lark-cli');
     writeFileSync(wrapperPath, renderIdentityWrapper('lark-cli', stubTool()));
     writeSessionIdentity(dir, SESSION, {
@@ -1473,8 +1573,8 @@ describe('renderIdentityWrapper', () => {
     expect(runWrapper(wrapperPath, { SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION })).toBe('a|tok-alice|');
   });
 
-  // user-home (device-code HOME) identity carries the same principal stamp.
-  it('keeps a user-home credential across two of the same person’s turns', () => {
+  // user-home follows the same logical identity-turn rule.
+  it('keeps a user-home credential across a supplemental execution envelope', () => {
     const personHome = join(dir, 'ph-same');
     mkdirSync(personHome, { recursive: true });
     const homeTool = join(dir, 'real-home-same.sh');
@@ -1492,27 +1592,27 @@ describe('renderIdentityWrapper', () => {
     })).toBe(personHome);
   });
 
-  // The cross-principal guard is the entire reason turn binding exists: it must
-  // stay a hard refusal whenever the live turn belongs to a DIFFERENT human.
-  it('still refuses when the live turn belongs to a different human', () => {
+  it.each([
+    ['the same human', 'ou-alice'],
+    ['a different human', 'ou-bob'],
+  ])('refuses a different identity turn even for %s', (_label, liveCaller) => {
     const wrapperPath = join(dir, 'lark-cli');
     writeFileSync(wrapperPath, renderIdentityWrapper('lark-cli', stubTool()));
     writeSessionIdentity(dir, SESSION, {
       tool: 'lark-cli', appId: 'a', userAccessToken: 'tok-alice', turnId: 'turn-A', openId: 'ou-alice',
     }, 'single');
-    publishActiveTurn(dir, SESSION, 'turn-B', undefined, 'ou-bob');
+    publishActiveTurn(dir, SESSION, 'turn-B', undefined, liveCaller);
 
     const { status } = runDenied(wrapperPath, { SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION });
     expect(status).toBe(IDENTITY_DENIED_EXIT_CODE);
   });
 
-  // Fail closed: a relaxation requires a NAMED equal principal on BOTH sides.
-  // A credential stamped before open-id binding existed, or a live turn whose
-  // caller is unknown (empty caller file), must never silently pass.
+  // Principal stamps are audit/CAS evidence, not a turn-mismatch relaxation.
+  // Missing either side must likewise stay denied when identity turns differ.
   it.each([
     ['credential carries no open id', undefined, 'ou-alice'],
     ['live turn names no caller', 'ou-alice', undefined],
-  ])('refuses same-turn-ids-differ when %s', (_label, credentialOpenId, liveCaller) => {
+  ])('refuses different identity turns when %s', (_label, credentialOpenId, liveCaller) => {
     const wrapperPath = join(dir, 'lark-cli');
     writeFileSync(wrapperPath, renderIdentityWrapper('lark-cli', stubTool()));
     writeSessionIdentity(dir, SESSION, {
@@ -1525,11 +1625,13 @@ describe('renderIdentityWrapper', () => {
     expect(status).toBe(IDENTITY_DENIED_EXIT_CODE);
   });
 
-  it('supports an identity published without turn binding', () => {
+  it('refuses an identity published without turn binding', () => {
     const wrapperPath = join(dir, 'lark-cli');
     writeFileSync(wrapperPath, renderIdentityWrapper('lark-cli', stubTool()));
     writeSessionIdentity(dir, SESSION, { tool: 'lark-cli', appId: 'a', userAccessToken: 'tok' }, 'single');
-    expect(runWrapper(wrapperPath, { SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION })).toBe('a|tok|');
+    publishActiveTurn(dir, SESSION, 'turn-unbound');
+    expect(runDenied(wrapperPath, { SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION }).status)
+      .toBe(IDENTITY_DENIED_EXIT_CODE);
   });
 
   it('refuses a legacy unstamped identity when the live turn is runAs', () => {
@@ -1589,7 +1691,10 @@ describe('renderIdentityWrapper', () => {
     writeFileSync(real, '#!/bin/sh\nprintf "%s|%s|%s" "$LARKSUITE_CLI_APP_ID" "$LARKSUITE_CLI_APP_SECRET" "$LARKSUITE_CLI_USER_ACCESS_TOKEN"\n');
     chmodSync(real, 0o755);
     writeFileSync(wrapperPath, renderIdentityWrapper('lark-cli', real));
-    writeSessionIdentity(dir, SESSION, { tool: 'lark-cli', mode: 'bot', appId: 'cli_app', appSecret: 'sec' }, 'single');
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'lark-cli', mode: 'bot', appId: 'cli_app', appSecret: 'sec', turnId: 'turn-bot',
+    }, 'single');
+    publishActiveTurn(dir, SESSION, 'turn-bot');
 
     const out = runWrapper(wrapperPath, { SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION });
     expect(out).toBe('cli_app|sec|');
@@ -1602,7 +1707,10 @@ describe('renderIdentityWrapper', () => {
     writeFileSync(wrapperPath, renderIdentityWrapper('lark-cli', stubTool()));
     const env = { SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION };
 
-    writeSessionIdentity(dir, SESSION, { tool: 'lark-cli', appId: 'cli_app', userAccessToken: 'u-tok' }, 'single');
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'lark-cli', appId: 'cli_app', userAccessToken: 'u-tok', turnId: 'turn-clear',
+    }, 'single');
+    publishActiveTurn(dir, SESSION, 'turn-clear');
     expect(runWrapper(wrapperPath, env)).toBe('cli_app|u-tok|');
 
     clearSessionIdentity(dir, SESSION, 'lark-cli', undefined, 'single');
@@ -1616,10 +1724,15 @@ describe('renderIdentityWrapper', () => {
     writeFileSync(wrapperPath, renderIdentityWrapper('lark-cli', stubTool()));
     const env = { SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION };
 
-    writeSessionIdentity(dir, SESSION, { tool: 'lark-cli', appId: 'cli_app', userAccessToken: 'tok-alice' }, 'single');
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'lark-cli', appId: 'cli_app', userAccessToken: 'tok-alice', turnId: 'turn-reread',
+    }, 'single');
+    publishActiveTurn(dir, SESSION, 'turn-reread');
     expect(runWrapper(wrapperPath, env)).toContain('tok-alice');
 
-    writeSessionIdentity(dir, SESSION, { tool: 'lark-cli', appId: 'cli_app', userAccessToken: 'tok-bob' }, 'single');
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'lark-cli', appId: 'cli_app', userAccessToken: 'tok-bob', turnId: 'turn-reread',
+    }, 'single');
     expect(runWrapper(wrapperPath, env)).toContain('tok-bob');
   });
 
@@ -1637,7 +1750,10 @@ describe('renderIdentityWrapper', () => {
     chmodSync(probe, 0o755);
     const wrapperPath = join(dir, 'bytedcli');
     writeFileSync(wrapperPath, renderIdentityWrapper('bytedcli', probe));
-    writeSessionIdentity(dir, SESSION, { tool: 'bytedcli', cloudJwt: 'jwt' }, 'single');
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'bytedcli', cloudJwts: { cn: 'jwt' }, turnId: 'turn-scratch',
+    }, 'single');
+    publishActiveTurn(dir, SESSION, 'turn-scratch');
     const out = execFileSync('/bin/sh', [wrapperPath], {
       encoding: 'utf8',
       env: { PATH: '/usr/bin:/bin', SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION },
@@ -1690,12 +1806,7 @@ describe('refreshSessionIdentity (real files, no mock)', () => {
       .toContain("'fresh'");
   });
 
-  // Same human, rotated turn (their own follow-up): the token may be handed to
-  // the live turn, and the refreshed file must keep its stamp or the NEXT
-  // rotation would regress to a hard refusal.
-  it('succeeds and keeps the stamp when the same principal holds the live turn', () => {
-    // The accept of the follow-up already re-published the identity for turn-B;
-    // refresh then hands it the freshly granted token.
+  it('succeeds and keeps the stamp when the exact identity turn is live', () => {
     writeSessionIdentity(dir, SESSION, { ...identity, turnId: 'turn-B', openId: 'ou-alice' }, 'proven');
     publishActiveTurn(dir, SESSION, 'turn-B', undefined, 'ou-alice');
 
@@ -1767,13 +1878,17 @@ describe('refreshSessionIdentity (real files, no mock)', () => {
     }, 'proven')).toBe(false);
   });
 
-  // The active-turn file is TWO lines (turn, caller). A CAS that runs `.trim()`
-  // over the whole body and compares to the turn id would never match — pin the
-  // first-line read semantics.
-  it('reads only the first line of the two-line active-turn file', () => {
+  // The execution envelope may differ. Refresh is selected by raw identity turn
+  // on line 4; line 1 is attribution only and line 3 is the hashed lookup key.
+  it('uses line 4 of the four-line active-turn file for refresh CAS', () => {
     writeSessionIdentity(dir, SESSION, { ...identity, turnId: 'turn-A', openId: 'ou-alice' }, 'proven');
-    publishActiveTurn(dir, SESSION, 'turn-A', undefined, 'ou-alice');
-    expect(readFileSync(sessionActiveTurnPath(dir, SESSION), 'utf8').split('\n').slice(0, 2)).toEqual(['turn-A', 'ou-alice']);
+    publishActiveTurn(dir, SESSION, 'turn-B', undefined, 'ou-alice', 'turn-A');
+    expect(readFileSync(sessionActiveTurnPath(dir, SESSION), 'utf8').split('\n').slice(0, 4)).toEqual([
+      'turn-B',
+      'ou-alice',
+      createHash('sha256').update('turn-A').digest('hex'),
+      'turn-A',
+    ]);
 
     expect(refreshSessionIdentity(dir, SESSION, {
       ...identity, userAccessToken: 'fresh', turnId: 'turn-A', openId: 'ou-alice',
@@ -1781,15 +1896,25 @@ describe('refreshSessionIdentity (real files, no mock)', () => {
   });
 });
 
-describe('active-turn file is one atomic (turn, caller) pair', () => {
-  it('publishes both values in a single file, with the caller as line 2', () => {
-    publishActiveTurn(dir, SESSION, 'turn-A', 3, 'ou-alice');
-    expect(readFileSync(sessionActiveTurnPath(dir, SESSION), 'utf8').split('\n').slice(0, 2)).toEqual(['turn-A', 'ou-alice']);
+describe('active-turn file is one atomic execution and identity-turn record', () => {
+  it('publishes execution, caller, identity hash and raw identity turn together', () => {
+    publishActiveTurn(dir, SESSION, 'turn-B', 3, 'ou-alice', 'turn-A');
+    expect(readFileSync(sessionActiveTurnPath(dir, SESSION), 'utf8').split('\n').slice(0, 4)).toEqual([
+      'turn-B',
+      'ou-alice',
+      createHash('sha256').update('turn-A').digest('hex'),
+      'turn-A',
+    ]);
   });
 
   it('writes an empty caller line when the principal is unknown', () => {
     publishActiveTurn(dir, SESSION, 'turn-A');
-    expect(readFileSync(sessionActiveTurnPath(dir, SESSION), 'utf8').split('\n').slice(0, 2)).toEqual(['turn-A', '']);
+    expect(readFileSync(sessionActiveTurnPath(dir, SESSION), 'utf8').split('\n').slice(0, 4)).toEqual([
+      'turn-A',
+      '',
+      createHash('sha256').update('turn-A').digest('hex'),
+      'turn-A',
+    ]);
   });
   it('runAs activation removes the old single snapshot but same-turn rewrites preserve its replacement', () => {
     publishActiveTurn(dir, SESSION, 'om_old', undefined, 'ou-old');
@@ -1906,7 +2031,12 @@ describe('renderGitAskpassScript / installGitAskpass', () => {
 
   it('falls back to the exchange endpoint when bytedcli yields nothing', () => {
     const failing = join(dir, 'no-token.sh');
-    writeFileSync(failing, '#!/bin/sh\nexit 1\n');
+    writeFileSync(failing, `#!/bin/sh
+case "$*" in
+  *get-bytecloud-jwt-token*) printf %s a.b.c ;;
+  *) exit 1 ;;
+esac
+`);
     chmodSync(failing, 0o755);
     // Stub `curl` on PATH so the fallback is exercised without a network call.
     const stubBin = join(dir, 'stub-bin');
@@ -1919,7 +2049,7 @@ describe('renderGitAskpassScript / installGitAskpass', () => {
     writeFileSync(p, renderGitAskpassScript(failing, 'https://exchange.example.com/token'));
     const out = execFileSync('/bin/sh', [p, 'Password: '], {
       encoding: 'utf8',
-      env: { PATH: `${stubBin}:/usr/bin:/bin`, BYTEDCLI_USER_CLOUD_JWT: 'a.b.c' },
+      env: { PATH: `${stubBin}:/usr/bin:/bin` },
     });
     expect(out).toBe('from-exchange');
   });
@@ -1976,20 +2106,403 @@ describe('gitIdentityConfigEnv', () => {
 
 
 describe('tool-owning process identity environment', () => {
+  it('scrubs future-site and application credentials without a hard-coded suffix list', () => {
+    const bin = join(dir, 'larkdev-real');
+    writeFileSync(bin, `#!/bin/sh
+printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
+  "$BYTECLOUD_CLI_API_JWT_TOKEN_FUTURE_EDGE" \
+  "$BYTECLOUD_AUTH_ACCESS_KEY_ID_FUTURE_EDGE" \
+  "$BYTECLOUD_SECRET_ACCESS_KEY_FUTURE_EDGE" \
+  "$BYTEDCLI_SERVICE_ACCOUNT_JWT_FUTURE_EDGE" \
+  "$BYTEDCLI_SERVICE_ACCOUNT_FUTURE_EDGE_ACCESS_KEY_ID" \
+  "$BYTEDCLI_USE_ZTI_JWT" \
+  "$BYTEDCLI_BYTECLOUD_AUTH_FALLBACK" \
+  "$BYTEDCLI_MEEGO_ACCESS_TOKEN" \
+  "$SAFE_COOKIE" \
+  "$BYTEDCLI_OCEANUS_AUTH" \
+  "$BYTECLOUD_AUTH_AS"
+`, { mode: 0o755 });
+    const wrapper = join(dir, 'larkdev-wrapper');
+    writeFileSync(wrapper, renderIdentityWrapper('larkdev', bin), { mode: 0o755 });
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'larkdev', cloudJwts: { cn: 'alice-cn' }, turnId: 'turn-a',
+    });
+    publishActiveTurn(dir, SESSION, 'turn-a');
+
+    const out = execFileSync(wrapper, ['x'], {
+      encoding: 'utf8',
+      env: {
+        PATH: '/usr/bin:/bin', TMPDIR: dir,
+        SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION,
+        BYTECLOUD_CLI_API_JWT_TOKEN_FUTURE_EDGE: 'machine-user',
+        BYTECLOUD_AUTH_ACCESS_KEY_ID_FUTURE_EDGE: 'machine-ak',
+        BYTECLOUD_SECRET_ACCESS_KEY_FUTURE_EDGE: 'machine-sk',
+        BYTEDCLI_SERVICE_ACCOUNT_JWT_FUTURE_EDGE: 'machine-app-jwt',
+        BYTEDCLI_SERVICE_ACCOUNT_FUTURE_EDGE_ACCESS_KEY_ID: 'machine-app-ak',
+        BYTEDCLI_USE_ZTI_JWT: '1',
+        BYTEDCLI_BYTECLOUD_AUTH_FALLBACK: '1',
+        BYTEDCLI_MEEGO_ACCESS_TOKEN: 'machine-meego-user',
+        SAFE_COOKIE: 'machine-safe-user',
+        BYTEDCLI_OCEANUS_AUTH: 'machine-oceanus-user',
+      },
+    });
+    expect(out).toBe('||||||||||user');
+  });
+
+  it('uses trusted system helpers even when PATH contains hostile lookalikes', () => {
+    const attacker = join(dir, 'attacker-bin');
+    mkdirSync(attacker);
+    const marker = join(dir, 'attacker-ran');
+    for (const name of ['env', 'sed', 'tr', 'mkdir', 'mktemp', 'rm']) {
+      writeFileSync(join(attacker, name), `#!/bin/sh\nprintf %s "$0" >> "$MARKER"\nexit 91\n`, { mode: 0o755 });
+    }
+    const bin = join(dir, 'bytedcli-real');
+    writeFileSync(bin, '#!/bin/sh\nIFS= read -r line\nprintf "%s|%s" "$BYTECLOUD_CLI_API_JWT_TOKEN_CN" "$line"\n', { mode: 0o755 });
+    const wrapper = join(dir, 'bytedcli-wrapper');
+    writeFileSync(wrapper, renderIdentityWrapper('bytedcli', bin), { mode: 0o755 });
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'bytedcli', cloudJwts: { cn: 'alice-cn' }, turnId: 'turn-a',
+    });
+    publishActiveTurn(dir, SESSION, 'turn-a');
+
+    const out = execFileSync(wrapper, ['x'], {
+      encoding: 'utf8', input: 'from-stdin\n',
+      env: {
+        PATH: `${attacker}:/usr/bin:/bin`, MARKER: marker, TMPDIR: dir,
+        SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION,
+      },
+    });
+    expect(out).toBe('alice-cn|from-stdin');
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('forwards termination to bytedcli and preserves its stable identity HOME', () => {
+    const ready = join(dir, 'child-ready');
+    const terminated = join(dir, 'child-terminated');
+    const homePresent = join(dir, 'child-home-present');
+    const homeUsed = join(dir, 'child-home-used');
+    const expectedHome = bytedcliTurnHome(dir, SESSION, {});
+    const bin = join(dir, 'bytedcli-real');
+    writeFileSync(bin, `#!/bin/sh
+trap 'printf terminated > "$TERMINATED"; sleep 0.2; [ -d "$HOME" ] && printf present > "$HOME_PRESENT"; exit 143' TERM
+printf %s "$HOME" > "$HOME_USED"
+printf ready > "$READY"
+while :; do sleep 1; done
+`, { mode: 0o755 });
+    const wrapper = join(dir, 'bytedcli-wrapper');
+    writeFileSync(wrapper, renderIdentityWrapper('bytedcli', bin), { mode: 0o755 });
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'bytedcli', cloudJwt: 'alice-cn', turnId: 'turn-a',
+    });
+    publishActiveTurn(dir, SESSION, 'turn-a');
+
+    const status = execFileSync('/bin/sh', ['-c', `
+"$WRAPPER" x & wrapper_pid=$!
+i=0
+while [ ! -f "$READY" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+kill -TERM "$wrapper_pid"
+wait "$wrapper_pid"
+printf %s "$?"
+`], {
+      encoding: 'utf8', timeout: 10_000,
+      env: {
+        PATH: '/usr/bin:/bin', TMPDIR: dir,
+        SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION,
+        WRAPPER: wrapper, READY: ready, TERMINATED: terminated,
+        HOME_PRESENT: homePresent, HOME_USED: homeUsed,
+      },
+    });
+    expect(status).toBe('143');
+    expect(readFileSync(terminated, 'utf8')).toBe('terminated');
+    expect(readFileSync(homePresent, 'utf8')).toBe('present');
+    expect(readFileSync(homeUsed, 'utf8')).toBe(expectedHome);
+    expect(existsSync(expectedHome)).toBe(true);
+  });
+
+  it('preserves larkdev termination status until its isolated auth directory is cleaned', () => {
+    const ready = join(dir, 'larkdev-child-ready');
+    const terminated = join(dir, 'larkdev-child-terminated');
+    const authPresent = join(dir, 'larkdev-auth-present');
+    const bin = join(dir, 'larkdev-real');
+    writeFileSync(bin, `#!/bin/sh
+trap 'printf terminated > "$TERMINATED"; sleep 0.2; [ -d "$LARKDEV_AUTH_DIR" ] && printf present > "$AUTH_PRESENT"; exit 42' TERM
+printf ready > "$READY"
+while :; do sleep 1; done
+`, { mode: 0o755 });
+    const wrapper = join(dir, 'larkdev-wrapper');
+    writeFileSync(wrapper, renderIdentityWrapper('larkdev', bin), { mode: 0o755 });
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'larkdev', cloudJwts: { cn: 'alice-cn' }, turnId: 'turn-a',
+    });
+    publishActiveTurn(dir, SESSION, 'turn-a');
+
+    const status = execFileSync('/bin/sh', ['-c', `
+"$WRAPPER" x & wrapper_pid=$!
+i=0
+while [ ! -f "$READY" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+kill -TERM "$wrapper_pid"
+wait "$wrapper_pid"
+printf %s "$?"
+`], {
+      encoding: 'utf8', timeout: 10_000,
+      env: {
+        PATH: '/usr/bin:/bin', TMPDIR: dir,
+        SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION,
+        WRAPPER: wrapper, READY: ready, TERMINATED: terminated, AUTH_PRESENT: authPresent,
+      },
+    });
+    // 42 is deliberately not the conventional TERM status (143): this proves
+    // the wrapper returns the child's actual status instead of synthesizing one.
+    expect(status).toBe('42');
+    expect(readFileSync(terminated, 'utf8')).toBe('terminated');
+    expect(readFileSync(authPresent, 'utf8')).toBe('present');
+    expect(readdirSync(join(dir, 'botmux-larkdev-auth'))).toEqual([]);
+  });
+
+  it.each([
+    ['--as', 'app'],
+    ['--as=app'],
+    ['--as', 'auto'],
+    ['--as=auto'],
+    ['--as'],
+    ['--bytecloud-user-jwt-file', '/tmp/other.jwt'],
+    ['--bytecloud-user-jwt-file=/tmp/other.jwt'],
+  ])('refuses bytedcli identity override arguments: %s', (...args) => {
+    const marker = join(dir, 'real-ran');
+    const bin = join(dir, 'bytedcli-real');
+    writeFileSync(bin, `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\n`, { mode: 0o755 });
+    const wrapper = join(dir, 'bytedcli-wrapper');
+    writeFileSync(wrapper, renderIdentityWrapper('bytedcli', bin), { mode: 0o755 });
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'bytedcli', cloudJwts: { cn: 'alice-cn' }, turnId: 'turn-a',
+    });
+    publishActiveTurn(dir, SESSION, 'turn-a');
+
+    expect(() => execFileSync(wrapper, args, {
+      encoding: 'utf8',
+      env: {
+        PATH: '/usr/bin:/bin', TMPDIR: dir,
+        SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION,
+      },
+    })).toThrow(/身份由当前消息发起人固定/);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it.each([['--as', 'user'], ['--as=user']])('accepts bytedcli explicit user role without replacing the selected credentials: %s', (...args) => {
+    const bin = join(dir, 'bytedcli-role-user');
+    writeFileSync(bin, '#!/bin/sh\nprintf "%s|%s|%s|%s" "$BYTECLOUD_AUTH_AS" "$BYTECLOUD_CLI_API_JWT_TOKEN_CN" "$BOTMUX_IDENTITY_OPEN_ID" "$*"\n', { mode: 0o755 });
+    const wrapper = join(dir, 'bytedcli-user-wrapper');
+    writeFileSync(wrapper, renderIdentityWrapper('bytedcli', bin), { mode: 0o755 });
+    writeSessionIdentity(dir, SESSION, { tool: 'bytedcli', cloudJwts: { cn: 'selected-cn' }, turnId: 'turn-user' });
+    publishActiveTurn(dir, SESSION, 'turn-user');
+    expect(execFileSync(wrapper, [...args, '--site', 'cn', 'auth', 'status'], {
+      encoding: 'utf8', env: { PATH: '/usr/bin:/bin', TMPDIR: dir, SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION,
+        BOTMUX_IDENTITY_OPEN_ID: 'ou_host_owner', BYTECLOUD_CLI_API_JWT_TOKEN_CN: 'inherited-other' },
+    })).toBe('user|selected-cn||' + [...args, '--site', 'cn', 'auth', 'status'].join(' '));
+  });
+
+  it('refuses a bytedcli site whose turn JWT is missing and names the exact login command', () => {
+    const marker = join(dir, 'real-ran');
+    const bin = join(dir, 'bytedcli-real');
+    writeFileSync(bin, `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\n`, { mode: 0o755 });
+    const wrapper = join(dir, 'bytedcli-wrapper');
+    writeFileSync(wrapper, renderIdentityWrapper('bytedcli', bin), { mode: 0o755 });
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'bytedcli', cloudJwts: { cn: 'alice-cn' }, turnId: 'turn-a',
+    });
+    publishActiveTurn(dir, SESSION, 'turn-a');
+
+    expect(() => execFileSync(wrapper, ['--site=i18n-bd', 'auth', 'status'], {
+      encoding: 'utf8',
+      env: {
+        PATH: '/usr/bin:/bin', TMPDIR: dir,
+        SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION,
+      },
+    })).toThrow(/\/login bytedcli i18n-bd/);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('normalizes a bytedcli site alias to its injected credential partition', () => {
+    const bin = join(dir, 'bytedcli-real');
+    writeFileSync(bin, '#!/bin/sh\nprintf %s "$BYTECLOUD_CLI_API_JWT_TOKEN_I18N_BD"\n', { mode: 0o755 });
+    const wrapper = join(dir, 'bytedcli-wrapper');
+    writeFileSync(wrapper, renderIdentityWrapper('bytedcli', bin), { mode: 0o755 });
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'bytedcli', cloudJwts: { 'i18n-bd': 'alice-bd' }, turnId: 'turn-a',
+    });
+    publishActiveTurn(dir, SESSION, 'turn-a');
+
+    expect(execFileSync(wrapper, ['--site', 'i18n', 'auth', 'status'], {
+      encoding: 'utf8',
+      env: {
+        PATH: '/usr/bin:/bin', TMPDIR: dir,
+        SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION,
+      },
+    })).toBe('alice-bd');
+  });
+
+  it.each(['cn', 'i18n', 'i18n-bd'])('keeps the caller CN credential available to a business client using CN internally: %s', site => {
+    const bin = join(dir, 'bytedcli-real');
+    // Some business clients select their own credential site independently of
+    // the outer CLI site. The installed Guardian client, for example, uses CN.
+    writeFileSync(bin, '#!/bin/sh\nprintf "%s|%s" "$BYTECLOUD_CLI_API_JWT_TOKEN_CN" "$BYTECLOUD_CLI_API_JWT_TOKEN_I18N_BD"\n', { mode: 0o755 });
+    const wrapper = join(dir, 'bytedcli-wrapper');
+    writeFileSync(wrapper, renderIdentityWrapper('bytedcli', bin, 'single'), { mode: 0o755 });
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'bytedcli', cloudJwts: { cn: 'caller-cn', 'i18n-bd': 'caller-bd' }, turnId: 'turn-business',
+    }, 'single');
+    publishActiveTurn(dir, SESSION, 'turn-business');
+    const result = execFileSync(wrapper, ['--site', site, '--as', 'user', 'guardian', 'incident', 'get', '--id', '123'], {
+      encoding: 'utf8', env: { PATH: '/usr/bin:/bin', TMPDIR: dir, SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION,
+        BYTECLOUD_CLI_API_JWT_TOKEN_CN: 'stale-cn', BYTECLOUD_CLI_API_JWT_TOKEN_I18N_BD: 'expired-bd' },
+    });
+    expect(result).toBe('caller-cn|caller-bd');
+  });
+
+  it('applies the same site-specific refusal to larkdev control planes', () => {
+    const marker = join(dir, 'real-ran');
+    const bin = join(dir, 'larkdev-real');
+    writeFileSync(bin, `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\n`, { mode: 0o755 });
+    const wrapper = join(dir, 'larkdev-wrapper');
+    writeFileSync(wrapper, renderIdentityWrapper('larkdev', bin), { mode: 0o755 });
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'larkdev', cloudJwts: { cn: 'alice-cn' }, turnId: 'turn-a',
+    });
+    publishActiveTurn(dir, SESSION, 'turn-a');
+
+    expect(() => execFileSync(wrapper, ['auth', 'status', '--control-plane', 'I18N_BD'], {
+      encoding: 'utf8',
+      env: {
+        PATH: '/usr/bin:/bin', TMPDIR: dir,
+        SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION,
+      },
+    })).toThrow(/\/login bytedcli i18n-bd/);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it.each([
+    ['--control-plane', /control plane 参数缺少值/],
+    ['--plane=UNKNOWN', /不支持为 larkdev control plane unknown/],
+  ])('refuses an unusable larkdev control-plane selector: %s', (selector, expected) => {
+    const marker = join(dir, 'real-ran');
+    const bin = join(dir, 'larkdev-real');
+    writeFileSync(bin, `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\n`, { mode: 0o755 });
+    const wrapper = join(dir, 'larkdev-wrapper');
+    writeFileSync(wrapper, renderIdentityWrapper('larkdev', bin), { mode: 0o755 });
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'larkdev', cloudJwts: { cn: 'alice-cn' }, turnId: 'turn-a',
+    });
+    publishActiveTurn(dir, SESSION, 'turn-a');
+
+    expect(() => execFileSync(wrapper, [selector], {
+      encoding: 'utf8',
+      env: {
+        PATH: '/usr/bin:/bin', TMPDIR: dir,
+        SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION,
+      },
+    })).toThrow(expected);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('normalizes a mixed-case larkdev control plane before selecting its JWT', () => {
+    const bin = join(dir, 'larkdev-eu-real');
+    writeFileSync(bin, '#!/bin/sh\nprintf "%s|%s" "$BYTECLOUD_CLI_API_JWT_TOKEN_EU_TTP" "$*"\n', { mode: 0o755 });
+    const wrapper = join(dir, 'larkdev-eu-wrapper');
+    writeFileSync(wrapper, renderIdentityWrapper('larkdev', bin), { mode: 0o755 });
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'larkdev', cloudJwts: { 'eu-ttp': 'alice-eu' }, turnId: 'turn-eu',
+    });
+    publishActiveTurn(dir, SESSION, 'turn-eu');
+
+    expect(execFileSync(wrapper, ['--plane', 'EU-TTP', 'auth', 'status'], {
+      encoding: 'utf8',
+      env: { PATH: '/usr/bin:/bin', TMPDIR: dir, SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION },
+    })).toBe('alice-eu|--plane EU-TTP auth status');
+  });
+
+  it('does not interpret larkdev-looking arguments after the option terminator', () => {
+    const bin = join(dir, 'larkdev-terminator-real');
+    writeFileSync(bin, '#!/bin/sh\nprintf "%s|%s" "$BYTECLOUD_CLI_API_JWT_TOKEN_CN" "$*"\n', { mode: 0o755 });
+    const wrapper = join(dir, 'larkdev-terminator-wrapper');
+    writeFileSync(wrapper, renderIdentityWrapper('larkdev', bin), { mode: 0o755 });
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'larkdev', cloudJwts: { cn: 'alice-cn' }, turnId: 'turn-terminator',
+    });
+    publishActiveTurn(dir, SESSION, 'turn-terminator');
+
+    expect(execFileSync(wrapper, ['cmd', '--', '--plane', 'invalid'], {
+      encoding: 'utf8',
+      env: { PATH: '/usr/bin:/bin', TMPDIR: dir, SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION },
+    })).toBe('alice-cn|cmd -- --plane invalid');
+  });
+
+  it('runs larkdev with only this turn JWTs and a fresh auth directory', () => {
+    const bin = join(dir, 'larkdev-real');
+    writeFileSync(bin, `#!/bin/sh
+printf '%s|%s|%s|%s|%s|%s|%s|%s' \
+  "$BYTECLOUD_CLI_API_JWT_TOKEN_CN" \
+  "$BYTECLOUD_CLI_API_JWT_TOKEN_I18N_BD" \
+  "$BYTECLOUD_CLI_API_JWT_TOKEN_I18N_TT" \
+  "$BYTECLOUD_CLI_API_JWT_TOKEN" \
+  "$AIME_USER_CLOUD_JWT" \
+  "$AIPAAS_BYTECLAW" \
+  "$BYTECLOUD_AUTH_AS" \
+  "$LARKDEV_AUTH_DIR"
+`, { mode: 0o755 });
+    const wrapper = join(dir, 'larkdev-wrapper');
+    writeFileSync(wrapper, renderIdentityWrapper('larkdev', bin), { mode: 0o755 });
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'larkdev',
+      cloudJwts: { cn: 'alice-cn', 'i18n-bd': 'alice-bd' },
+      turnId: 'turn-a',
+    });
+    publishActiveTurn(dir, SESSION, 'turn-a');
+    const out = execFileSync(wrapper, ['x'], {
+      encoding: 'utf8',
+      env: {
+        PATH: '/usr/bin:/bin', TMPDIR: dir,
+        SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION,
+        BYTECLOUD_CLI_API_JWT_TOKEN_CN: 'machine-cn',
+        BYTECLOUD_CLI_API_JWT_TOKEN_I18N_TT: 'machine-tt',
+        BYTECLOUD_CLI_API_JWT_TOKEN: 'machine-global',
+        AIME_USER_CLOUD_JWT: 'machine-aime',
+        AIPAAS_BYTECLAW: '1',
+        BYTECLOUD_AUTH_ACCESS_KEY_ID: 'machine-ak',
+        BYTECLOUD_AUTH_SECRET_ACCESS_KEY: 'machine-sk',
+        BYTECLOUD_AUTH_AS: 'app',
+        LARKDEV_AUTH_DIR: '/machine/auth',
+      },
+    });
+    const [cn, bd, tt, global, aime, byteclaw, authAs, authDir] = out.split('|');
+    expect({ cn, bd, tt, global, aime, byteclaw, authAs }).toEqual({
+      cn: 'alice-cn', bd: 'alice-bd', tt: '', global: '', aime: '', byteclaw: '', authAs: 'user',
+    });
+    expect(authDir).toMatch(/botmux-larkdev-auth\/invocation\./);
+    expect(authDir).not.toBe('/machine/auth');
+    expect(existsSync(authDir)).toBe(false);
+  });
+
   it('intercepts login-shell commands before viewer startup, then follows each turn and revocation', () => {
     const bin = join(dir, 'real-bin');
     mkdirSync(bin);
-    writeFileSync(join(bin, 'bytedcli'), '#!/bin/sh\nprintf "%s" "$BYTEDCLI_USER_CLOUD_JWT"\n', { mode: 0o755 });
+    writeFileSync(join(bin, 'bytedcli'), '#!/bin/sh\nprintf "%s|%s|%s" "$BYTECLOUD_CLI_API_JWT_TOKEN_CN" "$HOME" "$BYTEDCLI_USER_CLOUD_JWT"\n', { mode: 0o755 });
     const env: NodeJS.ProcessEnv = { HOME: dir, PATH: `${bin}:/usr/bin:/bin` };
     prepareTriggerUserCliEnv(env, dir, SESSION, { enabled: true, tools: ['bytedcli'] }, () => {});
     const run = () => execFileSync('/bin/bash', ['-lc', 'bytedcli x'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
     // No native/viewer CLI has been spawned. The model-owning process already
     // rejects absent identity rather than reaching the unwrapped binary.
     expect(run).toThrow();
+    let durableHome: string | undefined;
     for (const [turnId, jwt] of [['turn-a', 'user-a-jwt'], ['turn-b', 'user-b-jwt']]) {
-      writeSessionIdentity(dir, SESSION, { tool: 'bytedcli', cloudJwt: jwt, turnId });
+      writeSessionIdentity(dir, SESSION, { tool: 'bytedcli', cloudJwts: { cn: jwt }, turnId });
       publishActiveTurn(dir, SESSION, turnId);
-      expect(run()).toBe(jwt);
+      const [actualJwt, isolatedHome, stalePrivateJwt] = run().split('|');
+      expect(actualJwt).toBe(jwt);
+      expect(isolatedHome).toContain('/identity-home/bytedcli/');
+      if (durableHome === undefined) durableHome = isolatedHome;
+      else expect(isolatedHome).toBe(durableHome);
+      expect(existsSync(isolatedHome)).toBe(true);
+      expect(stalePrivateJwt).toBe('');
       expect(env.BYTEDCLI_USER_CLOUD_JWT).toBeUndefined();
     }
     clearSessionIdentity(dir, SESSION, 'bytedcli', undefined, 'single');

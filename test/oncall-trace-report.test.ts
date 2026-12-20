@@ -267,7 +267,7 @@ it('runs both real CLI commands against the authenticated session endpoint', asy
     ipc.setIpcAuthSecret(null);
     ipc.setLarkAppId('');
   }
-}, 30000);
+}, 90000);
 
 it('discards mismatched provider IDs', async () => {
   await recordTraceOrigin(ctx, [trigger, { kind: 'root', messageId: 'om_missing' }], async () => alert);

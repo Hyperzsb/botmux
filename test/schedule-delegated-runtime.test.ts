@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { authorizeDelegatedScheduleRun, authorizeScheduleSelfManage } from '../src/core/schedule-delegated-runtime.js';
+import { authorizeDelegatedScheduleRun, authorizeScheduleSelfManage, isDelegatedScheduleRun } from '../src/core/schedule-delegated-runtime.js';
 import type { ScheduleAuthorityRecord } from '../src/services/schedule-authority-store.js';
 import type { ScheduledTask } from '../src/types.js';
 
@@ -60,11 +60,15 @@ describe('delegated schedule runtime authorization', () => {
 
   it('rechecks operator and membership then strips generic human identity', async () => {
     const input = deps();
-    await expect(authorizeDelegatedScheduleRun(task, authority, input)).resolves.toEqual({
-      task: { ...task, ownerOpenId: undefined, ownerUnionId: undefined },
+    const result = await authorizeDelegatedScheduleRun(task, authority, input);
+    expect(result).toMatchObject({
+      task: { ...task, runAsUser: undefined, ownerOpenId: undefined, ownerUnionId: undefined },
       targetOpenId: 'ou_user_target',
       usesControllerToolActor: false,
     });
+    // The in-memory marker carries delegated admission into the scheduler.
+    expect(isDelegatedScheduleRun(result.task)).toBe(true);
+    expect(result.targetOpenId).toBe('ou_user_target');
     expect(input.resolveTargetOpenId).toHaveBeenCalledWith('on_user');
     expect(input.listChatMemberOpenIds).toHaveBeenCalledWith('oc_chat');
   });
@@ -83,21 +87,24 @@ describe('delegated schedule runtime authorization', () => {
       runScopes: [],
       selfManage: false,
     };
-    await expect(authorizeDelegatedScheduleRun(childTask, childAuthority, deps()))
-      .resolves.toEqual({
-        task: childTask,
-        targetOpenId: 'ou_user_target',
-        usesControllerToolActor: true,
-      });
+    const controllerRun = await authorizeDelegatedScheduleRun(childTask, childAuthority, deps());
+    expect(controllerRun).toMatchObject({
+      task: { ...childTask, runAsUser: undefined },
+      targetOpenId: 'ou_user_target',
+      usesControllerToolActor: true,
+    });
+    expect(isDelegatedScheduleRun(controllerRun.task)).toBe(true);
 
-    await expect(authorizeDelegatedScheduleRun(childTask, {
+    const genericRun = await authorizeDelegatedScheduleRun(childTask, {
       ...childAuthority,
       grantId: 'dispatch:delivery-1:cli_target',
-    }, deps())).resolves.toEqual({
-      task: { ...childTask, ownerOpenId: undefined, ownerUnionId: undefined },
+    }, deps());
+    expect(genericRun).toMatchObject({
+      task: { ...childTask, ownerOpenId: undefined, ownerUnionId: undefined, runAsUser: undefined },
       targetOpenId: 'ou_user_target',
       usesControllerToolActor: false,
     });
+    expect(isDelegatedScheduleRun(genericRun.task)).toBe(true);
 
     const ownedChildTask = {
       ...childTask,

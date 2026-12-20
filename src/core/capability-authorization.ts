@@ -17,7 +17,7 @@ import { confirmMeegoLoginLinkDelivery, onMeegoChallengeGone, onMeegoLoginComple
 import { sharedLoginConsented, sharedLoginDeclined } from '../services/shared-login-consent.js';
 import { SHARED_LOGIN_CONSENT_ACTION, sharedLoginConsentCard } from '../im/lark/shared-login-consent-card.js';
 import { hasMeegoLogin, type MeegoTenant } from '../services/bytedcli-home.js';
-import { capabilityOn, credentialSourceOf, TRIGGER_USER_AUTH_TOOLS, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
+import { capabilityOn, credentialSourceOf, larkToolBindingEnabled, TRIGGER_USER_AUTH_TOOLS, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import type { ToolIdentityOutcome } from './turn-cli-identity.js';
 import { capabilityOfTool, policyFromConfig } from './identity-policy.js';
 import { platformAuthorizeUrl, platformBindingUrlForTransport } from './platform-credential-source.js';
@@ -79,14 +79,20 @@ function platformBacked(botConfig: BotConfig, provider: UnattendedProvider): boo
  */
 async function authorizationLink(tool: TriggerUserAuthTool, botConfig: BotConfig, openId: string): Promise<string | undefined> {
   if (credentialSourceOf(botConfig.triggerUserAuth, capabilityOfTool(tool)) === 'platform') return undefined;
-  return (tool === 'bytedcli' ? await beginBytedcliLogin(openId) : await beginLarkCliLogin(openId))?.authUrl;
+  if (tool === 'lark-cli') {
+    const brand = normalizeBrand(botConfig.brand);
+    return (brand === 'lark'
+      ? await beginLarkCliLogin(openId, [], brand)
+      : await beginLarkCliLogin(openId))?.authUrl;
+  }
+  return (await beginBytedcliLogin(openId))?.authUrl;
 }
 
 /** Whether the person holds credentials here, read-only: a ByteCloud login, or for lark-cli a device login HOME or a stored bot-app user token. An outage or unreadable state is `unknown`, never a lapse. */
 async function localLoginState(tool: TriggerUserAuthTool, botConfig: BotConfig, openId: string): Promise<'authorized' | 'needs-login' | 'unknown'> {
-  if (tool === 'bytedcli') return (await describeBytedcliAuth(openId)).state;
+  if (tool === 'bytedcli' || tool === 'larkdev') return (await describeBytedcliAuth(openId)).state;
   const home = describeLarkCliAuth(openId).state;
-  if (home === 'authorized' || !botConfig.larkAppId) return home;
+  if (home === 'authorized' || !botConfig.larkAppId || !larkToolBindingEnabled(botConfig)) return home;
   const token = userTokenAuthState(botConfig.larkAppId, normalizeBrand(botConfig.brand), openId).state;
   if (token === 'authorized') return 'authorized';
   return home === 'unknown' || token === 'unknown' ? 'unknown' : 'needs-login';
@@ -137,10 +143,11 @@ export async function missingAuthorizationEntries(botConfig: BotConfig, openId: 
   const policy = policyFromConfig(botConfig.triggerUserAuth);
   const entries: AuthorizationEntry[] = [];
   for (const tool of TRIGGER_USER_AUTH_TOOLS) {
-    if (tool === except || skipProviders?.has(tool) || !policy.capabilities.has(capabilityOfTool(tool))) continue;
+    if (tool === except || skipProviders?.has(tool) || !policy.tools.has(tool)
+      || !policy.capabilities.has(capabilityOfTool(tool))) continue;
     if (known?.provider !== tool) {
       // A session bound to the lark tool resolves lark-cli itself.
-      if (tool === 'lark-cli' && botConfig.larkToolBinding !== false) continue;
+      if (tool === 'lark-cli' && larkToolBindingEnabled(botConfig)) continue;
       if (!await (published ? definitelyNotAuthorized(published(tool)) : definitelyUnauthorized(tool, botConfig, openId))) continue;
     }
     entries.push(platformBacked(botConfig, tool) ? { provider: tool, platform: true }
@@ -185,20 +192,40 @@ async function deliverPlatformEntries(args: {
       : [];
     let platform: 'none' | 'sent' | 'ready' | 'failed' = other?.kind === 'sent' || other?.kind === 'ready'
       ? other.kind : other ? 'failed' : 'none';
-    if (credentialSourceOf(args.botConfig.triggerUserAuth, 'lark-user') === 'auto'
-      && botAppUserOAuthConfigured(args.botConfig)) {
-      try {
-        // This unattended entry needs the exact requested scopes, so use the
-        // existing Bot-app authorization-code flow rather than lark-cli's fixed
-        // scope device login. The non-Lark platform result remains independent.
-        const { authUrl, expiresAt } = generateAuthUrl(
-          args.botConfig.larkAppId, args.botConfig.larkAppSecret, normalizeBrand(args.botConfig.brand),
-          [...(args.scopes ?? [])], args.openId, args.botConfig.openApiBaseUrl, args.botConfig.clientAssertion,
-        );
-        logger.info(`[unattended-auth] using bot-app OAuth after platform rejected scopes: ${result.notEnabledScopes.join(' ')}`);
-        return { rest: [{ provider: 'lark-cli', url: authUrl, scopeFallback: true, expiresAt }, ...otherRest, ...rest], platform };
-      } catch (error) {
-        logger.warn(`[unattended-auth] local scope fallback unavailable: ${error instanceof Error ? error.message : String(error)}`);
+    if (credentialSourceOf(args.botConfig.triggerUserAuth, 'lark-user') === 'auto') {
+      if (larkToolBindingEnabled(args.botConfig)) {
+        if (botAppUserOAuthConfigured(args.botConfig)) {
+          try {
+            // This unattended entry needs the exact requested scopes, so use the
+            // existing Bot-app authorization-code flow rather than lark-cli's fixed
+            // scope device login. The non-Lark platform result remains independent.
+            const { authUrl, expiresAt } = generateAuthUrl(
+              args.botConfig.larkAppId, args.botConfig.larkAppSecret, normalizeBrand(args.botConfig.brand),
+              [...(args.scopes ?? [])], args.openId, args.botConfig.openApiBaseUrl, args.botConfig.clientAssertion,
+            );
+            logger.info(`[unattended-auth] using bot-app OAuth after platform rejected scopes: ${result.notEnabledScopes.join(' ')}`);
+            return { rest: [{ provider: 'lark-cli', url: authUrl, scopeFallback: true, expiresAt }, ...otherRest, ...rest], platform };
+          } catch (error) {
+            logger.warn(`[unattended-auth] local scope fallback unavailable: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      } else {
+        try {
+          const brand = normalizeBrand(args.botConfig.brand);
+          const login = await beginLarkCliLogin(args.openId, [...(args.scopes ?? [])], brand);
+          if (login?.authUrl) {
+            logger.info(`[unattended-auth] using personal lark-cli app after platform rejected scopes: ${result.notEnabledScopes.join(' ')}`);
+            return {
+              rest: [{
+                provider: 'lark-cli', url: login.authUrl, scopeFallback: true, expiresAt: Date.now() + 9 * 60_000,
+              }, ...otherRest, ...rest],
+              platform,
+            };
+          }
+          logger.warn('[unattended-auth] personal lark-cli login link unavailable after platform rejected scopes');
+        } catch (error) {
+          logger.warn(`[unattended-auth] local scope fallback unavailable: ${error instanceof Error ? error.message : String(error)}`);
+        }
       }
     }
     logger.warn(`[unattended-auth] platform app has not enabled scopes: ${result.notEnabledScopes.join(' ')}`);

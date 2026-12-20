@@ -23,7 +23,7 @@ function fixture() {
     if (result.status !== 0) throw new Error(result.stderr);
     return result.stdout.trim();
   };
-  git('init', '-b', 'master'); writeFileSync(join(root, 'file.txt'), 'base'); git('add', '.'); git('commit', '-m', 'base');
+  git('init'); git('symbolic-ref', 'HEAD', 'refs/heads/master'); writeFileSync(join(root, 'file.txt'), 'base'); git('add', '.'); git('commit', '-m', 'base');
   const base = git('rev-parse', 'HEAD');
   git('remote', 'add', 'origin', 'git@code.example.com:ecom/mix.git'); git('update-ref', 'refs/remotes/origin/master', base);
   git('checkout', '-b', 'topic/test');
@@ -482,7 +482,7 @@ describe.skipIf(process.platform === 'win32')('mixed-mode Git push client', () =
     const git = (...args: string[]) => spawnSync('/usr/bin/git',
       ['-c', 'user.name=Test', '-c', 'user.email=t@e', '-c', 'commit.gpgsign=false', ...args],
       { cwd: repo, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_COUNT: '0', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } });
-    git('init', '-b', 'master'); writeFileSync(join(repo, 'file.txt'), 'base'); git('add', '.'); git('commit', '-m', 'base');
+    git('init'); git('symbolic-ref', 'HEAD', 'refs/heads/master'); writeFileSync(join(repo, 'file.txt'), 'base'); git('add', '.'); git('commit', '-m', 'base');
     const base = git('rev-parse', 'HEAD').stdout.trim();
     git('remote', 'add', 'origin', 'git@code.example.com:ecom/mix.git');
     git('remote', 'add', 'backup', 'git@code.example.com:ecom/backup.git');
@@ -528,7 +528,7 @@ describe.skipIf(process.platform === 'win32')('mixed-mode Git push client', () =
     const git = (...args: string[]) => spawnSync('/usr/bin/git',
       ['-c', 'user.name=Test', '-c', 'user.email=t@e', '-c', 'commit.gpgsign=false', ...args],
       { cwd: repo, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_COUNT: '0', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } });
-    git('init', '-b', 'master'); writeFileSync(join(repo, 'file.txt'), 'base'); git('add', '.'); git('commit', '-m', 'base');
+    git('init'); git('symbolic-ref', 'HEAD', 'refs/heads/master'); writeFileSync(join(repo, 'file.txt'), 'base'); git('add', '.'); git('commit', '-m', 'base');
     const base = git('rev-parse', 'HEAD').stdout.trim();
     git('remote', 'add', 'origin', 'git@code.example.com:ecom/mix.git');
     git('remote', 'add', 'backup', 'git@code.example.com:ecom/backup.git');
@@ -573,7 +573,7 @@ describe.skipIf(process.platform === 'win32')('mixed-mode Git push client', () =
     const git = (...args: string[]) => spawnSync('/usr/bin/git',
       ['-c', 'user.name=Test', '-c', 'user.email=t@e', '-c', 'commit.gpgsign=false', ...args],
       { cwd: repo, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_COUNT: '0', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } });
-    git('init', '-b', 'master'); writeFileSync(join(repo, 'file.txt'), 'base'); git('add', '.'); git('commit', '-m', 'base');
+    git('init'); git('symbolic-ref', 'HEAD', 'refs/heads/master'); writeFileSync(join(repo, 'file.txt'), 'base'); git('add', '.'); git('commit', '-m', 'base');
     const base = git('rev-parse', 'HEAD').stdout.trim();
     git('remote', 'add', 'origin', 'git@code.example.com:ecom/mix.git');
     git('remote', 'add', 'backup', 'git@code.example.com:ecom/backup.git');

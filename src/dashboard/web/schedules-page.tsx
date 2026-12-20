@@ -1,3 +1,4 @@
+import { AutomationUserPicker } from './automation-user-picker.js';
 import {
   useEffect,
   useId,
@@ -1897,7 +1898,7 @@ export function SchedulesPage() {
     rootMessageId: string;
     topicTitle: string;
     updateExecutionPosition: boolean;
-    chatIds: string[]; larkAppId: string;
+    chatIds: string[]; larkAppId: string; runAsOpenId: string;
     model: string; reasoningEffort: string; calendar: string; calendarDayType: 'workday' | 'restday';
     workingDir?: string;
     followActive?: boolean;
@@ -1920,6 +1921,7 @@ export function SchedulesPage() {
       const payload = isEditSubmit
         ? {
             name: data.name,
+            runAsOpenId: data.runAsOpenId,
             schedule: data.schedule,
             prompt: data.prompt,
             silent: data.silent,
@@ -1951,6 +1953,7 @@ export function SchedulesPage() {
           }
         : {
             name: data.name,
+            runAsOpenId: data.runAsOpenId,
             schedule: data.schedule,
             prompt: data.prompt,
             silent: data.silent,
@@ -2297,6 +2300,7 @@ export function renderSchedulesPage(root: HTMLElement): PageDisposer {
 }
 
 interface ScheduleFormData {
+  runAsOpenId: string;
   name: string;
   schedule: string;
   prompt: string;
@@ -2498,6 +2502,7 @@ export function ScheduleFormModal(props: {
   const [name, setName] = useState(initialName);
   const [schedule, setSchedule] = useState(initialSchedule);
   const [prompt, setPrompt] = useState(initialPrompt);
+  const [runAsOpenId, setRunAsOpenId] = useState(editing?.runAsUser?.openId ?? '');
   const [promptExpanded, setPromptExpanded] = useState(false);
   const [builderOpen, setBuilderOpen] = useState(false);
   const [builderState, setBuilderState] = useState<ScheduleBuilderState>(
@@ -3116,6 +3121,7 @@ export function ScheduleFormModal(props: {
     const forwardPlan: CloneForwardPlan = cloneForwardPlan ?? { loss: [] };
     const submitData: ScheduleFormData = {
       name: name.trim(),
+      runAsOpenId,
       schedule: schedule.trim(),
       prompt,
       ...preconditionFields,
@@ -3217,6 +3223,7 @@ export function ScheduleFormModal(props: {
               emptyLabel={tr('schedules.form.botNoMatch')}
               onChange={nextAppId => {
                 setDroppedChatsOnBotSwitch([]);
+                setRunAsOpenId('');
                 setLarkAppId(nextAppId);
               }}
             />
@@ -3233,6 +3240,7 @@ export function ScheduleFormModal(props: {
             <small className="schedule-form-help">{tr('schedules.form.botImmutableHelp')}</small>
           </div>
         )}
+        <AutomationUserPicker botId={larkAppId} value={runAsOpenId} onChange={setRunAsOpenId} />
         <label className="schedule-form-field">
           <span className="schedule-form-label">
             {tr('schedules.form.name')} <i className="req" aria-hidden="true">*</i>

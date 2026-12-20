@@ -40,6 +40,7 @@ vi.mock('../src/bot-registry.js', () => ({
   getBotBrand: vi.fn(() => undefined),
   resolveBrandLabel: vi.fn(() => undefined),
   resolveUsageDisplay: vi.fn(() => 'footer'),
+  DEFAULT_COST_DISPLAY: 'off',
 }));
 
 vi.mock('../src/config.js', () => ({

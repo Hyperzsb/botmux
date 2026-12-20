@@ -56,13 +56,13 @@ describe('managed document runner routing', () => {
     expect(tracked.code, tracked.stderr).toBe(0); expect(bodies.some(b => b.documentRequest?.command === 'docs +update')).toBe(true);
     bodies = []; const ordinary = await run(['docs', '+update', '--doc', 'doc_other', '--command', 'append', '--content', '<p>More</p>', '--as', 'user']);
     expect(ordinary.code, ordinary.stderr).toBe(0); expect(JSON.parse(ordinary.stdout)).toMatchObject({ native: true }); expect(bodies.some(b => b.documentRequest)).toBe(false);
-  });  it('refuses foreign profiles and unclassified create aliases only while delivery is active', async () => {
+  });  it('refuses foreign profiles and unclassified create aliases', async () => {
     const foreign = await run(['docs', '+create', '--title', 'R', '--profile', 'other']);
-    expect(foreign.code, foreign.stderr).toBe(77); expect(foreign.stderr).toContain('foreign_profile');
+    expect(foreign.code, foreign.stderr).toBe(77); expect(foreign.stderr).toContain('cannot switch profiles');
     const alias = await run(['docs', 'create', '--title', 'R']);
     expect(alias.code, alias.stderr).toBe(77); expect(alias.stderr).toContain('unsupported');
     enabled = false; const old = await run(['docs', '+create', '--title', 'R', '--profile', 'other']);
-    expect(old.code, old.stderr).toBe(0); expect(JSON.parse(old.stdout)).toMatchObject({ native: true });
+    expect(old.code, old.stderr).toBe(77); expect(old.stderr).toContain('cannot switch profiles');
   });
   it('keeps unregistered documents on the ordinary path when delivery is required but the execution is unverified', async () => {
     // Policy is eligible (documentDeliveryRequired) but this host/execution

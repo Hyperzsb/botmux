@@ -3,6 +3,9 @@ import { join } from 'node:path';
 import ts from 'typescript';
 import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-turn.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
+import { confirmedRuntimeIdentityChanged } from '../../src/services/session-contract.js';
+import { withDecisionBaseline } from '../../src/core/turn-cli-identity.js';
+import { triggerUserAuthApplies } from '../../src/services/trigger-user-auth.js';
 
 // Execute the production function/closure with controlled dependencies, as in
 // helpers/worker-function-harness. No assertions inspect source text.
@@ -35,6 +38,9 @@ function evaluate(text: string, scope: Record<string, any>): any {
       if (key === 'scheduleBackgroundHoldTimer') return () => {};
       if (key === 'isDutyTurn') return isDutyTurn;
       if (key === 'dutyStreamingCardSuppressed') return dutyStreamingCardSuppressed;
+      if (key === 'confirmedRuntimeIdentityChanged') return confirmedRuntimeIdentityChanged;
+      if (key === 'withDecisionBaseline') return withDecisionBaseline;
+      if (key === 'triggerUserAuthApplies') return triggerUserAuthApplies;
       // noteTurnReceived records Codex admission time via this predicate.
       if (key === 'isCodexAppCliId') return isCodexAppCliId;
       // PR #5370 routed the compact steering gate through a helper. These async

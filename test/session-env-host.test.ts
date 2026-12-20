@@ -79,7 +79,10 @@ describe('machine baseline views', () => {
 
   it('bot view applies the global layer under the bot layer and the identity lock', () => {
     process.env.SE_PLAIN = 'plain-value';
-    botConfig.current = { larkAppId: 'app_a', cliId: 'claude-code', env: { SE_PLAIN: 'bot-value', ZDOTDIR: '/z' }, envUnset: ['LANG'] };
+    botConfig.current = {
+      larkAppId: 'app_a', cliId: 'claude-code', larkToolBinding: true,
+      env: { SE_PLAIN: 'bot-value', ZDOTDIR: '/z' }, envUnset: ['LANG'],
+    };
     const view = botSessionEnvView(botConfig.current as any);
     expect(view.rows.find(r => r.key === 'SE_PLAIN')).toMatchObject({ source: 'bot', state: 'set', entry: 'set', value: 'bot-value' });
     expect(view.identityLockedKeys).toEqual(['ZDOTDIR', 'BASH_ENV']);
@@ -205,7 +208,7 @@ describe('running session real env', () => {
     withFixtureProcess({
       BASH_ENV: bashEnv, ZDOTDIR: '/fixture/external/zdot', BOTMUX_SESSION_ID: 'sess-live', API_SECRET_TOKEN: 'hidden-fixture-token',
     }, () => {
-      botConfig.current = { cliId: 'codex', backendType: 'pty', env: { BASH_ENV: bashEnv } };
+      botConfig.current = { cliId: 'codex', backendType: 'pty', larkToolBinding: true, env: { BASH_ENV: bashEnv } };
       const session = ds(proc.pid);
       if (external) session.session.existingAppServerEndpoint = 'ws://127.0.0.1:4510';
       const view = liveSessionEnvView(session);
@@ -223,7 +226,7 @@ describe('running session real env', () => {
   it('follows the frozen backend, preserves other wrappers and declines remote process reads', () => {
     const variables = { BASH_ENV: '/fixture/shell.rc', GIT_CONFIG_COUNT: '6' };
     withFixtureProcess(variables, () => {
-      botConfig.current = { cliId: 'codex', backendType: 'riff', env: variables };
+      botConfig.current = { cliId: 'codex', backendType: 'riff', larkToolBinding: true, env: variables };
       const session = ds(proc.pid);
       const view = liveSessionEnvView(session);
       expect(view.ok && view.rows.map(row => [row.key, row.source])).toEqual([

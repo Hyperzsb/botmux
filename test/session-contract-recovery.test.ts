@@ -95,7 +95,11 @@ function workerHostPair(s: ReturnType<typeof fixture>, spawnCliBody: () => Promi
   const pending: Promise<void>[] = [];
   const env: any = { workerSessionEventScope: workerScope, pendingRuntimeReservations: new Map(),
     activeRestartAttemptId: undefined, closeRequested: false, initialInputOwnershipPending: false,
-    spawnCliBody, publishRuntimeContract: vi.fn(), CliSpawnSupersededError: class extends Error {} };
+    spawnCliBody, publishRuntimeContract: vi.fn(), CliSpawnSupersededError: class extends Error {},
+    retryObservedRuntimeBindingAfterRefusal: vi.fn((bindingId: string) => {
+      workerScope.refuseBinding(bindingId);
+      return true;
+    }) };
   const metadata = loadWorkerFunction<(message: any) => any>('sessionEventMetadata', env);
   const receive = loadWorkerFunction<(message: any) => Promise<void>>('handleContractDaemonMessage', env);
   const worker = { send: vi.fn((message: any) => { void receive(message); return true; }) }; s.ds.worker = worker as any;
@@ -521,6 +525,7 @@ describe('replacement reservations are always settled', () => {
     await p.drain();
     expect(s.store.binding(s.ref, replacement.bindingId)).toMatchObject({ phase: 'stopped', reason: 'runtime_binding_refused' });
     expect(p.worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'runtime_binding_refused', bindingId: replacement.bindingId }));
+    expect(p.env.retryObservedRuntimeBindingAfterRefusal).toHaveBeenCalledWith(replacement.bindingId);
     expect(p.workerScope.currentBinding()).toBe(p.previous);
     expect(s.store.hasPendingRuntimeReplacement(s.ref, s.runtime)).toBe(false);
     await p.host(p.workerScope.run(p.previous, () => p.metadata({ type: 'claude_exit', code: 1 })));

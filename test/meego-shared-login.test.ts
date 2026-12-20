@@ -17,7 +17,11 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { bytedcliTurnHome, renderIdentityWrapper, writeSessionIdentity } from '../src/core/cli-identity.js';
+import {
+  publishActiveTurn, bytedcliTurnHome, renderIdentityWrapper,
+  writeSessionIdentity as writeRawSessionIdentity,
+  type CliIdentity, type IdentityStorageModel,
+} from '../src/core/cli-identity.js';
 import { ensureMeegoStore } from '../src/services/bytedcli-home.js';
 import { ensureSessionTempDir } from '../src/core/session-temp.js';
 
@@ -43,6 +47,13 @@ beforeEach(() => {
   realCli = join(dir, 'real-bytedcli.sh');
   writeFileSync(realCli, [
     '#!/bin/sh',
+    // A login can land after the wrapper's empty-store scan but before the real
+    // CLI runs. Tests that simulate that set these variables; the wrapper has
+    // already decided whether to detach from the shared store by then.
+    'if [ -n "$STUB_LATE_SHARED" ] && [ ! -f "$STUB_LATE_ARRIVED" ]; then',
+    '  printf "late-shared-login" > "$STUB_LATE_SHARED"',
+    '  : > "$STUB_LATE_ARRIVED"',
+    'fi',
     'printf "%s\\t%s\\n" "$HOME" "$*" >> "$STUB_LOG"',
     'printf "%s|%s|%s\\n" "$MEEGLE_USER_ACCESS_TOKEN" "$BYTEDCLI_MEEGO_ACCESS_TOKEN" "$BYTEDCLI_MEEGO_COOKIE" >> "$STUB_LOG.env"',
     'store="$HOME/.meegle"',
@@ -99,6 +110,20 @@ const cliCalls = () => existsSync(cliLog())
   ? readFileSync(cliLog(), 'utf8').trim().split('\n').map(line => { const [home, args] = line.split('\t'); return { home, args }; })
   : [];
 const botmuxCalls = () => existsSync(botmuxLog()) ? readFileSync(botmuxLog(), 'utf8').trim().split('\n') : [];
+
+// Single-snapshot wrappers only accept an identity whose turn matches the
+// live-turn marker. Publish that marker before writing the fixture snapshot,
+// defaulting the turn so upstream fixtures written before exact-turn binding
+// stay valid.
+function writeSessionIdentity(
+  targetDir: string, sessionId: string, identity: CliIdentity, model: IdentityStorageModel,
+): string {
+  if (model !== 'single') return writeRawSessionIdentity(targetDir, sessionId, identity, model);
+  const turnId = ('turnId' in identity && identity.turnId) || 't1';
+  const openId = 'openId' in identity ? identity.openId : undefined;
+  publishActiveTurn(targetDir, sessionId, turnId, undefined, openId, turnId);
+  return writeRawSessionIdentity(targetDir, sessionId, { ...identity, turnId } as CliIdentity, model);
+}
 
 /** A session whose current turn acts for `openId` (single storage model). */
 function session(id: string, openId: string | undefined): string {
@@ -479,17 +504,7 @@ describe('a bot the person has not allowed to use their shared login', () => {
     const topic = withoutConsent('sess-consent-arrival', ALICE);
     const shared = join(storeHome(ALICE), '.meegle', 'credentials-bytedcli.enc');
     const arrived = join(dir, 'credential-arrived');
-    const plant = [
-      '#!/bin/sh',
-      'case "$*" in *".meegle"*)',
-      '  if [ ! -f "$STUB_ARRIVED" ]; then printf "late-shared-login" > "$STUB_SHARED"; : > "$STUB_ARRIVED"; fi ;;',
-      'esac',
-    ].join('\n');
-    writeFileSync(join(stubBin, 'mkdir'), `${plant}\nexec /bin/mkdir "$@"\n`);
-    writeFileSync(join(stubBin, 'readlink'), `${plant}\nexec /usr/bin/readlink "$@"\n`);
-    chmodSync(join(stubBin, 'mkdir'), 0o755);
-    chmodSync(join(stubBin, 'readlink'), 0o755);
-    const env = { STUB_ARRIVED: arrived, STUB_SHARED: shared };
+    const env = { STUB_LATE_SHARED: shared, STUB_LATE_ARRIVED: arrived };
 
     const logout = run(topic, 'sess-consent-arrival', ['-j', 'meego', 'logout'], { env });
     expect(logout.code).toBe(0);

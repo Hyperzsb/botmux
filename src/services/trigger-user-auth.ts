@@ -21,7 +21,7 @@
  * bugs are silent — nothing errors, the audit trail just names the wrong
  * person.
  *
- * Both tools support per-person credentials, by different mechanisms: Lark
+ * Both kinds of tool support per-person credentials, by different mechanisms: Lark
  * through an OAuth user token injected as env, ByteCloud through that person's
  * own `bytedcli` login kept in a private HOME (see services/bytedcli-auth.ts).
  * Whether a *particular* lark-cli command accepts `--as bot` is not decided
@@ -31,7 +31,7 @@ import type { SandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { parseBytedcliOperationPolicy, type BytedcliOperationPolicy } from '../core/bytedcli-operation-policy-config.js';
 
 /** Tools whose credentials botmux can inject per person. */
-export const TRIGGER_USER_AUTH_TOOLS = ['lark-cli', 'bytedcli'] as const;
+export const TRIGGER_USER_AUTH_TOOLS = ['lark-cli', 'bytedcli', 'larkdev'] as const;
 export type TriggerUserAuthTool = typeof TRIGGER_USER_AUTH_TOOLS[number];
 
 /** Every tool whose wrapper asks the daemon for the turn's identity: the governed
@@ -63,6 +63,18 @@ export type TriggerUserAuthCredentialSourceConfig =
 
 export const BYTECLOUD_EXECUTION_MODES = ['trigger-user', 'read-machine-write-actor'] as const;
 export type BytecloudExecutionMode = typeof BYTECLOUD_EXECUTION_MODES[number];
+
+/**
+ * Compatibility default for configs written before larkdev support existed.
+ * Omitting `tools` historically meant exactly these two tools; silently adding
+ * a third wrapper during an upgrade would change live bot behavior. larkdev is
+ * therefore explicit opt-in while the complete supported set remains exposed
+ * through {@link TRIGGER_USER_AUTH_TOOLS}.
+ */
+export const TRIGGER_USER_AUTH_DEFAULT_TOOLS: readonly TriggerUserAuthTool[] = [
+  'lark-cli',
+  'bytedcli',
+];
 
 /**
  * Per-bot capability switches. Each is either native (off: the CLI runs with
@@ -212,11 +224,14 @@ function isCapability(value: unknown): value is TriggerUserAuthCapability {
 }
 
 /** The governed tools that carry the given capabilities: Meego and ByteCloud
- *  both go through bytedcli. */
+ *  both go through bytedcli. larkdev is explicit opt-in, so capability-derived
+ *  tool lists never add it. */
 export function toolsForCapabilities(capabilities: readonly TriggerUserAuthCapability[]): TriggerUserAuthTool[] {
   return TRIGGER_USER_AUTH_TOOLS.filter(tool => tool === 'lark-cli'
     ? capabilities.includes('lark-user')
-    : capabilities.includes('bytecloud') || capabilities.includes('meego'));
+    : tool === 'larkdev'
+      ? false
+      : capabilities.includes('bytecloud') || capabilities.includes('meego'));
 }
 
 /**
@@ -258,9 +273,9 @@ export function parseTriggerUserAuthConfig(raw: unknown): TriggerUserAuthConfig 
     capabilities = [...new Set(rec.capabilities as TriggerUserAuthCapability[])];
     tools = toolsForCapabilities(capabilities);
   } else if (rec.tools === undefined) {
-    // Enabling without naming tools means "all of them" — the operator asked
-    // for the boundary, so apply it everywhere rather than nowhere.
-    tools = [...TRIGGER_USER_AUTH_TOOLS];
+    // Compatibility default: larkdev is explicit opt-in (see
+    // TRIGGER_USER_AUTH_DEFAULT_TOOLS).
+    tools = [...TRIGGER_USER_AUTH_DEFAULT_TOOLS];
   } else if (Array.isArray(rec.tools)) {
     const unknownTools = rec.tools.filter(item => !isTool(item));
     if (unknownTools.length) {
@@ -416,21 +431,23 @@ function optionalHttpsUrl(value: unknown, field: string): string | undefined {
 /** The capabilities that run as the message sender. `capabilities`, when
  *  present, overrides `tools` (lark-cli → lark-user, bytedcli → bytecloud + meego). */
 export function capabilitiesOf(
-  config: Pick<TriggerUserAuthConfig, 'enabled' | 'tools' | 'capabilities'> | null | undefined,
+  config: Partial<Pick<TriggerUserAuthConfig, 'enabled' | 'tools' | 'capabilities'>> | null | undefined,
 ): Set<TriggerUserAuthCapability> {
   const caps = new Set<TriggerUserAuthCapability>();
   if (!config?.enabled) return caps;
   if (config.capabilities) {
     config.capabilities.forEach(c => caps.add(c));
   } else {
-    if (config.tools.includes('lark-cli')) caps.add('lark-user');
-    if (config.tools.includes('bytedcli')) { caps.add('bytecloud'); caps.add('meego'); }
+    const tools = config.tools ?? [];
+    if (tools.includes('lark-cli')) caps.add('lark-user');
+    if (tools.includes('bytedcli')) { caps.add('bytecloud'); caps.add('meego'); }
+    if (tools.includes('larkdev')) caps.add('bytecloud');
   }
   return caps;
 }
 
 export function capabilityOn(
-  config: Pick<TriggerUserAuthConfig, 'enabled' | 'tools' | 'capabilities'> | null | undefined,
+  config: Partial<Pick<TriggerUserAuthConfig, 'enabled' | 'tools' | 'capabilities'>> | null | undefined,
   capability: TriggerUserAuthCapability,
 ): boolean {
   return capabilitiesOf(config).has(capability);
@@ -482,12 +499,25 @@ export function credentialSourceOf(
   return (capability ? source[capability] : undefined) ?? source.default ?? 'auto';
 }
 
+/** The governed tools of this policy right now. Parsed configs always carry
+ *  `tools` (derived from `capabilities` when that is set); hand-built configs
+ *  may omit it, in which case `capabilities` is expanded or the historical
+ *  default applies. */
+export function governedTriggerUserAuthTools(
+  config: Partial<Pick<TriggerUserAuthConfig, 'enabled' | 'tools' | 'capabilities'>> | null | undefined,
+): TriggerUserAuthTool[] {
+  if (!config?.enabled) return [];
+  if (Array.isArray(config.tools)) return config.tools;
+  if (Array.isArray(config.capabilities)) return toolsForCapabilities(config.capabilities);
+  return [...TRIGGER_USER_AUTH_DEFAULT_TOOLS];
+}
+
 /** Whether this policy governs `tool` right now. */
 export function triggerUserAuthApplies(
   config: TriggerUserAuthConfig | null | undefined,
   tool: TriggerUserAuthTool,
 ): boolean {
-  return !!config?.enabled && config.tools.includes(tool);
+  return governedTriggerUserAuthTools(config).includes(tool);
 }
 
 /** Whether a `--mention` handoff from this bot can carry the turn's sender to
@@ -498,4 +528,28 @@ export function delegatesOnMention(
 ): boolean {
   return !!config?.enabled && (config.tools.length > 0 || !!config.dispatchOnly)
     && config.delegateOnMention !== false;
+}
+
+/**
+ * Whether THIS bot's `lark-cli` is explicitly bound to the bot application
+ * (plan §3.4: an explicit opt-in).
+ *
+ * The pre-refactor default derived an unset binding from the INVERSE of the
+ * per-turn lark-cli policy, so switching sender authentication off silently
+ * enabled a different authentication mechanism — the architectural mismatch
+ * this refactor removes. The relationship is now gone:
+ *
+ * - `larkToolBinding: true`  → managed app binding (`--as bot` is the bot
+ *   application; `--as user` uses a selected/verified managed user).
+ * - `larkToolBinding: false` → no bot-app binding; a separately requested
+ *   managed user policy is not disabled by this.
+ * - unset                     → NO binding. The tool runs on its native host
+ *   baseline; no app-bound credential wrapper is installed for an otherwise
+ *   native tool, and no operator action is needed to recover that behavior
+ *   (plan §4.3).
+ */
+export function larkToolBindingEnabled(config: {
+  larkToolBinding?: boolean;
+} | undefined): boolean {
+  return config?.larkToolBinding === true;
 }

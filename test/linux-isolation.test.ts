@@ -25,6 +25,9 @@ const canRunBwrap = linux && spawnSync(hostBwrap(), [
 const repoRoot = realpathSync(fileURLToPath(new URL('..', import.meta.url)));
 const bwrapArgs = ['--ro-bind', '/', '/', '--unshare-user', '--unshare-pid',
   '--unshare-net', '--proc', '/proc', '--dev', '/dev', '--'];
+const canRunNestedBwrap = canRunBwrap && spawnSync('bwrap', [
+  ...bwrapArgs, 'bwrap', ...bwrapArgs, '/bin/true',
+], { stdio: 'ignore', timeout: 5_000 }).status === 0;
 
 // The nested cases start a second bwrap INSIDE the first, which needs more than
 // `canRunBwrap` proves. Ubuntu 26.04 (GitHub's `ubuntu-latest` since 2026-11)

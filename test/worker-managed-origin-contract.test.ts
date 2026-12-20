@@ -604,6 +604,7 @@ it('authorizes the real bound auth-request route from the human origin produced 
   expect(h.ds.managedTurnOrigin?.callerOpenId).toBe('ou_human');
   vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 's1' ? h.ds : undefined);
   vi.spyOn(botRegistry, 'getBot').mockReturnValue({ config: { larkAppId: h.ds.larkAppId, larkAppSecret: 'test-secret',
+    larkToolBinding: true,
     triggerUserAuth: { enabled: true, tools: ['lark-cli'] } } } as any);
   vi.spyOn(identities, 'getIdentity').mockReturnValue({ openId: 'ou_human', type: 'user', source: 'sender', updatedAt: 0 });
   vi.spyOn(identities, 'resolveVerifiedUserIdentity').mockResolvedValue(undefined);
@@ -617,9 +618,15 @@ it('authorizes the real bound auth-request route from the human origin produced 
   writeFileSync(path, JSON.stringify({ version: 2, sessionId: 's1', appId: h.ds.larkAppId, brand: 'feishu', defaultAs: 'user',
     ipcPort: ipc.port, accessKey, realBinary: '/usr/bin/true', configDir: h.root, dataDir: config.session.dataDir }), { mode: 0o600 });
   cleanups.push(() => rmSync(path, { force: true }));
+  const origin = h.ds.managedTurnOrigin;
   const response = await fetch(`http://127.0.0.1:${ipc.port}/api/sessions/s1/auth-request`, {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': accessKey },
-    body: JSON.stringify({ scopes: ['im:chat:read'] }),
+    body: JSON.stringify({
+      scopes: ['im:chat:read'],
+      originCapability: origin.capability,
+      originTurnId: origin.turnId,
+      originDispatchAttempt: origin.dispatchAttempt,
+    }),
   });
   expect(response.status).toBe(200);
   const body = await response.json() as Record<string, unknown>;

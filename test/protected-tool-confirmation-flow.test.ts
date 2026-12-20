@@ -15,7 +15,7 @@ function fixture() {
     session: { sessionId: 'session-component', status: 'active', scope: 'thread', rootMessageId: 'om_root' },
     worker: { pid: 1234, killed: false, exitCode: null, connected: true },
     reportedIdentityModel: { model: 'single', sandboxEngaged: true, loopbackShared: true, workerPid: 1234, workerGeneration: 1, reportedAt: 100 },
-    initConfig: { protectedResults: true, sandboxWithholdBotSecret: true, sandbox: 'oncall',
+    initConfig: { protectedResults: true, sandboxWithholdBotSecret: true, sandbox: 'oncall', larkToolBinding: true,
       backendType: 'pty', chatId: 'oc_component', sessionId: 'session-component', larkAppId: 'cli_component' },
     managedTurnOrigin: { turnId: 'om_component', capability: 'component', callerOpenId: 'ou_actor',
       trustedCaller: { senderType: 'user', requestLarkAppId: 'cli_component', requestUserOpenId: 'ou_actor', requestUserUnionId: 'on_actor' } },

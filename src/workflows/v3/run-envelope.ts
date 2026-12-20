@@ -131,7 +131,7 @@ const nodeProjectDirSchema = nodeWorkingDirSchema;
 
 /** Tools the initiator could run as themselves on the main bot (mirrors
  *  `TRIGGER_USER_AUTH_TOOLS`; kept literal so this module stays host-neutral). */
-export const V3_HANDOFF_IDENTITY_TOOLS = ['lark-cli', 'bytedcli'] as const;
+export const V3_HANDOFF_IDENTITY_TOOLS = ['lark-cli', 'bytedcli', 'larkdev'] as const;
 export type V3HandoffIdentityTool = typeof V3_HANDOFF_IDENTITY_TOOLS[number];
 
 /**

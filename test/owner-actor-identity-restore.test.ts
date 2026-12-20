@@ -15,15 +15,48 @@ vi.mock('../src/utils/user-token.js', () => ({
   // missing an imported export at link time.
   resolveUserTokenWithScopes: vi.fn(async () => null),
   resolveUserToken: vi.fn(async () => null),
+  resolveOwnerUserToken: vi.fn(async () => null),
   lookupAuthorizedUserName: vi.fn(() => undefined),
   isUsableOpenId: (openId: unknown) => typeof openId === 'string' && /^[A-Za-z0-9_-]{1,120}$/.test(openId),
   userTokenAuthState: vi.fn(() => ({ state: 'unknown' })),
+  checkUserTokenScopes: vi.fn(async () => ({ ok: false, missing: [] })),
+  generateAuthUrl: vi.fn(() => ({
+    authUrl: 'https://local.example.test/auth',
+    state: 'stub-state',
+    expiresAt: Date.now() + 5 * 60_000,
+  })),
+  listAuthorizedUsers: vi.fn(() => []),
+  requestUserAuthorization: vi.fn(async () => ({})),
+  requestAuthorizationCode: vi.fn(async () => null),
+  reissueAuthorizationCodeWithLoopback: vi.fn(() => null),
+  trackAuthorizationCodeRequest: vi.fn(),
+  resolveOAuthRedirectUri: vi.fn(() => undefined),
+  getTokenStatus: vi.fn(() => 'not authorized'),
+  clearUserToken: vi.fn(() => false),
+  revokeLegacyUserTokenForKnownOwner: vi.fn(() => false),
+  handleCallbackUrl: vi.fn(async () => ({ handled: false })),
+  handleCallbackUrlDetailed: vi.fn(async () => ({ handled: false })),
+  isCallbackUrl: vi.fn(() => false),
+  callbackOrigin: vi.fn(() => 'unknown'),
+  getFeedGroupAuthStatus: vi.fn(() => ({})),
+  tryHandleCallbackUrl: vi.fn(async () => ({ handled: false })),
+  HostedDeviceFlowUnsupportedError: class HostedDeviceFlowUnsupportedError extends Error {},
+  DOC_COMMENT_OAUTH_SCOPES: [],
+  FEED_GROUP_OAUTH_SCOPES: [],
 }));
 vi.mock('../src/services/bytedcli-auth.js', () => ({
   renewBytedcliJwts: vi.fn(async () => null),
   mintBytedcliJwts: vi.fn(async () => null),
+  mintByteCloudUserJwts: vi.fn(async () => null),
+  mintLarkdevByteCloudJwts: vi.fn(async () => null),
   beginBytedcliLogin: vi.fn(async () => null),
+  startBytedcliLogin: vi.fn(async () => null),
+  completeBytedcliLogin: vi.fn(async () => null),
+  pendingBytedcliChallenge: vi.fn(() => null),
   describeBytedcliAuth: vi.fn(async () => ({ state: 'unknown' })),
+  hasBytedcliHome: vi.fn(async () => false),
+  clearBytedcliAuth: vi.fn(),
+  logoutBytedcli: vi.fn(async () => true),
   parseEnvelope: vi.fn(() => null),
   runBytedcliInHome: vi.fn(async () => ({ ok: false, stdout: '', stderr: 'not mocked' })),
   bytedcliHomeFor: (openId: string) => join(tmpdir(), 'mock-bytedcli-home', openId),
@@ -34,20 +67,36 @@ vi.mock('../src/services/bytedcli-auth.js', () => ({
 const resolveLarkCliHomeForTurn = vi.fn(async (_openId: string): Promise<string | null> => null);
 vi.mock('../src/services/lark-cli-auth.js', () => ({
   resolveLarkCliHomeForTurn: (openId: string) => resolveLarkCliHomeForTurn(openId),
+  materializeLarkCliHomeForSession: vi.fn(async () => null),
   pendingLarkCliChallenge: vi.fn(() => null),
   beginLarkCliLogin: vi.fn(async () => null),
+  completeLarkCliLogin: vi.fn(async () => null),
   describeLarkCliAuth: vi.fn(() => ({ state: 'unknown' })),
+  hasLarkCliHome: vi.fn(() => false),
+  larkCliHomeFor: (openId: string) => join(tmpdir(), 'mock-lark-cli-home', openId),
+  larkCliHomeForTurn: vi.fn(() => null),
+  larkCliLoginScopes: vi.fn(() => []),
+  clearLarkCliAuth: vi.fn(),
+  listLarkCliAuthOpenIds: vi.fn(() => []),
+  logoutLarkCli: vi.fn(async () => true),
 }));
 
-const { publishTurnCliIdentity, trackTurnIdentityPublication } = await import('../src/core/turn-cli-identity.js');
+const { publishTurnCliIdentity, trackTurnIdentityPublication, withDecisionBaseline } = await import('../src/core/turn-cli-identity.js');
 const { recallProvenIdentityContent, sessionIdentityPath } = await import('../src/core/cli-identity.js');
 const { activeIdentityTurns, releaseActiveIdentityTurn } = await import('../src/core/active-identity-turns.js');
-const { parseTriggerUserAuthConfig } = await import('../src/services/trigger-user-auth.js');
+const { parseTriggerUserAuthConfig, TRIGGER_USER_AUTH_TOOLS } = await import('../src/services/trigger-user-auth.js');
 const { isHumanInboundTurnId, pickTurnReplyTarget } = await import('../src/core/reply-target.js');
 const { allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId, isUnattendedIdentityTurnId } = await import('../src/core/workflow-event-turn.js');
 const { parseScheduledTurnId } = await import('../src/core/scheduled-turn-provenance.js');
 const { resolveConfiguredBotOwnerActor, botActorOwnerAuditLine, sameVerifiedBotActorOwner, hasConfiguredBotOwnerAttestation } = await import('../src/core/bot-actor-owner-actor.js');
 const { getLarkToolDelegation } = await import('../src/core/lark-tool-delegation.js');
+const { selectToolCredential } = await import('../src/core/tool-identity-policy.js');
+const { isLarkToolBound } = await import('../src/core/lark-tool-binding.js');
+const { normalizeToolIdentityPolicy, toolIdentityPublicationEnabled, assertToolIdentitySession } = await import('../src/services/tool-identity-config.js');
+const { toolIdentityDecisionFromReplyTarget } = await import('../src/core/tool-identity-decision.js');
+const { assertAutomationUserAllowed } = await import('../src/services/automation-identity.js');
+const { noteSenderUnionId } = await import('../src/core/platform-credential-source.js');
+const { configuredCliExecutionMode } = await import('../src/core/cli-execution-mode.js');
 
 const OWNER = 'ou_old_owner';
 const OWNER_TURN = 'trg_owner_adversarial';
@@ -77,6 +126,7 @@ const daemonFunctions = extracted('src/daemon.ts', [
   'identityModelForPublication',
   'refreshTurnCliIdentity',
   'restoreTurnCliIdentity',
+  'assertTurnIdentitySession',
 ]);
 const livenessFunction = extracted('src/core/worker-pool.ts', ['identityDecisionTurnIsLive']);
 
@@ -141,6 +191,7 @@ function world(opts: {
       } : {}),
     },
     worker: { killed: false },
+    initConfig: { triggerUserAuth: botConfig.triggerUserAuth, identityTools: ['lark-cli'] },
     session: {
       sessionId: SESSION,
       status: 'active',
@@ -193,6 +244,18 @@ function world(opts: {
     getLarkToolDelegation,
     // These direct-mode slices carry no hosted event source.
     bindHostedTurnSource: () => {},
+    // Tool-identity policy wiring merged from the internal branch.
+    toolIdentityPublicationEnabled,
+    configuredCliExecutionMode,
+    toolIdentityDecisionFromReplyTarget,
+    normalizeToolIdentityPolicy,
+    withDecisionBaseline,
+    selectToolCredential,
+    isLarkToolBound,
+    assertToolIdentitySession,
+    assertAutomationUserAllowed,
+    noteSenderUnionId,
+    TRIGGER_USER_AUTH_TOOLS,
   };
   const { restoreTurnCliIdentity, prepareTurnCliIdentity } = new Function('deps',
     `with (deps) { ${livenessFunction}; ${daemonFunctions}; return { restoreTurnCliIdentity, prepareTurnCliIdentity }; }`)(deps);

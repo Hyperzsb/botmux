@@ -80,7 +80,7 @@ describe('BOTMUX_AS on the identity routes', () => {
       },
     };
     vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 'speaker-session' ? session : undefined);
-    vi.spyOn(bots, 'getBot').mockReturnValue({ config: { larkAppId: 'cli_turn', larkAppSecret: 's', brand: 'feishu',
+    vi.spyOn(bots, 'getBot').mockReturnValue({ config: { larkAppId: 'cli_turn', larkAppSecret: 's', brand: 'feishu', larkToolBinding: true,
       triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: ['bytecloud'], credentialSource: 'local', allowSpeakerSwitch: true }) } } as any);
     writeSessionIdentity(dir, 'speaker-session', { tool: 'bytedcli', cloudJwt: 'jwt-first', turnId: 'om_first', openId: 'ou_first' }, 'proven');
     writeSessionIdentity(dir, 'speaker-session', { tool: 'bytedcli', cloudJwt: 'jwt-second', turnId: SECOND_TURN, openId: 'ou_second' }, 'proven');
@@ -115,7 +115,7 @@ describe('BOTMUX_AS on the identity routes', () => {
   });
   it('without a per-person policy the turn keeps its own principal and BOTMUX_AS is refused', async () => {
     for (const triggerUserAuth of [undefined, parseTriggerUserAuthConfig({ enabled: false, capabilities: ['bytecloud'] })]) {
-      vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_turn', larkAppSecret: 's', brand: 'feishu', triggerUserAuth } } as any);
+      vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_turn', larkAppSecret: 's', brand: 'feishu', larkToolBinding: true, triggerUserAuth } } as any);
       expect(JSON.stringify(await (await fetchIdentity()).json())).toContain('jwt-first');
       const named = await fetchIdentity('ou_second');
       expect(named.status).toBe(403);
@@ -135,7 +135,7 @@ describe('BOTMUX_AS on the identity routes', () => {
     expect(await response.json()).toMatchObject({ error: 'identity_material_unavailable' });
   });
   it('refuses BOTMUX_AS on every route while the speaker switch is off, and still resolves the principal', async () => {
-    vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_turn', larkAppSecret: 's', brand: 'feishu',
+    vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_turn', larkAppSecret: 's', brand: 'feishu', larkToolBinding: true,
       triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: ['bytecloud'], credentialSource: 'local' }) } } as any);
     expect(JSON.stringify(await (await fetchIdentity()).json())).toContain('jwt-first');
     const named = await fetchIdentity('ou_second');
@@ -149,7 +149,7 @@ describe('BOTMUX_AS on the identity routes', () => {
     expect(await authRequest.json()).toMatchObject({ error: 'as_unavailable' });
   });
   it('refuses a speaker when the capability is off for the bot', async () => {
-    vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_turn', larkAppSecret: 's', brand: 'feishu',
+    vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_turn', larkAppSecret: 's', brand: 'feishu', larkToolBinding: true,
       triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: ['lark-user'], credentialSource: 'local', allowSpeakerSwitch: true }) } } as any);
     const response = await fetchIdentity('ou_first');
     expect(response.status).toBe(403);
@@ -182,7 +182,7 @@ describe('BOTMUX_AS on the identity routes', () => {
       }
     };
     beforeEach(() => {
-      vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_turn', larkAppSecret: 's', brand: 'feishu',
+      vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_turn', larkAppSecret: 's', brand: 'feishu', larkToolBinding: true,
         triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: ['bytecloud', 'lark-user'], credentialSource: 'local', allowSpeakerSwitch: true }) } } as any);
     });
     it('refuses BOTMUX_AS on every route once someone interjects in a scheduled turn', async () => {

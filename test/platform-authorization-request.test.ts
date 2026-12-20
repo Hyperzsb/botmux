@@ -614,6 +614,53 @@ describe('askPlatformToAuthorize', () => {
       expect(requests).toHaveLength(0);
     });
   });
+
+  describe('fixed toolIdentity assignment', () => {
+    const fixedConfig = (credentialSource: 'auto' | 'platform' | 'local', tools = ['lark-cli', 'bytedcli']) => ({
+      larkAppId: 'cli_bot',
+      triggerUserAuth: { enabled: false, tools: [] },
+      toolIdentity: {
+        user: { larkAppId: 'cli_bot', openId: 'ou_fixed', unionId: 'on_fixed' },
+        tools,
+        credentialSource,
+      },
+    }) as any;
+
+    it('requests the fixed tools for its exact user only, in canonical order', async () => {
+      const { requests, deps } = setup();
+      const config = fixedConfig('platform');
+      expect(await askPlatformToAuthorize({ botConfig: config, openId: 'ou_fixed' }, deps))
+        .toEqual({ kind: 'sent', deduped: false });
+      expect(requests).toEqual([{ unionId: 'on_alice', appId: 'cli_bot', tools: ['lark-cli', 'bytedcli'] }]);
+      expect(await askPlatformToAuthorize({ botConfig: config, openId: 'ou_other' }, deps))
+        .toEqual({ kind: 'unavailable' });
+      expect(requests).toHaveLength(1);
+    });
+
+    it('ignores a fixed assignment whose app or source does not apply', async () => {
+      const { requests, deps } = setup();
+      expect(await askPlatformToAuthorize({ botConfig: fixedConfig('local'), openId: 'ou_fixed' }, deps))
+        .toEqual({ kind: 'unavailable' });
+      expect(await askPlatformToAuthorize({
+        botConfig: { ...fixedConfig('platform'), larkAppId: 'cli_other' }, openId: 'ou_fixed',
+      }, deps)).toEqual({ kind: 'unavailable' });
+      expect(requests).toHaveLength(0);
+    });
+
+    it('keeps per-turn policy authoritative for tools it governs', async () => {
+      const { requests, deps } = setup();
+      const config = {
+        ...fixedConfig('platform'),
+        triggerUserAuth: {
+          enabled: true, tools: ['bytedcli'], capabilities: ['bytecloud'],
+          credentialSource: { bytecloud: 'local' },
+        },
+      };
+      expect(await askPlatformToAuthorize({ botConfig: config, openId: 'ou_fixed' }, deps))
+        .toEqual({ kind: 'sent', deduped: false });
+      expect(requests).toEqual([{ unionId: 'on_alice', appId: 'cli_bot', tools: ['lark-cli'] }]);
+    });
+  });
 });
 
 it('publishes exact-scope ready evidence only from a current platform ready response',async()=>{

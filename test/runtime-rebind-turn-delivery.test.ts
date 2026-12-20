@@ -115,7 +115,8 @@ async function startWorker({ opening = true, cliPid = process.ppid, restart = fa
     } },
   };
   for (const name of ['sessionEventMetadata', 'workerIpcPayload', 'cliInputBacklogKey', 'cliInputBacklog', 'publishCliInputBacklog',
-    'send', 'observeContractNativeSession', 'publishRuntimeContract', 'runtimeIdentityForContract', 'markTurnExecutionStart']) {
+    'send', 'observeContractNativeSession', 'publishRuntimeContract', 'runtimeIdentityForContract', 'markTurnExecutionStart',
+    'settleObservedRuntimeBindingAssignment', 'settleObservedRuntimeBindingProbe', 'retryObservedRuntimeBindingAfterRefusal']) {
     ws[name] = loadWorkerFunction(name, ws);
   }
   // The worker's process.on('message') entry: the command fence, then the
@@ -146,8 +147,21 @@ async function startWorker({ opening = true, cliPid = process.ppid, restart = fa
           for (const state of message.admissionStates ?? []) scope.noteAdmission(state);
           for (const execution of message.executions ?? []) scope.rememberExecution(execution);
           for (const observed of message.observedExecutions ?? []) scope.rememberObservedExecution(message.bindingId, observed.runtime, observed.execution);
+          ws.settleObservedRuntimeBindingAssignment(message.bindingId, message.mayExecute);
           // The worker stops reading its transcript once the daemon retires its runtime.
           if (!message.mayExecute) ws.closeRequested = true;
+          break;
+        }
+        case 'runtime_binding_probe_result': {
+          ws.settleObservedRuntimeBindingProbe(message.probeId, message.mayStart);
+          break;
+        }
+        case 'runtime_binding_refused': {
+          if (!ws.retryObservedRuntimeBindingAfterRefusal(message.bindingId)) scope.refuseBinding(message.bindingId);
+          break;
+        }
+        case 'runtime_binding_aborted_ack': {
+          scope.confirmAbortedStart(message.bindingId);
           break;
         }
       }

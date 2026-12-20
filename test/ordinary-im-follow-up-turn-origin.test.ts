@@ -47,7 +47,7 @@ beforeEach(() => {
   workerPool.__testOnly_setSuspendBackingVerifier(() => true);
   vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => undefined);
   vi.spyOn(bots, 'getBot').mockReturnValue({
-    config: { larkAppId: APP, larkAppSecret: 'secret', cliId: 'claude-code' },
+    config: { larkAppId: APP, larkAppSecret: 'secret', cliId: 'claude-code', larkToolBinding: true },
     resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'FollowUpBot',
   } as any);
   sessionReply = vi.fn(async () => 'om_reply');

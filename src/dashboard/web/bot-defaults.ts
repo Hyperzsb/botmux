@@ -140,7 +140,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     id: 'oncall-auto-start', tab: 'oncall', titleKey: 'botDefaults.oncallV2AutoStartSection',
     aliasKeys: ['botDefaults.sectionAutoStart'],
     fieldKeys: [
-      'botDefaults.autoStartJoin', 'botDefaults.autoStartJoinPrompt',
+      'botDefaults.autoStartJoin', 'botDefaults.autoStartIdentity', 'botDefaults.autoStartJoinPrompt',
       'botDefaults.autoStartJoinSeed', 'botDefaults.autoStartTopic', 'botDefaults.autoInviteOwnerOnGroupAdd',
       'botDefaults.groupJoinCommand', 'botDefaults.groupJoinCommandField', 'botDefaults.autoStartExcludedChats',
       'botDefaults.autoStartJoinPromptSave', 'botDefaults.autoStartJoinSeedSave',
@@ -288,6 +288,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
   ] },
   { id: 'lark-tool-binding', tab: 'security', titleKey: 'botDefaults.sectionLarkToolBinding', fieldKeys: ['botDefaults.larkToolBindingToggle', 'botDefaults.larkUserOwnerFallbackToggle'] },
   { id: 'approval-compat', tab: 'security', titleKey: 'botDefaults.sectionApprovalCompat', fieldKeys: ['botDefaults.autoAvoidApprovalToggle'] },
+  { id: 'tool-identity', tab: 'security', titleKey: 'botDefaults.sectionToolIdentity' },
   {
     id: 'grant',
     tab: 'security',
@@ -716,7 +717,9 @@ export type BotDefaultsRow = {
    *  through the daemon's merge on PUT, so the page neither shows nor sends them. */
   triggerUserAuth?: {
     enabled: boolean;
-    tools?: Array<'lark-cli' | 'bytedcli'>;
+    tools?: Array<'lark-cli' | 'bytedcli' | 'larkdev'>;
+    /** Legacy field kept only for compatibility; ignored by the daemon. */
+    fallback?: 'bot-identity' | 'none';
     /** Per-capability switches. The daemon fills it for stored tools-only configs. */
     capabilities?: Array<'lark-user' | 'bytecloud' | 'meego'>;
     /** The capabilities were derived from a legacy `tools` list, not chosen explicitly. */
@@ -738,7 +741,7 @@ export type BotDefaultsRow = {
     gitCommitIdentity?: boolean;
     gitTokenExchangeUrl?: string;
   } | null;
-  /** lark-cli 应用绑定开关（默认开启）。默认开启以当前 Bot 应用凭证调用并支持 --profile 透传；设为 false 显式关闭。 */
+  /** lark-cli 应用绑定开关（显式 opt-in）。只有 true 才使用当前 Bot 应用凭证；未配置或 false 沿用宿主机原生环境。 */
   larkToolBinding?: boolean;
   /** Default off; remains saved while its mixed-mode eligibility is dormant. */
   larkBotDocumentDelivery?: boolean;
@@ -746,6 +749,9 @@ export type BotDefaultsRow = {
   larkUserOwnerFallback?: boolean;
   /** 飞书开放平台预判卡审批时草稿态自动二分跳过需审权限（默认开启；设为 false 关闭）。 */
   autoAvoidApproval?: boolean;
+  /** 固定执行用户（plan §4.1）：某工具按人鉴权关闭时的普通会话执行身份 + 自动轮次低优先级默认。 */
+  toolIdentity?: { user: { larkAppId: string; openId: string; unionId: string; name?: string }; tools: string[]; credentialSource?: string; updatedAt?: string } | null;
+  toolIdentityInvalid?: string | null;
   /** Opt-in policy, configured for future sessions; absence retains legacy behavior. */
   sandboxNetworkPolicy?: import('../../core/sandbox-network-policy.js').SandboxNetworkPolicy | null;
   sandboxNetworkPolicyPlatform?: string | null;
@@ -943,6 +949,11 @@ export type BotDefaultsRow = {
   autoStartOnGroupJoin?: boolean;
   autoStartOnGroupJoinPrompt?: string;
   autoStartOnGroupJoinSeed?: string;
+  /** Bot-level automatic-turn Run as default; null = no default. */
+  automationIdentity?: import('../../services/automation-identity-config.js').AutomationIdentityConfig | null;
+  /** Reason a persisted automationIdentity was rejected at load; null = valid/unset. */
+  automationIdentityInvalid?: string | null;
+  automationIdentityTools?: import('../../services/trigger-user-auth.js').TriggerUserAuthTool[];
   /** 内置默认 seed 文案（按 bot locale），供留空时 placeholder 展示。 */
   autoStartOnGroupJoinSeedDefault?: string;
   groupJoinCommandEnabled?: boolean;

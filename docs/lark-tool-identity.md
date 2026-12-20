@@ -1,9 +1,9 @@
 # 新会话的飞书工具身份
 
-Botmux 支持将会话内的 `lark-cli` 绑定到当前 bot 配置中的 App ID 和品牌。该功能为**可配置项且默认开启**。可以通过 Dashboard（Bot Defaults → 隔离与权限 → lark-cli 应用绑定）或斜杠命令 `/config set larkToolBinding off` 关闭（需新建会话或 `/restart` 生效）。
+Botmux 支持将会话内的 `lark-cli` 绑定到当前 bot 配置中的 App ID 和品牌。该功能为**显式 opt-in**：只有 `larkToolBinding: true` 才安装托管应用绑定；未配置与显式 `false` 都表示不绑定，`lark-cli` 沿用宿主机原生登录态（旧的「未配置时按 `triggerUserAuth` 反向决定绑定」关系已移除）。可以通过 Dashboard（Bot Defaults → 隔离与权限）或斜杠命令 `/config set larkToolBinding on|off` 切换（需新建会话或 `/restart` 生效）。
 
-- **开启/未配置（默认）**：会话内 `lark-cli` 默认以当前 Bot 的应用凭证以 bot 身份调用，支持 `--as user` 使用当前用户对同一应用的授权；若显式指定 `--profile <profile>`，自动透传按宿主机原生环境及对应 profile 执行，不拦截切换。
-- **显式关闭（`larkToolBinding: false`）**：不安装托管绑定包装器，完全回落为宿主机原生环境；若同时开启了 `triggerUserAuth`，则遵循按触发人鉴权规则。
+- **显式开启（`larkToolBinding: true`）**：会话内 `lark-cli` 固定使用本轮冻结的应用与执行主体，默认以当前 Bot 身份调用，支持 `--as user` 使用当前用户授权。`--profile` 只接受与绑定 App ID 相同的兼容写法（参数会被消费），任何其他 profile 都会拒绝，不能回落到宿主机凭据。
+- **未配置或显式关闭**：不安装托管绑定包装器，`lark-cli` 完全回落为宿主机原生环境；若同时开启了 `triggerUserAuth`，则遵循按触发人鉴权规则。普通 Bot 无需任何额外配置即可恢复这种原生行为（plan §4.3）。
 
 该绑定依赖支持 `LARKSUITE_CLI_TENANT_ACCESS_TOKEN` 的较新 lark-cli；请使用
 `npm i -g @larksuite/cli@latest` 保持更新。旧版只识别 App Secret，无法使用
@@ -52,10 +52,14 @@ Botmux 提供的短期 bot token。
 
 | `larkToolBinding` | `triggerUserAuth` | `lark-cli` 行为 |
 |---|---|---|
-| 开启（默认） | 关闭，或开启且含 `lark-user` | 默认使用当前 Bot 身份；`--as user` 使用当轮触发人授权；`--profile <other>` 透传宿主对应 profile |
-| 开启（默认） | 显式写了 `capabilities` 且不含 `lark-user`（只写 `tools` 的旧配置不算，行为与上游一致） | 默认使用当前 Bot 身份；`--as user` 使用这台机器自己的 lark-cli 用户登录，不发触发者授权请求；Linux 通过下述宿主凭据通道调用，其他平台保持原生透传。每次调用在 stderr 提示所用机器账号（`botmux auth request` 对 lark-cli 返回 `lark_user_auth_disabled`） |
-| 关闭 | 关闭（默认） | 沿用宿主机默认凭证及用户 profile 切换 |
-| 关闭 | 开启（含 `lark-cli`） | 遵循按触发人鉴权（以当轮触发人身份运行，未授权直接拒绝并提示授权，不降级为机器账号） |
+| 显式开启 | 关闭，或开启且含 `lark-user` | 默认使用当前 Bot 身份；`--as user` 使用当轮触发人授权；拒绝切换到其他 `--profile` |
+| 显式开启 | 显式写了 `capabilities` 且不含 `lark-user`（只写 `tools` 的旧配置不算，行为与上游一致） | 默认使用当前 Bot 身份；`--as user` 使用这台机器自己的 lark-cli 用户登录，不发触发者授权请求；Linux 通过下述宿主凭据通道调用，其他平台保持原生透传。每次调用在 stderr 提示所用机器账号（`botmux auth request` 对 lark-cli 返回 `lark_user_auth_disabled`） |
+| 未配置 / 显式关闭 | 关闭（默认） | 沿用宿主机默认凭证及用户 profile 切换 |
+| 未配置 / 显式关闭 | 开启（含 `lark-cli`） | 保持业务分支的个人应用 HOME / 平台按人凭据，遵循按触发人鉴权（以当轮触发人身份运行，未授权直接拒绝并提示授权，不降级为机器账号）；不切换到 Bot 身份 |
+
+两个开关相互独立：`larkToolBinding` 不再从 `triggerUserAuth` 反向推导，开启按人授权也不会隐式关闭应用绑定，反之亦然。
+
+自动任务（入群自动开工、未单独选择执行用户的定时任务与 Webhook）可以配置 Bot 级 `automationIdentity` 执行身份；该身份不要求 `triggerUserAuth.enabled`，由托管应用绑定执行 `--as user`。任务/连接器自己的 Run as 优先。详见 `docs/automation-execution-identity.md`。
 
 关闭所有个人能力并显式关闭应用绑定时，调度和已授权委派任务可以使用原生 CLI，继续核验控制人、群成员、任务状态及授予范围。`execution current --json --cli` 可核验实际启动模式；原生程序沿用其宿主登录和默认 profile，不代表按提问人隔离，也不改变文件沙箱约束。
 
@@ -109,12 +113,12 @@ daemon 只向当前会话的已核验执行回合提供访问令牌与应用 ID�
 - **旧平台（发送人与机器所有者不同队时返回 `platform_not_teammate`）**：新 daemon 在请求里声明 `machineConsent`，新平台据此返回 `consent_missing` 并发卡片；旧平台仍返回 `not_teammate`，该回答是终态：命令被拒绝，agent 得到的说明是平台不在这台机器上为此人签发，botmux 不发起任何本机授权，也不再发起 `botmux auth request`。`platform_forbidden`（平台拒绝了本机的请求）同样是终态。
 - **旧流程（仅在平台没有 `credential-request` 端点时保留）**：botmux 私下发送平台凭据页（飞书用户身份和 ByteCloud 共用一页）；只有实际 Meego 调用或显式 Meego 登录才申请并发送 Meego 登录链接，其他授权流程不附带 Meego 链接：先私聊，私聊发不出去时在当前群里发一张仅本人可见的卡片；agent 只收到不含链接的状态，同一链接 3 分钟内不重复发。
 - 平台地址来自 `~/.botmux/platform.json`（`botmux bind` 写入），源码不含任何部署专属域名。
-- **codebase-cli 随 bytedcli**：Codebase CLI 读的是 bytedcli 派生的 Codebase JWT（`CODEBASE_CLI_USER_JWT`），所以它不单独授权：bytedcli 的身份一发布，`codebase` 的身份文件与 wrapper 就一起生成；bytedcli 被拒或拿不到 Codebase JWT 时，`codebase` 同样被拒，不会退回机器自己的 Codebase 登录。平台凭据页上它显示为随 bytedcli 的状态。
+- **codebase-cli 随 bytedcli**：Codebase CLI 读的是 bytedcli 派生的 Codebase JWT（`CODEBASE_CLI_USER_JWT`），所以它不单独授权：bytedcli 的身份一发布，`codebase` 的身份与 wrapper 就一起生成；bytedcli 被拒或拿不到 Codebase JWT 时，`codebase` 同样被拒，不会退回机器自己的 Codebase 登录。仅 Codebase JWT 暂时缺失时不影响已取得的 ByteCloud 身份，`codebase` 每次受管调用会按同一 turn/主体/来源限频重取，恢复后只更新这一本轮主体。平台凭据页上它显示为随 bytedcli 的状态。
 - **能力开关（`triggerUserAuth.capabilities`）**：`lark-user`、`bytecloud`、`meego` 三项各自开关。`bytecloud` 覆盖 bytedcli、codebase、git push 与 bitscli / bits-cli（后两者读取同一份 ByteCloud 授权派生的 JWT，在按人 scratch HOME 下执行，不会读到机器上的登录文件）；`meego` 只覆盖 `bytedcli meego`，独立的 `meegle` 命令不受管。没开的能力保持原生：命令直接使用这台机器自己的登录态，botmux 不注入身份、不改 HOME。只开 `meego`（不开 `bytecloud`）时，`bytedcli meego` 使用本人的 Meego 登录，其余 bytedcli 子命令原生执行。未写 `capabilities` 时由 `tools` 推导（`lark-cli`→`lark-user`，`bytedcli`→`bytecloud`+`meego`）。绑定会话里 `--as user` 的归属见上表：`triggerUserAuth` 开启且不含 `lark-user` 时它原生执行。
 - **Meego 登录按人共用、按机器人同意**：飞书 open_id 按应用区分，同一个人在每个机器人下的 open_id 都不同。botmux 从飞书签名事件、卡片回调和本应用通讯录查询中记下 open_id 对应的 union_id（`~/.botmux/data/person-directory/`，记录后不改归属）；知道 union_id 后，这个人的 Meego 登录存放在按 union_id 划分的目录里，本机所有机器人找到的是同一份登录。此前按 open_id 存放的登录会在首次使用时迁过去：只迁该 open_id 当前撤权代次下的登录，放进这个人当前的代次；同一个人在两个机器人下各有一份时，同一 tenant/profile 保留较新的一份，不同 tenant/profile 分别合并、互不误删；早于这个人上次 `/logout all` 的登录直接删除。机器人使用这份登录前需要本人同意，按“union_id + 机器人”记录（`~/.botmux/data/shared-login-consent/`）。迁移前已经通过某个机器人登录过的，视为已同意该机器人；本人在某个机器人实际私下送达的登录链接里完成登录、向它发送 `/login meego` 或在它私发的确认卡片上点“允许”，都算同意该机器人；链接投递失败或仅去重等待不会登记同意，完成链接时还会复核该机器人与全机的撤销代次。没同意的机器人执行需要登录的 Meego 命令，或读取/修改已有共享 store 的 `status`/`logout`/`config` 时，包装脚本先问 botmux：有人值守时私发确认卡片给本人（卡片只能由收到它的本人操作，24 小时后失效），无人值守时私下通知本人；命令未执行，同意后重试或下次触发即可。本人点“不允许”后，该机器人不再询问，直到本人向它发送 `/login meego`。在一个机器人上创建定时任务时，如果本人已经通过其他机器人登录过 Meego、还没同意过这个机器人，创建时就私发一次确认卡片；不会因此发起 Meego 登录。`/logout` 只撤销发送者对当前机器人的同意和该机器人上的其他凭据，其他机器人照常使用这份 Meego 登录；点“不允许”同样会撤销既有同意，并让已发布身份重新经过同意 IPC。`/logout all` 撤销本机所有机器人的授权并删除这份 Meego 登录；union 代次同时作为持久 tombstone，升级前尚未入目录的旧 open_id 在后续首次识别时会先失效 logout 前的遗留凭据，兄弟 daemon 的已发布身份则在每次取用前复核 open_id 代次。若当前人的 union 暂时无法解析，命令只撤销当前机器人并明确返回“不是已确认的全机撤销”，不会伪报全部成功。Dashboard 管理员撤销成员时同样只影响当前机器人。尚未记下 union_id 的人，登录仍按 open_id 存放、只属于对应机器人，不需要单独同意。
 - **无人值守的运行（定时任务、`execution background`、外部触发 `trg_`、工作流事件 `workflow-event:`）**：运行时不发起任何授权。创建定时任务时，任务执行人会私下收到一条授权入口，列出尚未授权的已开启飞书用户身份和 ByteCloud 能力，Meego 不参与创建任务时的预授权（共用 Meego 登录的同意确认见上一条；只读检查，不向平台申请授权。任务执行人就是创建任务那一轮的发起人时，读取该轮已发布的身份：已授权则不提示，明确未授权则请平台发授权卡片（平台来源）或附设备码链接，平台故障或尚未发布则不提示；其他情况只检查本机登录，平台来源的凭据无法只读判断，不在此列）。运行时只取任务执行人已有的凭据；受管命令因凭据缺失被拒绝时以 77 退出，命令未执行，不发链接给 agent、不往群里发任何内容，同时由包装脚本向 botmux 发一次非交互请求（`botmux auth request --provider <bytedcli|lark-cli|meego> --unattended`），botmux 私聊本人一条通知，列出缺失的飞书用户身份和 ByteCloud 授权入口；Meego 仅在实际 Meego 命令被拒绝时加入通知，创建任务、其他能力的拒绝或授权请求都不会启动或附带 Meego 登录。非平台能力使用设备码链接，Meego 使用独立的登录链接；平台来源的能力（绑定且来源不是 `local`）改为请平台给本人发授权卡片，botmux 不检查本机登录；同一任务同一人同一能力的同一链接只发一次（平台卡片以 `platform` 为标记，只请求一次），送达成功后才记录，设备码过期后下一次拒绝会发新链接，凭据恢复后重置；没有触及受管工具的运行不发任何通知。重新授权后任务会再次运行。私聊发不出去时（执行人不在 bot 的可用范围等），通知改为发一张仅本人可见的卡片，位置是任务所在的群；创建任务时的授权入口同样如此。两者都失败时记录日志，agent 看到的拒绝文案说明联系不上这位执行人、需要把 TA 加入本 bot 的可用范围，文案里没有链接。无人值守运行里的 `bytedcli auth login`、`bitscli ... auth login`、`meego login` 同样直接拒绝；只有 `auth login` 和 `meego login` 视为登录命令，`login` 作为其他参数（如 `codebase search login`）照常执行。带 `--session` 或 `--session-method` 的 `bytedcli auth login` 是浏览器会话登录（Meego GoAPI 需要的飞书网页会话），不是 ByteCloud 登录：有人值守时在本人的目录下运行真实命令，会话落在本人名下；无人值守时以 77 拒绝且不运行。这条命令仍要先取到本人的身份，没有 ByteCloud 授权的人会先收到 ByteCloud 授权入口，授权后再重试。
 - 平台按以下任一条件签发：发送人就是机器所有者；发送人与机器所有者同属一个团队且已对该团队开启同意；发送人已允许这台机器（按机器同意，绑定在机器当时的所有者上，机器换主即失效，只覆盖卡片上列出的服务，可在平台凭据页撤销）。不满足时返回 `consent_missing`（请求里带 `machineConsent: true` 的新 daemon）或 `not_teammate`（旧 daemon），botmux 原样告知发送人，不退回任何其他身份。
-- **绑定会话（`larkToolBinding` 默认开启）里的 `--as user` 同样会用平台凭据。** 自建 bot 应用的可用范围通常只有所有者本人，别人打开该应用的授权链接只会看到「你没有使用权限」，所以对他们来说平台是唯一可用的来源。取法：
+- **显式开启绑定的会话（`larkToolBinding: true`）里的 `--as user` 同样会用平台凭据。** 自建 bot 应用的可用范围通常只有所有者本人，别人打开该应用的授权链接只会看到「你没有使用权限」，所以对他们来说平台是唯一可用的来源。取法：
   - `auto`：该人已有对本 bot 应用的授权就用它（所有者保留 bot 应用更多的权限）；没有则向平台申请，lark-cli 的用户调用改用平台应用的 app id 执行；机器未绑定平台时与以前一致。
   - `platform`：只用平台凭据，不看对 bot 应用的授权。
   - `local`，或 `triggerUserAuth` 未覆盖 lark-cli：与以前一致，只用对 bot 应用的授权。
@@ -154,7 +158,9 @@ botmux auth request --scope "docx:document:readonly" --json
 botmux auth wait --request-id <返回的请求ID> --json
 ```
 
-授权链接（设备码、OAuth 授权页）只发给发起人本人：谁打开谁确认，身份就授给谁。所以在群聊（含话题群）里，`/login` 的授权链接、`botmux auth request` 生成的链接都由 botmux 私聊发给本轮发起人，群里只回一句「已私聊你授权链接」，`auth request` 的结果里也不含 `authUrl`（返回 `delivery: "dm"`）；私聊发不出去时提示对方先私聊机器人发 `/login`，链接不会出现在群里。群聊里命令被拒时，拒绝文案也不再附设备码链接，而是提示发 `/login`。只有和发起人的单聊会直接回复链接。
+授权链接（设备码、OAuth 授权页）只发给发起人本人：谁打开谁确认，身份就授给谁。所以在群聊（含话题群）里，`/login`、`/subscribe-lark-doc` 与 `botmux auth request` 共用同一投递顺序：先私聊本轮发起人；私聊失败时，尝试在当前群主界面发送仅发起人可见的卡片；两者都失败才提示申请应用使用权限后重试，链接绝不公开出现。`auth request` 的结果不含 `authUrl`，只返回真实的 `delivery: "dm" | "ephemeral"`；并发复用仍在发送中的请求时返回 `auth_link_delivery_pending`，不会谎报已私聊。只有和发起人的单聊会直接回复链接。
+
+执行主体、authority、工具范围和凭据来源在 turn admission 时冻结；凭据“此刻是否可用”在每次受管调用时解析。本轮最初缺权时，用户完成本机或平台授权后，无需新建会话，下一次同一 turn 的工具调用会按 `(session, identity turn, tool, principal, auth epoch)` compare-and-set 恢复。恢复不能换人、扩工具范围或改用另一个来源；旧授权请求也不能把凭据直接写入同一用户的后续 turn，后续 turn 必须按自己的冻结决策解析。
 
 显式申请的用户态权限名也会与当前机器人配置的 `extraScopesFile` 用户权限清单核对。清单只用于校验名称，实际授权取决于所选应用已发布的权限和用户的应用可用范围。
 
@@ -162,12 +168,13 @@ bot 读取失败后，agent 可根据任务与错误尝试 user。包装器不�
 
 ## 范围与生命周期
 
-- 默认开启（未配置或显式开启）。已接入的会话恢复或重启时重新评估配置。
+- 绑定为显式 opt-in（未配置即关闭）。已接入的会话恢复或重启时重新评估配置。
 - 当关闭该配置并重启（`/restart`）或恢复时，自动清理会话目录下的 `lark-tool-binding.json`、`lark-config/` 及托管包装脚本 `binDir/lark-cli`，且不会误伤 `triggerUserAuth` 包装脚本（如 `bytedcli` 或 trigger-user `lark-cli`）或其它文件。
 - 绑定入口与 `triggerUserAuth` 包装脚本共用同一个 `binDir`，绑定会话不论是否开启按触发人鉴权都会把它放到 PATH 最前面。因此 `triggerUserAuth` 关闭（或不再覆盖某个工具）时，该工具的 trigger-user 包装脚本必须移除，否则它会继续拦截调用，而 daemon 已不再发布身份，每次调用都被拒绝：worker 每次 spawn 时按当时的配置移除，只移除带 trigger-user 包装脚本标记的文件。与 `triggerUserAuth` 的「下个会话生效」一致，关闭或重新开启都只对之后 spawn 的 worker 生效（新会话、`/restart`、daemon 重启）；运行中的 worker 保持它启动时的包装，不在运行中删除，避免运行中再打开时包装已经不在、工具静默以本机登录态执行。
-- 远端后端、adopt、外部 app-server、普通 workflow 和无飞书通道的会话不使用应用绑定。daemon 启动的 v3 ephemeral 节点是下述唯一例外。
-- daemon 启动的 v3 ephemeral attempt 在 Bot 未显式关闭 `larkToolBinding` 且非 `apiOnly` 时安装同一受管入口。它的合成 sessionId 只进入 daemon 内存中的 attempt 专用身份注册表，不进入聊天 sessionStore；结束、取消或 worker 退出时注销并清理会话身份目录。`--as user` 只认 run 创建时认证冻结的 `chatBinding.ownerOpenId`，工作流来源不明或没有合法发起人时 fail-closed，不因 `larkUserOwnerFallback` 借用主人或宿主机身份；未授权或缺 scope 时，由原飞书会话中的发起人 `/login` 后重试该节点。
-- Linux 本机受管会话的 user 调用须通过当前执行的进程证明，覆盖标准 PTY/Tmux、daemon 注册的 v3 ephemeral attempt 与托管 RPC（如 Codex）。macOS 保留应用绑定和当前用户解析，不提供旧后台进程跨轮隔离保证。
+- 远端后端、adopt、外部 app-server、普通 workflow 和无飞书通道（含 API-only）的会话不使用应用绑定。例外有两类：daemon 启动的 v3 ephemeral attempt，以及由 CLI 创建并持久化合法 provenance 的 headless 会话。
+- daemon 启动的 v3 ephemeral attempt 在 Bot 显式开启 `larkToolBinding` 且非 `apiOnly` 时安装同一受管入口。它的合成 sessionId 只进入 daemon 内存中的 attempt 专用身份注册表，不进入聊天 sessionStore；结束、取消或 worker 退出时注销并清理会话身份目录。`--as user` 只认 run 创建时认证冻结的 `chatBinding.ownerOpenId`，工作流来源不明或没有合法发起人时 fail-closed，不因 `larkUserOwnerFallback` 借用主人或宿主机身份；未授权或缺 scope 时，由原飞书会话中的发起人 `/login` 后重试该节点。
+- CLI 创建的 headless 会话只能使用 bot 模式，不能请求 user 模式；Linux 上还必须通过该会话当前 exact turn 的 live worker、capability、PID birth 与进程血缘证明。会话 access key 仍只选择绑定应用，本身不授予 turn authority，伪造或不匹配的 headless 元数据一律拒绝。
+- Linux 本机受管会话的 bot 与 user 在线调用都须通过当前执行的进程证明，覆盖标准 PTY/Tmux、daemon 注册的 v3 ephemeral attempt 与托管 RPC（如 Codex）；注册过的 detached background execution 继续走自己的冻结 authority。macOS 保留应用绑定和当前用户解析，不提供旧后台进程跨轮隔离保证。
 
 ## 实现
 
@@ -175,15 +182,17 @@ bot 读取失败后，agent 可根据任务与错误尝试 user。包装器不�
 
 工具启动前清除继承的旧应用/用户凭证变量，再注入本次 App ID、品牌及 bot 或 user 凭证。用户 token 不得跨应用使用；有发起人但无法核验的回合不会借用 owner 或机器默认账户，只有确认没有发起人的回合才按 `larkUserOwnerFallback` 使用 owner 自己的授权（见上文）。CLI 原有 stdout、stderr、退出码和工作目录保持。
 
+自动轮次冻结执行用户时同时冻结本轮工具范围。托管绑定入口 `/api/sessions/:sessionId/lark-tool-identity` 与 `auth-request` / `auth-status` 在发放用户凭证前按该范围校验；范围排除 `lark-cli` 时返回 403 `automation_tool_scope_excluded`，异步取得 token 后再次确认范围未变，避免缩窄后的轮次拿到旧工具凭据。没有 automation 冻结快照的普通真人轮次不受影响。
+
 bot 调用从当前应用的 SDK 获取 tenant access token，复用其缓存和到期刷新，再通过 `LARKSUITE_CLI_TENANT_ACCESS_TOKEN` 交给工具；不向工具传递 App Secret，也不在会话启动时固定 token。凭证获取失败时拒绝执行。
 
 平台托管的机器人执行 bot 调用时，包装器在本次调用内起两个只监听 `127.0.0.1` 的本机端口（一个给 lark-cli 的 CONNECT 代理，一个内部 TLS 端点），请求经 daemon 转给托管通道，调用结束即关闭。默认用随机端口；会话外层套了按端口放行本机连接的沙箱（如自定义 macOS `sandbox-exec` 配置）时，可在 bot 的 `env` 配置或会话启动环境里设 `BOTMUX_LARK_TOOL_PROXY_PORTS=30000-30019` 这样的端口段（避开系统自动分配的临时端口区间，也不要分给别的服务：macOS 上别的服务监听 `0.0.0.0` 的同号端口时不会被识别为占用），两个端口都从段内按顺序取第一个空闲的，再在沙箱里只放行这一段。每次调用占两个端口，段的大小按「同时跑的 lark-cli 调用数 × 2」留；段内没有空闲端口时报 `lark_tool_hosted_proxy_ports_exhausted`，格式不对时调用前直接报错，不会退回随机端口。bot `env`、全局 `sessionEnv` 与 Dashboard 会话环境变量走同一条 per-pane 传递链，默认 tmux 后端也会送达；写入 `~/.botmux/.env` 的机器级值在会话内触发的 restart 中也会重新读取。`envPolicy.mode=strict` 时 bot/global 配置层照常生效，只放在 daemon 进程环境里的值则须把这一精确键名加入该 bot 的 `envPolicy.inherit`。
 
-工具路径按合并后的 bot `env.PATH` 解析。参数取值类型和 `--as` 支持情况取自该 lark-cli 二进制的本地 `--help`，包括快捷命令和原生 API 命令；无法识别的参数在执行前报错，不能靠猜测删除业务参数。若显式指定 `--profile <profile>` 且 profile 不等于当前 Bot 的 App ID，则直接透传宿主原生环境和对应 profile 执行（使用宿主环境，不受当前 bot 凭证及按触发人鉴权约束）；若等于当前 Bot 的 App ID，则归一化为托管 Bot 身份。`event list/schema`、`doctor --offline` 等本地命令不取凭证，也不追加 `--as`。
+工具路径按合并后的 bot `env.PATH` 解析。参数取值类型和 `--as` 支持情况取自该 lark-cli 二进制的本地 `--help`，包括快捷命令和原生 API 命令；无法识别的参数在执行前报错，不能靠猜测删除业务参数。显式 `--profile` 等于当前 Bot App ID 时作为兼容参数被消费；其他值一律拒绝，不能透传宿主环境。`event list/schema`、`doctor --offline` 等本地命令不取凭证，也不追加 `--as`，但同样不能借 profile 切换身份。
 
 绑定入口、配置和 shell 启动路径使用真实目录路径。Linux 文件沙箱同时保留会话入口和 bot PATH，直接执行、sh、bash 以及通过符号链接配置的数据根使用同一绑定。
 
-已有 signed dispatch 验证通过的跨机器人任务保留其原请求者：新入口按原 turn 使用已验证的目标应用用户和工具许可，再查询目标应用自己的用户授权。缺少用户授权时，目标 Agent 可用 `botmux auth request --scope "<本次所需权限>" --json` 为原请求者申请目标应用的授权，并在任务话题将链接提供给该真人；授权后用 `auth wait` 确认，再以 `--as user` 重试原操作。不会把来源应用的 token 用于目标应用，也不要求派发机器人授权。目标访问/工具许可被拒、授权失败或撤销时沿原任务回报阻塞；后续普通消息不继承该委派。授权等待期间切换到另一位真人时，原请求不能用于该人的回合。
+已有 signed dispatch 验证通过的跨机器人任务保留其原请求者：新入口按原 turn 使用已验证的目标应用用户和工具许可，再查询目标应用自己的用户授权。缺少用户授权时，目标 Agent 可用 `botmux auth request --scope "<本次所需权限>" --json` 为原请求者申请目标应用授权；群聊中的链接由 botmux 私下投递给该真人，授权后用 `auth wait` 确认，再以 `--as user` 重试原操作。不会把来源应用的 token 用于目标应用，也不要求派发机器人授权。目标访问/工具许可被拒、授权失败或撤销时沿原任务回报阻塞；后续普通消息不继承该委派。授权等待期间切换到另一位真人时，原请求不能用于该人的回合。
 
 该功能解决标准新会话默认身份不明确的问题。文件沙箱、既有访问控制和独立 MCP 的凭证规则仍按原有机制运行。
 

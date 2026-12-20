@@ -23,7 +23,7 @@ function fixture() {
     const result = spawnSync('/usr/bin/git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd, env });
     if (result.status !== 0) throw new Error(result.stderr.toString()); return result.stdout;
   };
-  git(remote, 'init', '--bare'); git(source, 'init', '-b', 'master');
+  git(remote, 'init', '--bare'); git(remote, 'symbolic-ref', 'HEAD', 'refs/heads/master'); git(source, 'init'); git(source, 'symbolic-ref', 'HEAD', 'refs/heads/master');
   writeFileSync(join(source, 'file.txt'), 'base'); git(source, 'add', '.'); git(source, 'commit', '-m', 'base');
   const base = git(source, 'rev-parse', 'HEAD').toString().trim(); git(source, 'push', remote, 'master');
   writeFileSync(join(source, 'file.txt'), 'new'); git(source, 'add', '.'); git(source, 'commit', '-m', 'new');

@@ -22,7 +22,11 @@ vi.mock('../src/utils/user-token.js', () => ({
 }));
 vi.mock('../src/services/bytedcli-auth.js', () => ({
   renewBytedcliJwts: vi.fn(async () => null),
-  mintBytedcliJwts: vi.fn(async () => (mintImpl ? mintImpl() : minted)),
+  mintByteCloudUserJwts: vi.fn(async () => {
+    const result = mintImpl ? await mintImpl() : minted;
+    return result ? { cn: result.cloudJwt } : null;
+  }),
+  mintBytedcliJwts: vi.fn(async () => null),
   beginBytedcliLogin: vi.fn(async () => ({ authUrl: 'https://cloud.example.test/local', completeToken: 'tok' })),
   bytedcliHomeFor: (openId: string) => join(dir, 'bytedcli-home', openId),
   bytedcliLoginFingerprint: () => undefined,
@@ -45,6 +49,7 @@ vi.mock('../src/core/bytedcli-identity-renewal.js', () => ({
 }));
 vi.mock('../src/services/lark-cli-auth.js', () => ({
   resolveLarkCliHomeForTurn: vi.fn(async () => null),
+  materializeLarkCliHomeForSession: vi.fn(async () => null),
   pendingLarkCliChallenge: vi.fn(() => null),
   beginLarkCliLogin: vi.fn(async () => null),
 }));
@@ -81,7 +86,7 @@ beforeEach(() => {
   mintImpl = null;
   authEpoch = 0;
   trackRenewal.mockClear();
-  vi.mocked(bytedcliAuth.mintBytedcliJwts).mockClear();
+  vi.mocked(bytedcliAuth.mintByteCloudUserJwts).mockClear();
   __resetTransientRefusalsForTest();
   __setPlatformCredentialDepsForTest({ readBinding: () => null });
   dir = mkdtempSync(join(tmpdir(), 'botmux-adopt-'));
@@ -110,7 +115,8 @@ describe('adoptLocalBytedcliAuthorization', () => {
 
     minted = { cloudJwt: 'cloud-jwt' };
     expect(await adopt()).toBe('adopted');
-    expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='cloud-jwt'");
+    expect(current()).toContain("BOTMUX_IDENTITY_MODE='bytedcli-user'");
+    expect(current()).toContain("BYTECLOUD_CLI_API_JWT_TOKEN_CN='cloud-jwt'");
     expect(current()).not.toContain("BOTMUX_IDENTITY_MODE='denied'");
     expect(trackRenewal).toHaveBeenCalledTimes(1);
     expect(await adopt()).toBe('already');
@@ -126,17 +132,17 @@ describe('adoptLocalBytedcliAuthorization', () => {
     mintImpl = null;
     minted = { cloudJwt: 'recovered-jwt' };
     expect(await adopt()).toBe('adopted');
-    expect(current()).toContain("BOTMUX_IDENTITY_MODE='user'");
-    expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='recovered-jwt'");
+    expect(current()).toContain("BOTMUX_IDENTITY_MODE='bytedcli-user'");
+    expect(current()).toContain("BYTECLOUD_CLI_API_JWT_TOKEN_CN='recovered-jwt'");
     expect(current()).not.toContain('[reason=provider_unavailable]');
     expect(trackRenewal).toHaveBeenCalledTimes(1);
 
     // Adoption clears any queued local transient retry so later calls do not re-mint.
-    const callsAfterAdopt = vi.mocked(bytedcliAuth.mintBytedcliJwts).mock.calls.length;
+    const callsAfterAdopt = vi.mocked(bytedcliAuth.mintByteCloudUserJwts).mock.calls.length;
     await retryTransientTurnIdentity({
       sessionDataDir: dir, sessionId: SESSION, turnId: TURN, tool: 'bytedcli', botConfig: config, force: true,
     });
-    expect(vi.mocked(bytedcliAuth.mintBytedcliJwts).mock.calls.length).toBe(callsAfterAdopt);
+    expect(vi.mocked(bytedcliAuth.mintByteCloudUserJwts).mock.calls.length).toBe(callsAfterAdopt);
     expect(TRANSIENT_REFUSAL_RETRY_INTERVAL_MS).toBeGreaterThan(0);
   });
 
@@ -270,7 +276,7 @@ describe('adoptLocalBytedcliAuthorization', () => {
       currentPolicy: () => parseTriggerUserAuthConfig({ enabled: true, tools: ['bytedcli'], credentialSource: 'platform' }),
     })).toBe('superseded');
     expect(current()).toContain('[reason=provider_unavailable]');
-    expect(bytedcliAuth.mintBytedcliJwts).not.toHaveBeenCalled();
+    expect(bytedcliAuth.mintByteCloudUserJwts).not.toHaveBeenCalled();
   });
 
   it('refuses adoption if live policy disables bytecloud or switches to platform mid-mint', async () => {
@@ -314,6 +320,6 @@ describe('adoptLocalBytedcliAuthorization', () => {
 
     // The admission gate must evaluate the bot's own platform B, not primary A.
     expect(await adopt({ botConfig: hostedAutoConfig })).toBe('adopted');
-    expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='hosted-auto-local-jwt'");
+    expect(current()).toContain("BYTECLOUD_CLI_API_JWT_TOKEN_CN='hosted-auto-local-jwt'");
   });
 });

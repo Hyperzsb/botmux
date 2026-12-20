@@ -310,6 +310,7 @@ describe('POST /api/sessions/:sessionId/auth-check IPC route', () => {
       larkAppId: 'cli_target',
       larkAppSecret: 'target-secret',
       brand: 'feishu',
+      larkToolBinding: true,
       triggerUserAuth: parseTriggerUserAuthConfig({
         enabled: true,
         capabilities: ['lark-user'],

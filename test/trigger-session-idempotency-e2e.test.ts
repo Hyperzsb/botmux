@@ -52,6 +52,7 @@ vi.mock('../src/services/session-store.js', () => ({
     return s;
   }),
   updateSession: vi.fn(),
+  closeSession: vi.fn(),
   getSession: vi.fn((id: string) => createdSessions.find(s => s.sessionId === id)),
   getOwnedSession: vi.fn((id: string) => createdSessions.find(s => s.sessionId === id)),
   registerSessionBridgeSendMarkerCleanupFence: vi.fn(),
@@ -80,6 +81,7 @@ vi.mock('../src/core/worker-pool.js', async () => ({
   dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
   forkWorker: (...a: any[]) => mockForkWorker(...a),
   sendWorkerInput: vi.fn(() => true),
+  prepareExternalTurnIdentity: vi.fn(async () => {}),
   getCurrentCliVersion: vi.fn(() => 'test'),
   setActiveSessionIfActive: (map: Map<string, any>, key: string, ds: any) => { map.set(key, ds); return true; },
   closeSession: (...a: any[]) => mockCloseSession(...a),

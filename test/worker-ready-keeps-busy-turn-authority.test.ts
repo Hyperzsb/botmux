@@ -41,24 +41,33 @@ function harness(opts: {
   antigravityState?: AntigravityTranscriptState;
   onAntigravityDrain?: (state: AntigravityTranscriptState) => void;
   argvPromptBusy?: boolean;
+  argvPromptNeedsWorkingSeed?: boolean;
+  activeTurnStarted?: boolean;
+  initialInputOwnershipPending?: boolean;
   pendingMessages?: unknown[];
   queuedTypeAheadTurns?: unknown[];
 } = {}) {
   const caller = { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const };
   const authority = new ActiveTurnAuthority();
   authority.reserve({ turnId: 'turn-a', caller });
-  authority.markStarted({ turnId: 'turn-a', caller });
+  if (opts.activeTurnStarted !== false) authority.markStarted({ turnId: 'turn-a', caller });
   const cliId = opts.cliId ?? 'claude-code';
   const agyState: AntigravityTranscriptState = { ...(opts.antigravityState ?? {}) };
   const codexBridgeDrainAndMaybeEmit = vi.fn(() => {
     opts.onAntigravityDrain?.(agyState);
   });
   const scope: Record<string, any> = {
+    sessionId: 'sid',
     isPromptReady: false, isFlushing: false, durableTurnInFlight: false,
     preserveActiveTurnAuthorityForReady: false,
+    initialInputOwnershipPending: opts.initialInputOwnershipPending === true,
     lastInitConfig: { cliId }, effectiveBackendType: 'tmux',
     activeTurnAuthority: authority,
-    releaseActiveTurnAuthority: vi.fn(() => authority.clear()),
+    sandboxRelayCapability: { token: 'old-token', turnId: 'turn-a' },
+    sandboxPolicyCapability: 'policy-token',
+    currentVcMeetingImTurnOrigin: undefined,
+    readIsolationOriginChannelId: undefined,
+    unlinkManagedOriginCapabilityFiles: vi.fn(),
     pendingMessages: opts.pendingMessages ?? [], pendingRawInputs: [], pendingAdoptMessages: [], pendingSessionRename: null,
     pendingInjections: [],
     queuedTurnAdvanceConsumedForPrompt: undefined,
@@ -72,7 +81,7 @@ function harness(opts: {
     codexBridgeDrainAndMaybeEmit,
     revokePromptReadiness: () => { scope.isPromptReady = false; },
     spawnArgvInitialPromptBusy: opts.argvPromptBusy === true,
-    spawnArgvNeedsWorkingSeed: false,
+    spawnArgvNeedsWorkingSeed: opts.argvPromptNeedsWorkingSeed === true,
     renderer: { snapshot: () => ({ content: '' }) },
     idleDetector: { isStartupPending: () => false, adoptPromptReady: vi.fn(), reset: vi.fn() },
     freshnessInputQueue: { onPromptReady: vi.fn() },
@@ -98,6 +107,14 @@ function harness(opts: {
     'judgeClaudeBridgeTurn', 'settleSessionRenameOnPrompt', 'releaseRawInputRestartGate',
     'maybeEmitWorkflowTranscriptOutput', 'send', 'refreshBackgroundWait', 'settleRestartAttemptOnReady',
     'advanceQueuedTypeAheadTurn']) scope[name] = vi.fn();
+  scope.completeManagedTurnOriginRevocation = loadWorkerFunction(
+    'completeManagedTurnOriginRevocation',
+    scope,
+  );
+  scope.releaseActiveTurnAuthority = vi.fn(loadWorkerFunction(
+    'releaseActiveTurnAuthority',
+    scope,
+  ));
   return scope;
 }
 
@@ -197,6 +214,76 @@ describe('a prompt-ready edge that is not the turn boundary keeps the turn autho
     loadWorkerFunction('markPromptReady', h)(undefined, { promptEvidenceConfirmed: true });
     expect(takeStartedCarryOver).toHaveBeenCalledTimes(1);
     expect(h.restartCarryRetireGeneration).toBeUndefined();
+  });
+
+  it('keeps a cold-start opening turn that is reserved but not submitted yet', () => {
+    const h = harness({ activeTurnStarted: false, initialInputOwnershipPending: true });
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+    expect(h.activeTurnAuthority.snapshot()).toMatchObject({
+      turnId: 'turn-a',
+      started: false,
+    });
+  });
+
+  it('keeps the opening turn after init queues it but before the literal CLI write', () => {
+    const h = harness({
+      activeTurnStarted: false,
+      initialInputOwnershipPending: false,
+      pendingMessages: [{ content: 'opening prompt', turnId: 'turn-a' }],
+    });
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.isPromptReady).toBe(true);
+    expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+    expect(h.activeTurnAuthority.snapshot()).toMatchObject({
+      turnId: 'turn-a',
+      started: false,
+    });
+  });
+
+  it('releases a fast-completed argv opening turn even before late init marks it started', () => {
+    const h = harness({
+      activeTurnStarted: false,
+      initialInputOwnershipPending: true,
+      argvPromptNeedsWorkingSeed: true,
+    });
+    loadWorkerFunction('markPromptReady', h)();
+
+    expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+    expect(h.activeTurnAuthority.snapshot()).toBeUndefined();
+    expect(h.sandboxRelayCapability).toBeNull();
+    expect(h.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'managed_turn_origin_revoked',
+      sessionId: 'sid',
+      capability: 'old-token',
+      turnId: 'turn-a',
+    }), undefined);
+    expect(h.unlinkManagedOriginCapabilityFiles).toHaveBeenCalledOnce();
+
+    const oldDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = '/tmp';
+    try {
+      const authorizeManagedSend = loadWorkerFunction('authorizeManagedSend', h);
+      expect(authorizeManagedSend({ capability: 'old-token' })).toEqual({
+        ok: false,
+        error: 'origin_mismatch: relay capability is stale or missing',
+      });
+    } finally {
+      if (oldDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = oldDataDir;
+    }
+  });
+
+  it('does not preserve an unstarted reservation for a different queued turn', () => {
+    const h = harness({
+      activeTurnStarted: false,
+      initialInputOwnershipPending: false,
+      pendingMessages: [{ content: 'different turn', turnId: 'turn-b' }],
+    });
+    loadWorkerFunction('markPromptReady', h)();
+    expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+    expect(h.activeTurnAuthority.snapshot()).toBeUndefined();
   });
 
   it('keeps it while background agents of the turn are still running', () => {

@@ -42,7 +42,7 @@ beforeEach(() => {
   sessionStore.init('local_capacity_test');
   setActiveSessionsRegistry(undefined);
   initWorkerPool({ sessionReply: async () => 'om_reply', getSessionWorkingDir: () => dataDir,
-    getActiveCount: () => sessions.size, closeSession: () => {} });
+    getActiveCount: () => sessions.size, closeSession: () => {}, prepareRawInputTurn: async () => {} });
 });
 afterEach(() => { setActiveSessionsRegistry(undefined); rmSync(dataDir, { recursive: true, force: true }); });
 

@@ -15,11 +15,13 @@
  * intermittently and at moving locations only when run alongside another file.
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { renderIdentityEnv, renderIdentityWrapper } from '../src/core/cli-identity.js';
+import { publishActiveTurn, renderIdentityWrapper, writeSessionIdentity } from '../src/core/cli-identity.js';
+import { captureCliAuthEpochFile } from '../src/services/cli-auth-epoch.js';
 import { NAMESPACE_UID, privateTmpAvailable, runWithPrivateTmp } from './helpers/session-temp-ns-probe.js';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
+import { checkoutIsUnderSystemTemp } from './helpers/environment-capabilities.js';
 
 let dir: string;
 let previousHome: string | undefined;
@@ -65,20 +67,36 @@ function runInNs(script: string | string[]): { status: number | null; stdout: st
 }
 
 const SESSION = 'sess-ns';
+const TURN = 'turn-ns-probe';
+const OPEN = 'ou_ns_probe';
 const repoRoot = process.cwd();
 // NOT process.getuid(): the probes run inside a user namespace where the boot
 // code sees NAMESPACE_UID, and every planted path must agree with it.
 const uid = NAMESPACE_UID;
+const checkoutHiddenByPrivateTmp = checkoutIsUnderSystemTemp();
 
 /** A bytedcli wrapper whose published HOME the caller chooses. */
 function writeWrapper(home: string): string {
   const wrapper = join(dir, 'bytedcli-wrapper');
   writeFileSync(wrapper, renderIdentityWrapper('bytedcli', '/bin/echo', 'single'));
-  const envDir = join(dir, 'data', 'cli-identity', `${SESSION}.bin`, '.data');
-  mkdirSync(envDir, { recursive: true });
-  writeFileSync(join(envDir, 'bytedcli.env'),
-    renderIdentityEnv({ tool: 'bytedcli', cloudJwt: 'jwt-probe', home }));
+  writeSessionIdentity(join(dir, 'data'), SESSION, {
+    tool: 'bytedcli', cloudJwt: 'jwt-probe', home, turnId: TURN, openId: OPEN,
+  }, 'single');
+  publishActiveTurn(join(dir, 'data'), SESSION, TURN, undefined, OPEN, TURN);
   return wrapper;
+}
+
+/**
+ * The wrapper refuses with 77 unless the epoch file it captured is readable.
+ * The fenced test HOME lives under the host tmpdir, which the probe's fresh
+ * tmpfs replaces; recreate that exact epoch file inside the namespace.
+ */
+function epochPlantLines(): string[] {
+  const stamp = captureCliAuthEpochFile(OPEN);
+  return [
+    `mkdir -p ${JSON.stringify(dirname(stamp.path))}`,
+    `printf '%s\\n' ${JSON.stringify(String(stamp.epoch))} > ${JSON.stringify(stamp.path)}`,
+  ];
 }
 
 /** The session-temp module, booted in the child so it sees the private /tmp. */
@@ -98,11 +116,13 @@ function bootArgv(): string[] {
 function publishAndRunArgv(): string[] {
   const probe = join(dir, 'publish-and-run.ts');
   writeFileSync(probe, [
-    `import { renderIdentityWrapper, writeSessionIdentity } from ${JSON.stringify(join(repoRoot, 'src/core/cli-identity.ts'))};`,
+    `import { publishActiveTurn, renderIdentityWrapper, writeSessionIdentity } from ${JSON.stringify(join(repoRoot, 'src/core/cli-identity.ts'))};`,
     `import { spawnSync } from 'node:child_process';`,
     `import { writeFileSync } from 'node:fs';`,
     `writeSessionIdentity(${JSON.stringify(join(dir, 'data'))}, ${JSON.stringify(SESSION)},`,
-    `  { tool: 'bytedcli', cloudJwt: 'jwt-probe', openId: 'ou_alice' }, 'single');`,
+    `  { tool: 'bytedcli', cloudJwt: 'jwt-probe', openId: ${JSON.stringify(OPEN)}, turnId: ${JSON.stringify(TURN)} }, 'single');`,
+    `publishActiveTurn(${JSON.stringify(join(dir, 'data'))}, ${JSON.stringify(SESSION)},`,
+    `  ${JSON.stringify(TURN)}, undefined, ${JSON.stringify(OPEN)}, ${JSON.stringify(TURN)});`,
     `const wrapper = ${JSON.stringify(join(dir, 'published-wrapper'))};`,
     `writeFileSync(wrapper, renderIdentityWrapper('bytedcli', '/bin/true', 'single'));`,
     `spawnSync('/bin/sh', [wrapper, 'x'], { env: { ...process.env, SESSION_DATA_DIR: ${JSON.stringify(join(dir, 'data'))}, BOTMUX_SESSION_ID: ${JSON.stringify(SESSION)} } });`,
@@ -112,7 +132,7 @@ function publishAndRunArgv(): string[] {
   return [command, ...prefixArgs, probe];
 }
 
-describe('session temp layout created by the identity wrapper (#2574)', () => {
+describe.skipIf(checkoutHiddenByPrivateTmp)('session temp layout created by the identity wrapper (#2574)', () => {
   /**
    * Never let this file pass by SKIPPING.
    *
@@ -143,6 +163,7 @@ describe('session temp layout created by the identity wrapper (#2574)', () => {
     const script = [
       'set -e',
       'umask 022',
+      ...epochPlantLines(),
       `SESSION_DATA_DIR=${JSON.stringify(join(dir, 'data'))} BOTMUX_SESSION_ID=${SESSION} \\`,
       `  PATH=/usr/bin:/bin HOME=${JSON.stringify(process.env.HOME!)} /bin/sh ${JSON.stringify(wrapper)} x`,
       `printf 'hub=%s\\n' "$(stat -c %a /tmp/bm$(id -u))"`,
@@ -165,6 +186,7 @@ describe('session temp layout created by the identity wrapper (#2574)', () => {
       'set -e',
       'umask 022',
       `cd ${JSON.stringify(repoRoot)}`,
+      ...epochPlantLines(),
       `SESSION_DATA_DIR=${JSON.stringify(join(dir, 'data'))} BOTMUX_SESSION_ID=${SESSION} \\`,
       `  PATH=/usr/bin:/bin HOME=${JSON.stringify(process.env.HOME!)} /bin/sh ${JSON.stringify(wrapper)} x`,
       `HOME=${JSON.stringify(process.env.HOME!)} ${bootArgv().map(a => JSON.stringify(a)).join(' ')}`,
@@ -249,7 +271,7 @@ describe('session temp layout created by the identity wrapper (#2574)', () => {
   });
 });
 
-describe('a hub replaced by a symlink (#2574)', () => {
+describe.skipIf(checkoutHiddenByPrivateTmp)('a hub replaced by a symlink (#2574)', () => {
   it.skipIf(!privateTmpAvailable())('never receives a write from the wrapper, through realpath or through mkdir', () => {
     // Two ways to leak into a foreign tree, and both must be shut: publishing a
     // path that RESOLVES into it (realpath), and publishing a lexical
@@ -276,7 +298,7 @@ describe('a hub replaced by a symlink (#2574)', () => {
   });
 });
 
-describe('adoption carries a scratch tree that holds special files (#2574)', () => {
+describe.skipIf(checkoutHiddenByPrivateTmp)('adoption carries a scratch tree that holds special files (#2574)', () => {
   /**
    * The alias subtree is a CLI's TMPDIR, so it legitimately holds a FIFO and/or
    * a listening unix socket. Cross-filesystem adoption must not open either:
@@ -349,7 +371,7 @@ describe('adoption carries a scratch tree that holds special files (#2574)', () 
   });
 });
 
-describe('adoption merges instead of replacing (#2574)', () => {
+describe.skipIf(checkoutHiddenByPrivateTmp)('adoption merges instead of replacing (#2574)', () => {
   /**
    * The `/tmp` copy and the cache root can both hold a directory of the same
    * name with DIFFERENT children: the cache copy from an earlier session, the
@@ -394,7 +416,7 @@ describe('adoption merges instead of replacing (#2574)', () => {
   });
 });
 
-describe('adoption is serialised across booting processes (#2574)', () => {
+describe.skipIf(checkoutHiddenByPrivateTmp)('adoption is serialised across booting processes (#2574)', () => {
   /**
    * A daemon and the CLIs it spawns all reach adoption on their first session.
    * Two of them walking the same `/tmp` tree while a third renames entries out

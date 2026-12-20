@@ -6,10 +6,12 @@ import { TmuxPipeBackend, __testOnly_liveFifoReaderCount, setStartupTmuxRetrySle
 import { pipePaneShellCommand } from '../src/adapters/backend/tmux-pipe-relay.js';
 import { resetTmuxVersionCacheForTests } from '../src/setup/ensure-tmux.js';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
+import { defaultTmuxServerConflictsWithPrivateFixture } from './helpers/environment-capabilities.js';
 
 const quote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
 let realTmux: string | undefined;
 try { realTmux = execFileSync('which', ['tmux'], { encoding: 'utf8' }).trim(); } catch { /* optional backend */ }
+const defaultTmuxBlocked = Boolean(realTmux) && defaultTmuxServerConflictsWithPrivateFixture();
 const realCat = execFileSync('which', ['cat'], { encoding: 'utf8' }).trim();
 const originalPath = process.env.PATH;
 
@@ -148,7 +150,7 @@ describe.each(CATS)('pipe-pane copy command with %s', (_label, cat) => {
   });
 });
 
-describe.skipIf(!realTmux)('TmuxPipeBackend streaming through a real tmux server', () => {
+describe.skipIf(!realTmux || defaultTmuxBlocked)('TmuxPipeBackend streaming through a real tmux server', () => {
   it('refuses a different instance that replaces the session during a queued subscription retry', () => {
     const fx = fixture('system');
     socket = join(fx.root, 'socket');

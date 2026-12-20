@@ -38,10 +38,6 @@ async function main(): Promise<void> {
       timeout: 5_000, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
     },
   ));
-  const isPassthrough = Boolean(invocation.passthroughProfile);
-  if (isPassthrough && !invocation.offline && process.env.BOTMUX_AS) {
-    throw new Error('BOTMUX_AS cannot be used with --profile: that call runs with the profile\'s own login, not as a person of the turn');
-  }
   let identity: { mode: 'bot' | 'user'; credential: string; appId?: string; brand?: 'feishu' | 'lark' } | undefined;
   let native = false;
   let hostedForward: ((request: LarkToolProxyRequest) => Promise<LarkToolProxyResponse>) | undefined;
@@ -49,7 +45,7 @@ async function main(): Promise<void> {
     const port = parseDaemonIpcPort(findOnlineDaemon(binding.appId, binding.dataDir)?.ipcPort)
       ?? binding.ipcPort ?? Number(process.env.BOTMUX_DAEMON_IPC_PORT);
     if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) throw new Error('The bound bot daemon is unavailable');
-    const payload = JSON.stringify({ mode: invocation.mode, ...(isPassthrough ? { policyOnly: true } : {}), ...(invocation.mode === 'user' && process.env.BOTMUX_AS ? { as: process.env.BOTMUX_AS } : {}) });
+    const payload = JSON.stringify({ mode: invocation.mode, ...(invocation.mode === 'user' && process.env.BOTMUX_AS ? { as: process.env.BOTMUX_AS } : {}) });
     // `--as user` can run a platform credential grant inside this request.
     const request = async (body: string, timeoutMs = GRANT_ROUTE_CLIENT_TIMEOUT_MS) => {
       const response = await loopbackFetch(`http://127.0.0.1:${port}/api/sessions/${encodeURIComponent(binding.sessionId)}/${LARK_TOOL_ROUTE}`, {
@@ -66,11 +62,10 @@ async function main(): Promise<void> {
     };
     let result = await request(payload);
     const command = invocation.command.join(' '), target = larkDocumentTarget(invocation);
-    if (isPassthrough && command === 'docs +create' && (result.documentDelivery === true || result.documentDeliveryRequired === true)) throw new Error('document_delivery_foreign_profile_unsupported');
     const canonicalCreate = /^lark-cli docs \+create(?:\s|$)/.test(invocation.usage);
     if (canonicalCreate && command !== 'docs +create' && (result.documentDelivery === true || result.documentDeliveryRequired === true)) throw new Error('document_delivery_unsupported_create_alias');
     const documentCandidate = command === 'docs +create' || !!target;
-    if (!isPassthrough && documentCandidate && (result.documentDelivery === true || result.documentDeliveryRequired === true)) {
+    if (documentCandidate && (result.documentDelivery === true || result.documentDeliveryRequired === true)) {
       // Classify a target before imposing delivery-only restrictions. When the
       // policy is eligible but this execution cannot be attested (macOS, degraded
       // peer proof), policyOnly reports documentIdentity=user; such unregistered
@@ -124,7 +119,7 @@ async function main(): Promise<void> {
     // The daemon says `native` when this bot leaves `--as user` to the machine's own lark-cli login.
     native = invocation.mode === 'user' && result.native === true;
     let machine = false;
-    if (native && !isPassthrough && process.platform === 'linux') {
+    if (native && process.platform === 'linux') {
       result = await request(JSON.stringify({ mode: 'user', machineCredential: true }));
       if (result.issuer !== 'machine' || result.native === true || !['feishu', 'lark'].includes(result.brand ?? '')) {
         throw new Error('The lark-cli machine identity does not match this invocation');
@@ -136,8 +131,7 @@ async function main(): Promise<void> {
       const suffix = machine ? (name ? `（${name}）` : '') : machineUserSuffix(binding.realBinary);
       process.stderr.write(`botmux: --as user 使用本机 lark-cli 登录${suffix}\n`);
     }
-    if (isPassthrough && result.policyOnly !== true) throw new Error('The lark-cli policy check did not complete');
-    if (!native && !isPassthrough) {
+    if (!native) {
       if (invocation.mode === 'bot' && result.hosted === true) {
         if (result.appId !== binding.appId || result.mode !== 'bot' || result.credential !== undefined) throw new Error('The lark-cli identity does not match this invocation');
         hostedForward = async botRequest => {
@@ -171,7 +165,7 @@ async function main(): Promise<void> {
     process.stderr.write(`botmux: ${larkToolPrompt(binding.appId, process.env.LANG?.startsWith('zh') ? 'zh' : 'en', isHeadlessSessionChatId(process.env.BOTMUX_CHAT_ID ?? ''), binding.userNative === true)}\n`);
   }
   const args = larkToolExecutionArgs(invocation);
-  const childEnv = isPassthrough || native
+  const childEnv = native
     ? larkToolPassthroughEnv(process.env)
     : larkToolChildEnv(process.env, binding, identity);
   const hostedProxy = hostedForward ? await startLarkToolProxy({ brand: binding.brand, forward: hostedForward,

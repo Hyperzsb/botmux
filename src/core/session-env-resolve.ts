@@ -22,6 +22,7 @@ import {
 import { sanitizePerBotEnv } from './per-bot-env.js';
 import { sessionEnvFingerprint } from '../services/session-env-stamp.js';
 import { capabilityOn, type TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
+import { wrapperIdentityTools, type ToolIdentitySetting } from '../services/tool-identity-config.js';
 
 /** The bot-config fields the overlay depends on. */
 export interface SessionEnvBotInput {
@@ -30,7 +31,9 @@ export interface SessionEnvBotInput {
   env?: Record<string, string>;
   envUnset?: string[];
   envPolicy?: EnvPolicy;
-  triggerUserAuth?: Pick<TriggerUserAuthConfig, 'enabled' | 'tools' | 'capabilities'>;
+  triggerUserAuth?: Partial<TriggerUserAuthConfig>;
+  toolIdentity?: ToolIdentitySetting;
+  toolIdentityInvalid?: string;
   larkToolBinding?: boolean;
   apiOnly?: boolean;
   backendType?: BackendType;
@@ -51,16 +54,23 @@ export interface SessionEnvLaunchFacts {
 
 /**
  * Identity wrappers a launch runs (sessionEnvLock). Mirrors the worker's
- * gates: the lark tool binding is on unless disabled, apiOnly, remote or off
- * for the session (larkBindingOff, see usesLarkToolBinding); trigger-user auth is opt-in.
- * Without launch facts this is the bot-level view the Dashboard edits against.
+ * gates: the lark tool binding is an explicit opt-in (`larkToolBinding: true`,
+ * plan §3.4); trigger-user auth and a fixed-user assignment install the same
+ * shell transport. Without launch facts this is the bot-level view the
+ * Dashboard edits against.
  */
 export function sessionEnvLockContextForBot(bot: SessionEnvBotInput, facts: SessionEnvLaunchFacts = {}): SessionEnvLockContext {
   if (facts.unwrapped) return {};
   const trigger = bot.triggerUserAuth?.enabled === true;
-  const larkBinding = !facts.larkBindingOff && bot.larkToolBinding !== false && bot.apiOnly !== true
+  const wrapperTools = wrapperIdentityTools(bot);
+  const larkBinding = !facts.larkBindingOff && bot.larkToolBinding === true && bot.apiOnly !== true
     && !isRemoteBackendId(bot.backendType ?? 'pty');
-  return { identityShell: trigger || larkBinding, identityGit: capabilityOn(bot.triggerUserAuth, 'bytecloud') };
+  return {
+    identityShell: trigger || wrapperTools.length > 0 || larkBinding,
+    // Preserve the existing trigger-user lock, and cover the fixed bytedcli
+    // assignment whose wrapper installs the same Git askpass transport.
+    identityGit: capabilityOn(bot.triggerUserAuth, 'bytecloud') || wrapperTools.includes('bytedcli'),
+  };
 }
 
 /**

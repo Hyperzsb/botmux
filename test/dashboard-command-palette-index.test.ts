@@ -266,6 +266,10 @@ function renderedBotConfigLabelKeys(sources: string): Set<string> {
     const conditionalTitle = /\btitle=\{([^{}]*\?[^{}]*)\}/.exec(tag.body);
     if (conditionalTitle) add([...conditionalTitle[1]!.matchAll(/\btr\('([^']+)'\)/g)].map(match => match[1]!));
   }
+  for (const tag of openingTags(sources, 'AutomationUserPicker')) {
+    const label = /\blabel=\{tr\('([^']+)'\)\}/.exec(tag.body);
+    if (label) add([label[1]!]);
+  }
   for (const label of elementChildren(sources, 'label')) {
     // label 自己的直接文本（嵌套元素的文本会被 directText 剥掉，不和下面的子元素重复计数）。
     add(trTextKeys(directText(label)));
@@ -965,6 +969,32 @@ describe('⌘K reaches the Bot config page, its categories and each bot', () => 
     const doc = (root: FakeEl) => ({ getElementById: (id: string) => root.find(id) }) as unknown as Pick<Document, 'getElementById'>;
     const section = (id: string) => findBotDefaultsSection(id)!;
     const titleOf = (key: string) => new FakeEl('span', ['bd-field-title-text'], zh(key));
+
+    it('lands on the execution identity row rendered by the real auto-start controls', async () => {
+      vi.stubGlobal('fetch', async () => ({ ok: true, json: async () => ({ users: [] }) }));
+      let renderer!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        renderer = TestRenderer.create(createElement(AutoStartControls, {
+          bot: { larkAppId: 'cli_identity_deep_link' },
+          putCardPref: async () => ({ ok: true, status: 200, body: { ok: true } }),
+        }));
+      });
+      let identityRow: FakeEl | undefined;
+      const toDom = (node: TestRenderer.ReactTestRendererJSON | string): FakeEl => {
+        if (typeof node === 'string') return new FakeEl('#text', [], node);
+        const element = new FakeEl(node.type, (node.props.className ?? '').split(' ').filter(Boolean), '', node.props.id ?? '');
+        if (node.props['data-field'] === 'automation-identity') identityRow = element;
+        return element.add(...(node.children ?? []).map(toDom));
+      };
+      const tile = new FakeEl('section', ['bd-section'], '', botDefaultsSectionDomId('working-dir'))
+        .add(toDom(renderer.toJSON() as TestRenderer.ReactTestRendererJSON));
+      const result = resolveBotDefaultsTarget({
+        tab: 'common', section: section('working-dir'), field: 'botDefaults.autoStartIdentity',
+      }, doc(tile), zh);
+      expect(identityRow).toBeDefined();
+      expect(result).toEqual({ target: identityRow, block: 'center', missing: null });
+      act(() => renderer.unmount());
+    });
 
     it('lands on the option row inside its section', () => {
       const row = new FakeEl('div', ['bd-mode-group']).add(new FakeEl('h4', ['bd-mode-group-title'], zh('botDefaults.groupRegular')));

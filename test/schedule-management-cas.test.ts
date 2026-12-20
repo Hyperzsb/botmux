@@ -250,7 +250,7 @@ describe('management verb generation CAS', () => {
     const originalStringify = JSON.stringify;
     let armed = true;
     vi.spyOn(JSON as any, 'stringify').mockImplementation((value: unknown, ...rest: unknown[]) => {
-      if (armed && Array.isArray(value) && value.length === 8 && value[0] === CHAT && value[2] === APP) {
+      if (armed && Array.isArray(value) && value.length >= 8 && value[0] === CHAT && value[2] === APP) {
         armed = false;
         const moved = secondStore.updateTask(APP, task.id, current => ({
           ...current,

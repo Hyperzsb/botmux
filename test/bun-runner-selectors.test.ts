@@ -43,6 +43,10 @@ describe('bun leg selectors — files that must be deferred', () => {
     ['inject imported under an alias', "import { inject as get } from 'vitest';"],
     // A mixed clause: the type specifier is erased, the value one is not.
     ['a value inject beside a type specifier', "import { type Mock, inject } from 'vitest';"],
+    [
+      'an explicit reviewed Bun-only baseline failure',
+      '// @bun-test-skip: BASELINE_FAILURE(1fef331d, 2026-11-11) collection fails before mocks install\nit("x", () => {});',
+    ],
   ])('defers: %s', (_label, source) => {
     expect(isDeferredFromBunLeg(source)).toBe(true);
   });
@@ -89,6 +93,14 @@ describe('bun leg selectors — files that must stay runnable', () => {
     // Conditional skips stay in the Bun leg; runner evidence accepts their collected tests.
     ['an intentional Bun runtime skip', "it.skipIf(process.versions.bun)('node only', () => {});"],
     ['a Bun-skipped test beside a conditional each chain', "it.skipIf(process.versions.bun)('node only', () => {}); it.skipIf(!hasTmux).each(['a', 'b'])('runs on Bun with tmux', () => {});"],
+    [
+      'a baseline marker mentioned in a string',
+      "const note = '// @bun-test-skip: BASELINE_FAILURE(abc, today) prose only';\nit('x', () => {});",
+    ],
+    [
+      'a malformed baseline directive without a reason',
+      '// @bun-test-skip: BASELINE_FAILURE(1fef331d, 2026-11-11)\nit("x", () => {});',
+    ],
   ])('keeps runnable: %s', (_label, source) => {
     expect(isDeferredFromBunLeg(source)).toBe(false);
   });

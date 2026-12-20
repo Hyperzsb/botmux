@@ -79,7 +79,7 @@ beforeEach(async () => {
     localProcessAttestation: { workerGeneration: 1, cliPid: process.pid, cliProcStart: readProcessStartIdentity(process.pid) },
     managedTurnOrigin: { turnId: turn, callerOpenId: 'ou_bg', dispatchAttempt: 1,
       capability: 'a'.repeat(64), preexistingProcessIdentities: [`${process.pid}:${readProcessStartIdentity(process.pid)}`] } };
-  bot = { larkAppId: app, larkAppSecret: 'probe-secret', ownerOpenId: 'ou_bg', apiOnly: false };
+  bot = { larkAppId: app, larkAppSecret: 'probe-secret', ownerOpenId: 'ou_bg', apiOnly: false, larkToolBinding: true };
   vi.spyOn(registry, 'getBot').mockImplementation(() => ({ config: bot }) as any);
   vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === sessionId ? ds : undefined);
   vi.spyOn(workerPool, 'identityStorageModelForDaemonSession').mockReturnValue('proven');

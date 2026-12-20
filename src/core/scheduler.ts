@@ -1315,7 +1315,7 @@ const DEFERRED_CONTEXT_KEYS: ReadonlyArray<keyof ScheduledTaskDeferredContext> =
   'prompt', 'workingDir', 'chatId', 'chatIds', 'rootMessageId', 'chatType',
   'scope', 'executionPosition', 'topicTitle', 'larkAppId', 'creatorChatId',
   'creatorRootMessageId', 'creatorLarkAppId', 'ownerOpenId', 'ownerUnionId',
-  'runAsClaim', 'model', 'reasoningEffort', 'silent', 'deliver', 'followActive', 'resultDelivery',
+  'runAsClaim', 'runAsUser', 'model', 'reasoningEffort', 'silent', 'deliver', 'followActive', 'resultDelivery',
 ];
 
 /** Snapshot the execution-relevant fields of the task row. */
@@ -1324,7 +1324,8 @@ export function freezeDeferredContext(task: ScheduledTask): ScheduledTaskDeferre
   for (const key of DEFERRED_CONTEXT_KEYS) {
     const value = (task as any)[key];
     if (value === undefined) continue;
-    (context as any)[key] = key === 'resultDelivery' ? structuredClone(value) : Array.isArray(value) ? [...value] : value;
+    (context as any)[key] = key === 'resultDelivery' || key === 'runAsUser'
+      ? structuredClone(value) : Array.isArray(value) ? [...value] : value;
   }
   return context;
 }
@@ -1336,7 +1337,8 @@ function overlayDeferredContext(task: ScheduledTask, context: ScheduledTaskDefer
   for (const key of DEFERRED_CONTEXT_KEYS) {
     const value = (context as any)[key];
     if (value === undefined) delete (next as any)[key];
-    else (next as any)[key] = Array.isArray(value) ? [...value] : value;
+    else (next as any)[key] = key === 'runAsUser'
+      ? structuredClone(value) : Array.isArray(value) ? [...value] : value;
   }
   return next;
 }
@@ -3009,6 +3011,7 @@ export function addTask(params: {
   owner: ScheduleOwner;
   /** See ScheduledTask.ownerAccess: the creator held talk-only access. */
   ownerAccess?: 'talk';
+  runAsUser?: ScheduledTask['runAsUser'];
   parsed?: ParsedSchedule;
   repeat?: { times: number | null; completed: number };
   deliver?: 'origin' | 'local' | 'new-topic';
@@ -3038,6 +3041,14 @@ export function addTask(params: {
   if ((audit?.directTurn || audit?.personalRunAuthorizationActor)
     && !(params.larkAppId && authorityStore?.isInitialized(params.larkAppId))) {
     throw new Error('schedule_authority_unavailable');
+  }
+  if (params.runAsUser) {
+    if (params.owner.kind === 'human' && params.ownerAccess === 'talk') {
+      throw new Error('talker_schedule_identity_immutable');
+    }
+    if (params.larkAppId && params.runAsUser.larkAppId !== params.larkAppId) {
+      throw new Error('run_as_user_app_mismatch');
+    }
   }
   const resultDelivery = normalizeScheduleResultDelivery(params.resultDelivery);
   const privateDelivery = isSchedulePrivateDelivery(resultDelivery);
@@ -3128,6 +3139,7 @@ export function addTask(params: {
     creatorLarkAppId: params.creatorLarkAppId,
     owner: params.owner,
     ownerAccess: params.owner.kind === 'human' && params.ownerAccess === 'talk' ? 'talk' : undefined,
+    runAsUser: params.runAsUser,
     nextRunAt,
     repeat: params.repeat,
     // Delivery shape is now expressed by scope/rootMessageId. Persist only the
@@ -3186,6 +3198,7 @@ export function commitDelegatedTask(input: {
     throw new Error('schedule_authority_store_unavailable');
   }
   const params = input.params;
+  if (params.runAsUser) throw new Error('delegated_schedule_identity_immutable');
   const parsed = params.parsed ?? parseSchedule(params.schedule);
   const targets = scheduleStore.normalizeScheduleChatTargets({
     chatId: params.chatId,
@@ -3892,6 +3905,7 @@ export function toggleDelivery(id: string): {
 export function updateTask(
   id: string,
   updates: {
+    runAsUser?: ScheduledTask['runAsUser'] | null;
     name?: string;
     calendar?: string | null;
     calendarDayType?: import('../services/work-calendar.js').CalendarDayType | null;
@@ -3930,6 +3944,18 @@ export function updateTask(
   if (updates.creator && !taskAcceptsRecordedCreator(id, task.larkAppId)) {
     return { ok: false, error: 'creator_not_recordable' };
   }
+  if (updates.runAsUser != null) {
+    const appId = authorityAppId(task.larkAppId);
+    if (appId && authorityStore?.getRecord(appId, id)?.kind === 'delegated') {
+      return { ok: false, error: 'delegated_schedule_identity_immutable' };
+    }
+    if (task.ownerAccess === 'talk') {
+      return { ok: false, error: 'talker_schedule_identity_immutable' };
+    }
+    if (task.larkAppId && updates.runAsUser.larkAppId !== task.larkAppId) {
+      return { ok: false, error: 'run_as_user_app_mismatch' };
+    }
+  }
 
   let calendar: string | undefined;
   try { calendar = updates.calendar === undefined ? task.calendar : normalizeCalendarBinding(updates.calendar); }
@@ -3963,6 +3989,10 @@ export function updateTask(
     patch.lastCalendarCheck = undefined;
     eventPatch.calendar = calendar ?? null;
     eventPatch.lastCalendarCheck = null;
+  }
+  if (updates.runAsUser !== undefined) {
+    patch.runAsUser = updates.runAsUser ?? undefined;
+    eventPatch.runAsUser = updates.runAsUser ?? null;
   }
   if (updates.name !== undefined) patch.name = updates.name;
   if (updates.prompt !== undefined) patch.prompt = updates.prompt;

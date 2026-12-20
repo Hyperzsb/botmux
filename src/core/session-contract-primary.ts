@@ -15,8 +15,10 @@ export function registerSessionContractPrimary(
   facade: DurableSessionFacade,
   fence: (sessionId: string) => void,
   store?: Pick<DurableCoordinationStore, 'readSession'>,
-): void {
-  primaryFacades.set(appId, { facade, fence, store });
+): () => void {
+  const registration = { facade, fence, store };
+  primaryFacades.set(appId, registration);
+  return () => { if (primaryFacades.get(appId) === registration) primaryFacades.delete(appId); };
 }
 export function sessionContractPrimary(appId: string) { return primaryFacades.get(appId); }
 

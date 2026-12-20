@@ -52,6 +52,8 @@ const EXPECTED: ReadonlyArray<readonly [ProxyMethod, string, string, string]> = 
   ['PUT', '/api/bots/cli_a/lark-user-owner-fallback', '/api/bot-lark-user-owner-fallback', 'raw'],
   ['PUT', '/api/bots/cli_a/lark-bot-document-delivery', '/api/bot-lark-bot-document-delivery', 'json'],
   ['PUT', '/api/bots/cli_a/auto-avoid-approval', '/api/bot-auto-avoid-approval', 'raw'],
+  ['PUT', '/api/bots/cli_a/tool-identity', '/api/bot-tool-identity', 'raw'],
+  ['PUT', '/api/bots/cli_a/automation-identity', '/api/bot-automation-identity', 'raw'],
   ['GET', '/api/bots/cli_a/trigger-user-auth-status', '/api/bot-trigger-user-auth-status', 'none'],
   ['PUT', '/api/bots/cli_a/riff', '/api/bot-riff', 'raw'],
   ['PUT', '/api/bots/cli_a/herdr', '/api/bot-herdr', 'raw'],

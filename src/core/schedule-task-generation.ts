@@ -18,6 +18,7 @@ import type { ScheduledTask } from '../types.js';
  */
 export function scheduleTaskAuthorizationFingerprint(task: ScheduledTask): string {
   const claim = task.runAsClaim;
+  const runAsUser = task.runAsUser;
   return JSON.stringify([
     task.chatId ?? '',
     task.chatType ?? '',
@@ -27,6 +28,7 @@ export function scheduleTaskAuthorizationFingerprint(task: ScheduledTask): strin
     task.ownerUnionId ?? '',
     task.ownerAccess ?? '',
     claim ? [claim.larkAppId, claim.openId, claim.unionId] : null,
+    runAsUser ? [runAsUser.larkAppId, runAsUser.openId, runAsUser.unionId] : null,
   ]);
 }
 

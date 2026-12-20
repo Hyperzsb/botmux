@@ -25,7 +25,8 @@ vi.mock('../src/core/bytedcli-identity-renewal.js', () => ({
 }));
 vi.mock('../src/services/bytedcli-auth.js', () => ({
   renewBytedcliJwts: vi.fn(async () => null),
-  mintBytedcliJwts: vi.fn(async () => null),
+  mintBytedcliJwts: vi.fn(async () => ({ codeJwt: 'local-code-jwt' })),
+  mintByteCloudUserJwts: vi.fn(async () => null),
   beginBytedcliLogin: vi.fn(async () => ({ authUrl: 'https://cloud.example.test/local', completeToken: 'tok' })),
   bytedcliHomeFor: (openId: string) => join(dir, 'bytedcli-home', openId),
   bytedcliLoginFingerprint: () => undefined,
@@ -47,6 +48,7 @@ vi.mock('../src/services/cli-auth-epoch.js', () => ({
 }));
 vi.mock('../src/services/lark-cli-auth.js', () => ({
   resolveLarkCliHomeForTurn: vi.fn(async () => null),
+  materializeLarkCliHomeForSession: vi.fn(async () => null),
   pendingLarkCliChallenge: vi.fn(() => null),
   beginLarkCliLogin: vi.fn(async () => ({ authUrl: 'https://example.test/local-lark-device' })),
 }));
@@ -58,6 +60,7 @@ const {
   TRANSIENT_REFUSAL_RETRY_INTERVAL_MS,
   TRANSIENT_REFUSAL_MAX_RETRIES,
   TRANSIENT_REFUSAL_WAIT_CAP_MS,
+  TRANSIENT_REFUSAL_TTL_MS,
   NOT_AUTHORIZED_RETRY_INTERVAL_MS,
   NOT_AUTHORIZED_MAX_RETRIES,
 } = await import('../src/core/turn-cli-identity.js');
@@ -234,6 +237,25 @@ describe('transient platform refusal within a turn', () => {
     await retry();
     expect(grantCalls).toBe(2);
     later(NOT_AUTHORIZED_RETRY_INTERVAL_MS);
+    await retry();
+    expect(grantCalls).toBe(3);
+    expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='cloud-jwt'");
+  });
+
+  it('a retry that reaches consent state publishes it and uses the longer consent interval', async () => {
+    responses = [NETWORK_DOWN, CONSENT_MISSING, GRANTED];
+    await prepare();
+    const transient = current();
+    later();
+    await retry();
+    expect(grantCalls).toBe(2);
+    expect(current()).not.toBe(transient);
+    expect(current()).toContain('[reason=platform_consent_missing]');
+    expect(current()).not.toContain('https://');
+    later(NOT_AUTHORIZED_RETRY_INTERVAL_MS - 1);
+    await retry();
+    expect(grantCalls).toBe(2);
+    later(1);
     await retry();
     expect(grantCalls).toBe(3);
     expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='cloud-jwt'");
@@ -419,20 +441,13 @@ describe('transient platform refusal within a turn: concurrency and policy', () 
     expect(TRANSIENT_REFUSAL_WAIT_CAP_MS).toBeGreaterThan(TOTAL_BUDGET_MS);
   });
 
-  it('a policy changed mid-turn ends the re-asks instead of fetching under the old one', async () => {
+  it('a live policy change does not replace the credential source frozen for this turn', async () => {
     responses = [NETWORK_DOWN, GRANTED];
     await prepare();
     const nowLocal = { ...config, triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, tools: ['bytedcli'], credentialSource: 'local' }) };
     await retry(nowLocal);
-    expect(grantCalls).toBe(1);
-    await retry();
-    expect(grantCalls).toBe(1);
-    const off = { ...config, triggerUserAuth: undefined };
-    responses = [NETWORK_DOWN, GRANTED];
-    await prepare();
-    await retry(off);
     expect(grantCalls).toBe(2);
-    expect(current()).toContain("BOTMUX_IDENTITY_MODE='denied'");
+    expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='cloud-jwt'");
   });
 
   it('a revocation of the person\'s credentials during the turn ends the re-asks', async () => {
@@ -456,11 +471,12 @@ describe('transient platform refusal within a turn: concurrency and policy', () 
     expect(current()).not.toContain('cloud-jwt');
   });
 
-  // ─── The in-flight window: the policy is re-read AFTER the platform answers ───
+  // ─── The in-flight window: live policy cannot alter frozen admission ───
   //
-  // Dashboard replaces the whole bot config object, so a snapshot cannot observe
-  // an edit made while an attempt is waiting on the platform. These cases hold
-  // the platform request open, change the policy, then release it.
+  // These compatibility arguments used to re-read Dashboard policy after the
+  // provider returned. They are deliberately ignored now: source, principal and
+  // tool scope belong to the identity turn. These cases hold the provider open,
+  // mutate the live policy, then prove the frozen request still wins.
 
   /** Prepare a turn, start a re-ask and hold it in flight; returns the release. */
   const startHeldRetry = async (opts: { botConfig?: any; currentPolicy: () => any }) => {
@@ -479,65 +495,57 @@ describe('transient platform refusal within a turn: concurrency and policy', () 
   it.each([
     localPolicy,
     () => parseTriggerUserAuthConfig({ enabled: true, credentialSource: { default: 'platform', bytecloud: 'local' } }),
-  ])('does not write a grant acquired while ByteCloud was switched to local credentials', async toLocal => {
+  ])('keeps the frozen platform source when the live bot is switched to local credentials', async toLocal => {
     let policy = platformPolicy();
     const { release, pending } = await startHeldRetry({ currentPolicy: () => policy });
     policy = toLocal();        // operator switches ByteCloud mid-flight
-    const before = current();
     release(GRANTED);
     await pending;
-    expect(current()).not.toContain('cloud-jwt');
-    expect(current()).toBe(before);   // the turn keeps the refusal it had
+    expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='cloud-jwt'");
   });
 
-  it('does not write a grant acquired while the tool was taken out of the policy', async () => {
+  it('keeps the frozen tool scope when the live policy removes the tool', async () => {
     let policy = platformPolicy();
     const { release, pending } = await startHeldRetry({ currentPolicy: () => policy });
     policy = toolOffPolicy();   // bytedcli no longer governed
-    const before = current();
     release(GRANTED);
     await pending;
-    expect(current()).not.toContain('cloud-jwt');
-    expect(current()).toBe(before);
+    expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='cloud-jwt'");
   });
 
-  it('does not write a grant acquired while the whole policy was switched off', async () => {
+  it('keeps the frozen admission when the live policy is switched off', async () => {
     let policy: any = platformPolicy();
     const { release, pending } = await startHeldRetry({ currentPolicy: () => policy });
     policy = undefined;         // triggerUserAuth.enabled = false
-    const before = current();
     release(GRANTED);
     await pending;
-    expect(current()).not.toContain('cloud-jwt');
-    expect(current()).toBe(before);
+    expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='cloud-jwt'");
   });
 
-  it('stops asking (and drops the entry) when the bot no longer governs the tool', async () => {
+  it('continues resolving the frozen source when the live bot no longer governs the tool', async () => {
     let policy: any = platformPolicy();
     const { release, pending } = await startHeldRetry({ currentPolicy: () => policy });
     policy = localPolicy();
-    release(GRANTED);
+    release(NETWORK_DOWN);
     await pending;
-    // The entry is gone: a later call must not re-ask at all.
-    const callsBefore = grantCalls;
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => BINDING,
+      resolveUnionId: async () => 'on_alice',
+      requestGrant: async () => { grantCalls++; return GRANTED as any; },
+    });
     later();
     await retry(config, () => policy);
-    expect(grantCalls).toBe(callsBefore);
+    expect(grantCalls).toBe(3);
+    expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='cloud-jwt'");
   });
 
-  it('a bot config reader that throws (bot removed) is treated as no longer governed', async () => {
-    // Both windows refuse. Before an attempt: no platform call is made at all.
+  it('a throwing compatibility policy reader cannot cancel a frozen broker entry', async () => {
     responses = [NETWORK_DOWN, GRANTED];
     await prepare();
-    const before = current();
     const throwing = () => { throw new Error('Bot not registered: cli_bot'); };
     await retry(config, throwing);
-    expect(grantCalls).toBe(1);
-    expect(current()).toBe(before);
-    // And a later call cannot revive it: the entry was dropped.
-    await retry(config, () => platformPolicy());
-    expect(grantCalls).toBe(1);
-    expect(current()).toBe(before);
+    expect(grantCalls).toBe(2);
+    expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='cloud-jwt'");
   });
 
   it('still writes the grant when the source was switched to auto mid-flight', async () => {
@@ -604,6 +612,14 @@ describe('transient platform refusal within a turn: concurrency and policy', () 
     expect(current()).toContain("BOTMUX_IDENTITY_MODE='denied'");
   });
 
+  it('stops re-asking once the turn TTL has passed', async () => {
+    responses = [NETWORK_DOWN];
+    await prepare();
+    later(TRANSIENT_REFUSAL_TTL_MS + 1);
+    await retry();
+    expect(grantCalls).toBe(1);
+  });
+
   it('the single-file model publishes the refusal as before and registers nothing', async () => {
     responses = [NETWORK_DOWN, GRANTED];
     await publishTurnCliIdentity({
@@ -635,7 +651,7 @@ describe('the Meego switch on the retry path', () => {
     expect(body).not.toContain('BOTMUX_MEEGO_HOME');
   });
 
-  it('the live policy decides: Meego switched off during the wait leaves no Meego store', async () => {
+  it('the frozen admission decides: Meego switched off during the wait still carries the Meego store', async () => {
     responses = [NETWORK_DOWN, GRANTED];
     const on = { ...config, triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: ['bytecloud', 'meego'], credentialSource: 'platform' }) };
     await publishTurnCliIdentity({
@@ -643,7 +659,7 @@ describe('the Meego switch on the retry path', () => {
     });
     await retry(on, () => parseTriggerUserAuthConfig({ enabled: true, capabilities: ['bytecloud'], credentialSource: 'platform' }));
     expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='cloud-jwt'");
-    expect(current()).not.toContain('BOTMUX_MEEGO_HOME');
+    expect(current()).toContain('BOTMUX_MEEGO_HOME=');
   });
 
   it('meego on: the recovered platform grant carries the person\'s Meego store', async () => {
@@ -692,12 +708,14 @@ describe('transient local bytedcli refusal within a turn', () => {
     triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, tools: ['bytedcli'], credentialSource: 'auto' }) ?? undefined,
   } as any;
 
-  let mintBytedcliJwts: ReturnType<typeof vi.fn>;
+  let mintByteCloudUserJwts: ReturnType<typeof vi.fn>;
 
   beforeEach(async () => {
     const provider = await import('../src/services/bytedcli-auth.js');
-    mintBytedcliJwts = vi.mocked(provider.mintBytedcliJwts);
-    mintBytedcliJwts.mockReset();
+    mintByteCloudUserJwts = vi.mocked(provider.mintByteCloudUserJwts);
+    mintByteCloudUserJwts.mockReset();
+    vi.mocked(provider.mintBytedcliJwts).mockReset();
+    vi.mocked(provider.mintBytedcliJwts).mockResolvedValue({ codeJwt: 'local-code-jwt' });
     localTrackRenewal.mockClear();
     __setPlatformCredentialDepsForTest({ readBinding: () => null });
   });
@@ -708,29 +726,29 @@ describe('transient local bytedcli refusal within a turn', () => {
   } as any);
 
   it('recovers a local provider_unavailable turn after cooldown and registers renewal', async () => {
-    mintBytedcliJwts
+    mintByteCloudUserJwts
       .mockRejectedValueOnce(new Error('bytedcli authorization service unavailable (status)'))
-      .mockResolvedValueOnce({ cloudJwt: 'local-recovered-jwt', codeJwt: 'local-code-jwt' });
+      .mockResolvedValueOnce({ cn: 'local-recovered-jwt' });
 
     const validateBeforeWrite = vi.fn(() => true);
     const outcomes = await prepareLocal({ validateBeforeWrite });
     expect(outcomes.find(o => o.tool === 'bytedcli')?.state).toBe('unavailable');
     expect(current()).toContain("BOTMUX_IDENTITY_MODE='denied'");
     expect(current()).toContain('[reason=provider_unavailable]');
-    expect(mintBytedcliJwts).toHaveBeenCalledTimes(1);
+    expect(mintByteCloudUserJwts).toHaveBeenCalledTimes(1);
 
     // Cooldown prevents hammering a local CLI immediately after a 30s timeout.
     await retry(localConfig);
     later(TRANSIENT_REFUSAL_RETRY_INTERVAL_MS - 1);
     await retry(localConfig);
-    expect(mintBytedcliJwts).toHaveBeenCalledTimes(1);
+    expect(mintByteCloudUserJwts).toHaveBeenCalledTimes(1);
 
     // Once cooldown elapses, the next call in the same turn recovers transparently.
     later(1);
     await retry(localConfig);
-    expect(mintBytedcliJwts).toHaveBeenCalledTimes(2);
-    expect(current()).toContain("BOTMUX_IDENTITY_MODE='user'");
-    expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='local-recovered-jwt'");
+    expect(mintByteCloudUserJwts).toHaveBeenCalledTimes(2);
+    expect(current()).toContain("BOTMUX_IDENTITY_MODE='bytedcli-user'");
+    expect(current()).toContain("BYTECLOUD_CLI_API_JWT_TOKEN_CN='local-recovered-jwt'");
     expect(current('codebase')).not.toContain("BOTMUX_IDENTITY_MODE='denied'");
     expect(localTrackRenewal).toHaveBeenCalledTimes(1);
     const renewalFence = localTrackRenewal.mock.calls.at(-1)![0].validateBeforeWrite;
@@ -741,14 +759,14 @@ describe('transient local bytedcli refusal within a turn', () => {
     // Recovered: no further mints on later calls.
     later();
     await retry(localConfig);
-    expect(mintBytedcliJwts).toHaveBeenCalledTimes(2);
+    expect(mintByteCloudUserJwts).toHaveBeenCalledTimes(2);
   });
 
   it('passes the publication fence to renewal after an initial local mint', async () => {
-    mintBytedcliJwts.mockResolvedValueOnce({ cloudJwt: 'initial-local-jwt' });
+    mintByteCloudUserJwts.mockResolvedValueOnce({ cn: 'initial-local-jwt' });
     const validateBeforeWrite = vi.fn(() => true);
     await prepareLocal({ validateBeforeWrite });
-    expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='initial-local-jwt'");
+    expect(current()).toContain("BYTECLOUD_CLI_API_JWT_TOKEN_CN='initial-local-jwt'");
     const renewalFence = localTrackRenewal.mock.calls.at(-1)![0].validateBeforeWrite;
     expect(renewalFence()).toBe(true);
     validateBeforeWrite.mockReturnValue(false);
@@ -756,55 +774,55 @@ describe('transient local bytedcli refusal within a turn', () => {
   });
 
   it('stops retrying after TRANSIENT_REFUSAL_MAX_RETRIES while the local provider stays unavailable', async () => {
-    mintBytedcliJwts.mockRejectedValue(new Error('bytedcli authorization service unavailable (status)'));
+    mintByteCloudUserJwts.mockRejectedValue(new Error('bytedcli authorization service unavailable (status)'));
     await prepareLocal();
     for (let i = 0; i < TRANSIENT_REFUSAL_MAX_RETRIES + 3; i++) {
       later();
       await retry(localConfig);
     }
-    expect(mintBytedcliJwts).toHaveBeenCalledTimes(1 + TRANSIENT_REFUSAL_MAX_RETRIES);
+    expect(mintByteCloudUserJwts).toHaveBeenCalledTimes(1 + TRANSIENT_REFUSAL_MAX_RETRIES);
     expect(current()).toContain('[reason=provider_unavailable]');
   });
 
   it('paces the next local retry from when a slow failing mint finishes, not when it started', async () => {
-    mintBytedcliJwts.mockRejectedValueOnce(new Error('initial timeout'));
+    mintByteCloudUserJwts.mockRejectedValueOnce(new Error('initial timeout'));
     await prepareLocal();
     later();
-    mintBytedcliJwts.mockImplementationOnce(async () => {
+    mintByteCloudUserJwts.mockImplementationOnce(async () => {
       later(TOTAL_BUDGET_MS);
       throw new Error('second 30s timeout');
     });
     await retry(localConfig);
-    expect(mintBytedcliJwts).toHaveBeenCalledTimes(2);
+    expect(mintByteCloudUserJwts).toHaveBeenCalledTimes(2);
 
     // Immediately after the 30s failure finishes, cooldown still holds.
-    mintBytedcliJwts.mockResolvedValueOnce({ cloudJwt: 'recovered-after-cooldown' });
+    mintByteCloudUserJwts.mockResolvedValueOnce({ cn: 'recovered-after-cooldown' });
     later(TRANSIENT_REFUSAL_RETRY_INTERVAL_MS - 1);
     await retry(localConfig);
-    expect(mintBytedcliJwts).toHaveBeenCalledTimes(2);
+    expect(mintByteCloudUserJwts).toHaveBeenCalledTimes(2);
 
     later(1);
     await retry(localConfig);
-    expect(mintBytedcliJwts).toHaveBeenCalledTimes(3);
-    expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='recovered-after-cooldown'");
+    expect(mintByteCloudUserJwts).toHaveBeenCalledTimes(3);
+    expect(current()).toContain("BYTECLOUD_CLI_API_JWT_TOKEN_CN='recovered-after-cooldown'");
   });
 
   it('replaces provider_unavailable with not_authorized (or unattended) and stops when the recovered provider reports no login', async () => {
-    mintBytedcliJwts
+    mintByteCloudUserJwts
       .mockRejectedValueOnce(new Error('bytedcli authorization service unavailable (status)'))
       .mockResolvedValueOnce(null);
     await prepareLocal();
     later();
     await retry(localConfig);
-    expect(mintBytedcliJwts).toHaveBeenCalledTimes(2);
+    expect(mintByteCloudUserJwts).toHaveBeenCalledTimes(2);
     expect(current()).toContain('[reason=not_authorized]');
     later();
     await retry(localConfig);
-    expect(mintBytedcliJwts).toHaveBeenCalledTimes(2);
+    expect(mintByteCloudUserJwts).toHaveBeenCalledTimes(2);
 
     // Unattended turn transitions to [reason=unattended] and stops.
     const scheduled = 'schedule:job2:22222222-2222-2222-2222-222222222222';
-    mintBytedcliJwts
+    mintByteCloudUserJwts
       .mockRejectedValueOnce(new Error('bytedcli authorization service unavailable (status)'))
       .mockResolvedValueOnce(null);
     await prepareLocal({ turnId: scheduled });
@@ -817,50 +835,52 @@ describe('transient local bytedcli refusal within a turn', () => {
     await retryTransientTurnIdentity({
       sessionDataDir: dir, sessionId: SESSION, turnId: scheduled, tool: 'bytedcli', botConfig: localConfig,
     });
-    expect(mintBytedcliJwts).toHaveBeenCalledTimes(4);
+    expect(mintByteCloudUserJwts).toHaveBeenCalledTimes(4);
   });
 
-  it('drops the retry entry when authEpoch changes, validateBeforeWrite fails, or policy switches away from local', async () => {
+  it('drops the retry entry when authEpoch changes or validateBeforeWrite fails; frozen policy survives', async () => {
     // 1. authEpoch bump (logout / revoke) ends retries.
-    mintBytedcliJwts
+    mintByteCloudUserJwts
       .mockRejectedValueOnce(new Error('unavailable'))
-      .mockResolvedValue({ cloudJwt: 'should-not-write' });
+      .mockResolvedValue({ cn: 'should-not-write' });
     await prepareLocal();
     authEpoch = 1;
     later();
     await retry(localConfig);
-    expect(mintBytedcliJwts).toHaveBeenCalledTimes(1);
+    expect(mintByteCloudUserJwts).toHaveBeenCalledTimes(1);
     expect(current()).toContain('[reason=provider_unavailable]');
 
-    // 2. Policy switched to platform mid-turn drops retries.
+    // 2. Policy switched to platform mid-turn: the frozen local source still resolves.
     authEpoch = 0;
-    mintBytedcliJwts.mockReset();
-    mintBytedcliJwts
+    mintByteCloudUserJwts.mockReset();
+    mintByteCloudUserJwts
       .mockRejectedValueOnce(new Error('unavailable'))
-      .mockResolvedValue({ cloudJwt: 'should-not-write' });
+      .mockResolvedValue({ cn: 'should-not-write' });
     await prepareLocal();
     const platformOnly = parseTriggerUserAuthConfig({ enabled: true, tools: ['bytedcli'], credentialSource: 'platform' });
     later();
     await retry(localConfig, () => platformOnly);
-    expect(mintBytedcliJwts).toHaveBeenCalledTimes(1);
+    expect(mintByteCloudUserJwts).toHaveBeenCalledTimes(2);
+    expect(current()).toContain("BYTECLOUD_CLI_API_JWT_TOKEN_CN='should-not-write'");
 
-    // 3. Auto host bound to platform mid-turn drops local retries.
-    mintBytedcliJwts.mockReset();
-    mintBytedcliJwts
+    // 3. Auto host bound to platform mid-turn: the frozen local fallback still resolves.
+    mintByteCloudUserJwts.mockReset();
+    mintByteCloudUserJwts
       .mockRejectedValueOnce(new Error('unavailable'))
-      .mockResolvedValue({ cloudJwt: 'should-not-write' });
+      .mockResolvedValue({ cn: 'should-not-write' });
     await prepareLocal({ botConfig: autoConfig });
     __setPlatformCredentialDepsForTest({ readBinding: () => BINDING });
     later();
     await retry(autoConfig);
-    expect(mintBytedcliJwts).toHaveBeenCalledTimes(1);
+    expect(mintByteCloudUserJwts).toHaveBeenCalledTimes(2);
+    expect(current()).toContain("BYTECLOUD_CLI_API_JWT_TOKEN_CN='should-not-write'");
 
     // 4. validateBeforeWrite turning false prevents writing the recovered credential.
     __setPlatformCredentialDepsForTest({ readBinding: () => null });
-    mintBytedcliJwts.mockReset();
-    mintBytedcliJwts
+    mintByteCloudUserJwts.mockReset();
+    mintByteCloudUserJwts
       .mockRejectedValueOnce(new Error('unavailable'))
-      .mockResolvedValueOnce({ cloudJwt: 'fenced-jwt' });
+      .mockResolvedValueOnce({ cn: 'fenced-jwt' });
     let admitted = true;
     await prepareLocal({ validateBeforeWrite: () => admitted });
     admitted = false;
@@ -871,14 +891,14 @@ describe('transient local bytedcli refusal within a turn', () => {
   });
 
   it('does not register local retries for single-file storage or delegated turns', async () => {
-    mintBytedcliJwts.mockRejectedValueOnce(new Error('unavailable')).mockResolvedValue({ cloudJwt: 'x' });
+    mintByteCloudUserJwts.mockRejectedValueOnce(new Error('unavailable')).mockResolvedValue({ cn: 'x' });
     await prepareLocal({ storageModel: 'single' });
     later();
     await retry(localConfig);
-    expect(mintBytedcliJwts).toHaveBeenCalledTimes(1);
+    expect(mintByteCloudUserJwts).toHaveBeenCalledTimes(1);
 
-    mintBytedcliJwts.mockReset();
-    mintBytedcliJwts.mockRejectedValueOnce(new Error('unavailable')).mockResolvedValue({ cloudJwt: 'x' });
+    mintByteCloudUserJwts.mockReset();
+    mintByteCloudUserJwts.mockRejectedValueOnce(new Error('unavailable')).mockResolvedValue({ cn: 'x' });
     await prepareLocal({
       delegatedIdentity: {
         credentialOpenId: ALICE, targetOpenId: 'ou_bob', unionId: 'on_alice',
@@ -887,6 +907,6 @@ describe('transient local bytedcli refusal within a turn', () => {
     });
     later();
     await retry(localConfig);
-    expect(mintBytedcliJwts).toHaveBeenCalledTimes(1);
+    expect(mintByteCloudUserJwts).toHaveBeenCalledTimes(1);
   });
 });

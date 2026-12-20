@@ -17,6 +17,7 @@ const MODEL_DISPLAY_NAMES: Record<string, string> = {
 
 vi.mock('../src/bot-registry.js', () => ({
   resolveUsageDisplay: () => 'off',
+  DEFAULT_COST_DISPLAY: 'off',
   getBot: (appId: string) => ({
     config: {
       modelDisplayNames: appId === 'cli_model_display_test' ? MODEL_DISPLAY_NAMES : undefined,

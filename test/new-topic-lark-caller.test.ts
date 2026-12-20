@@ -65,9 +65,13 @@ const originCaller = new Function('msg', 'ds', 'currentGatewayCallerOpenId', ori
 const gatewayCaller = compile(extract(gateway, 'currentGatewayCallerOpenId'), 'currentGatewayCallerOpenId', {
   pickTurnReplyTarget: (session, turnId) => session.replyTargets?.[turnId],
 });
-const gateStart = ipc.indexOf('  const sender = delegated?.targetOpenId ?? originSender;');
+const gateStart = ipc.indexOf('  const sender = delegated?.targetOpenId');
 const gateSource = ipc.slice(gateStart, ipc.indexOf('  const cached =', gateStart));
-const larkSenderGate = new Function('delegated', 'originSender', 'jsonRes', 'res', 'ephemeralWorkflow', gateSource + '; return {status:200,sender};');
+const larkSenderGate = new Function(
+  'delegated', 'originSender', 'selectedManagedUser', 'turnId', 'jsonRes', 'res',
+  'ephemeralWorkflow', 'logOriginAuthRefusal', 'params', 'ds',
+  gateSource + '; return {status:200,sender};',
+);
 const callerSource = extract(daemon, 'startAutoWorktreePending');
 
 const helperSource = extract(card, 'runAutoWorktreeCommit');
@@ -214,7 +218,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
         send: (value: any) => {msg=value;}});
       const callerOpenId=originCaller(msg,ds,gatewayCaller);
       ds.managedTurnOrigin = {turnId, trustedCaller:msg.trustedCaller,callerOpenId};
-      const decision=larkSenderGate(undefined,callerOpenId,(_res: any,status: number,body: any)=>({status,...body}),{},false);
+      const decision=larkSenderGate(undefined,callerOpenId,undefined,turnId,(_res: any,status: number,body: any)=>({status,...body}),{},false,undefined,{sessionId:'test-session'},ds);
       const probe={prepared, trustedCallerAtFork:trustedCaller??null,
         publishedTrustedCaller:msg.trustedCaller, callerAfterPublication:callerOpenId??null,
         replyTargetSender:ds.session.replyTargets[turnId].senderOpenId,
@@ -255,7 +259,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     assert.equal(ds.pendingPrompt, 'new ticket', 'failure retains the opening message');
     assert.equal(errors.length, 1, name + ': failure is logged');
   } else {
-    assert.equal(errors.length, 0, name + ': no unexpected error');
+    assert.equal(errors.length, 0, name + ': no unexpected error: ' + errors.join(' | '));
     assert.equal(ds.pendingRepo, false);
   }
   if (options.fallback) assert.equal(ds.session.autoWorktreeFallbackDir, '/test/base');

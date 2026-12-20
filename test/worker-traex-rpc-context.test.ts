@@ -16,6 +16,7 @@ import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { parseScheduledTurnId } from '../src/core/scheduled-turn-provenance.js';
 import { botInjectedEnv } from '../src/core/env-policy.js';
+import { triggerUserAuthApplies } from '../src/services/trigger-user-auth.js';
 
 const prompt = (role: string, text: string) =>
   `<role>${role}</role>\n\n<user_message>${text}</user_message>`;
@@ -478,6 +479,8 @@ function engageHarness(opts: {
   // on genuine missing dependencies.
   base.validatedLaunchEnv = loadWorkerFunction('validatedLaunchEnv', scope);
   base.prepareIsolatedCodexRpcHome = loadWorkerFunction('prepareIsolatedCodexRpcHome', scope);
+  base.triggerUserAuthApplies = triggerUserAuthApplies;
+  base.identityPolicyForSpawn = loadWorkerFunction('identityPolicyForSpawn', scope);
   const engage = loadWorkerFunction<(cfg: any) => Promise<string>>('engageCodexRpc', scope);
   const cfg: any = {
     type: 'init', cliId: 'traex', sessionId: 'sid', larkAppId: 'app', chatId: 'oc', rootMessageId: 'om_root',

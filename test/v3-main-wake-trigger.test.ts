@@ -65,6 +65,7 @@ vi.mock('../src/core/worker-pool.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/core/worker-pool.js')>();
   return {
   forkWorker: (...args: any[]) => mockForkWorker(...args),
+  prepareExternalTurnIdentity: vi.fn(async () => {}),
   sendWorkerInput: (ds: any, payload: any, turnId?: string, opts: any = {}) => {
     sentInputs.calls.push({ turnId, opts });
     if (sentInputs.refuse) return false;
