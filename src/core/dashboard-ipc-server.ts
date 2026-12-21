@@ -2839,6 +2839,9 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
     const liveAppId = ds.larkAppId;
     const dataDir = config.session.dataDir;
     const currentPolicy = () => getBot(liveAppId).config.triggerUserAuth;
+    const currentBotConfig = () => {
+      try { return getBot(liveAppId).config; } catch { return undefined; }
+    };
     const worker = ds.worker;
     const originCapability = ds.managedTurnOrigin?.capability;
     const callerOpenId = initialOrigin?.callerOpenId;
@@ -2914,7 +2917,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
     if (env && credential && !delegation) {
       const refresh = {
         sessionDataDir: dataDir, sessionId, turnId: speakerTurnId, speakerOpenId: choice.speaker?.openId,
-        currentPolicy, executionStillCurrent, waitMs: grantDeadline - Date.now(),
+        currentPolicy, currentBotConfig, executionStillCurrent, waitMs: grantDeadline - Date.now(),
       };
       const credentials = tool === 'bitscli' ? ['default', 'codebase'] as const : [credential] as const;
       const renewals = await Promise.all(credentials.map(credential => refreshExpiredPlatformBytedcli({ ...refresh, credential })));
@@ -2954,7 +2957,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
     if (env && tool === 'lark-cli') {
       const renewed = await refreshPlatformLarkGrant({
         sessionDataDir: dataDir, sessionId, turnId: speakerTurnId, speakerOpenId: choice.speaker?.openId,
-        currentPolicy, executionStillCurrent, waitMs: grantDeadline - Date.now(),
+        currentPolicy, currentBotConfig, executionStillCurrent, waitMs: grantDeadline - Date.now(),
       });
       if (renewed === 'superseded' || (renewed !== 'untracked' && !executionStillCurrent())) {
         if (botActorOwnerRequired) clearConfiguredBotOwnerTurnIdentity(sessionId, identityTurnId);
@@ -7966,6 +7969,14 @@ async function handleProviderAuthRequest(
   const { turnId: executionTurnId, capability, dispatchAttempt } = origin;
   const dataDir = config.session.dataDir;
   const currentPolicy = () => internal?internalToolCredentialPolicy(getBot(ds.larkAppId).config,provider==='lark-cli'?'lark-cli':'bytedcli'):getBot(ds.larkAppId).config.triggerUserAuth;
+  const currentBotConfig = () => {
+    try {
+      const live = getBot(ds.larkAppId).config;
+      return internal
+        ? { ...live, triggerUserAuth: internalToolCredentialPolicy(live, provider === 'lark-cli' ? 'lark-cli' : 'bytedcli') }
+        : live;
+    } catch { return undefined; }
+  };
   const botActorOwnerExecutionStillCurrent = () => {
     if(internal&&!internal.current())return false;
     if (!botActorOwner) return true;
@@ -7999,7 +8010,7 @@ async function handleProviderAuthRequest(
     const routeDeadline = Date.now() + PROVIDER_AUTH_REQUEST_ROUTE_BUDGET_MS;
     const grantDeadline = Math.min(routeDeadline, Date.now() + GRANT_WAIT_CAP_MS);
     const larkRefresh = { sessionDataDir: dataDir, sessionId, turnId: publishedTurnId, speakerOpenId: openId,
-      currentPolicy, executionStillCurrent };
+      currentPolicy, currentBotConfig, executionStillCurrent };
     const larkAuthorization = provider === 'lark-cli' ? platformLarkAuthorization(larkRefresh) : undefined;
     const larkAuthorizationFence = larkAuthorization?.stillAllowed;
     const refuseStaleLarkAuthorization = () => jsonRes(res, 403, { ok: false, error: 'current_actor_unverified' });
@@ -8010,7 +8021,7 @@ async function handleProviderAuthRequest(
       const deadline = afterPlatformReady ? Math.min(routeDeadline, Date.now() + GRANT_WAIT_CAP_MS) : grantDeadline;
       return refreshExpiredPlatformBytedcli({
         sessionDataDir: dataDir, sessionId, turnId: publishedTurnId, speakerOpenId: openId,
-        currentPolicy, executionStillCurrent, waitMs: deadline - Date.now(), force: afterPlatformReady,
+        currentPolicy, currentBotConfig, executionStillCurrent, waitMs: deadline - Date.now(), force: afterPlatformReady,
       });
     };
     const renewalUnavailable = (superseded: boolean) => jsonRes(res, 200, { ok: true, provider, status: 'unavailable',

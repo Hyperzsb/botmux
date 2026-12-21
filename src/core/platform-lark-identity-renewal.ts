@@ -3,10 +3,14 @@ import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
 import type { TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 import type { BotConfig } from '../bot-registry.js';
 import { recallProvenIdentitySnapshot, writeSessionIdentity, type LarkCliIdentity, type ProvenIdentitySnapshot } from './cli-identity.js';
-import { policyFromConfig } from './identity-policy.js';
 import { getLarkToolDelegation } from './lark-tool-delegation.js';
+import {
+  livePlatformPublicationConfig,
+  platformCredentialDecisionStillAllowed,
+  platformPublicationCaller,
+  type PlatformPublicationAuthorization,
+} from './platform-publication-auth.js';
 import { activePlatformCredentialBindingKey, platformBindingUrlForTransport, resolvePlatformIdentity, type PlatformIdentityResolution } from './platform-credential-source.js';
-import { allowsPersonalIdentityForTurn } from './workflow-event-turn.js';
 
 type PlatformLarkAuthority = Pick<Extract<PlatformIdentityResolution, { state: 'granted' }>, 'bindingKey' | 'unionId' | 'expiresAt'>;
 
@@ -14,9 +18,12 @@ interface LarkPublicationContext {
   sessionDataDir: string;
   sessionId: string;
   turnId: string;
+  /** Credential principal (fixed user / delegated target / sender). */
   senderOpenId: string;
   botConfig: BotConfig;
   validateBeforeWrite?: () => boolean;
+  /** Frozen admission facts; caller identity can differ from senderOpenId. */
+  authorization?: PlatformPublicationAuthorization;
 }
 
 type LarkRenewalFailure = 'unavailable' | 'denied' | 'not_authorized' | 'consent_missing';
@@ -25,6 +32,8 @@ interface LarkPublication extends LarkPublicationContext, PlatformLarkAuthority 
   identity: LarkCliIdentity;
   snapshot: ProvenIdentitySnapshot;
   authEpoch: number;
+  /** Union-id revocation epoch captured with the publication. */
+  unionIdEpoch?: number;
   retryAfter: number;
   failure?: LarkRenewalFailure;
   inFlight?: { forced: boolean; promise: Promise<void> };
@@ -36,6 +45,8 @@ interface LarkRenewalContext {
   turnId: string;
   speakerOpenId?: string;
   currentPolicy: () => TriggerUserAuthConfig | undefined;
+  /** Live bot config reader; when present it supersedes currentPolicy. */
+  currentBotConfig?: () => BotConfig | undefined;
   executionStillCurrent: () => boolean;
 }
 
@@ -53,7 +64,7 @@ export function writeProvenPlatformLarkIdentity(
   const snapshot = recallProvenIdentitySnapshot(sessionDataDir, sessionId, turnId, 'lark-cli')!;
   publications.set(snapshot, {
     ...context, identity, snapshot, unionId: grant.unionId, bindingKey: grant.bindingKey, expiresAt: grant.expiresAt,
-    authEpoch: readCliAuthEpoch(senderOpenId), retryAfter: 0,
+    authEpoch: readCliAuthEpoch(senderOpenId), unionIdEpoch: readCliAuthEpoch(grant.unionId), retryAfter: 0,
   });
 }
 
@@ -64,16 +75,29 @@ function currentPublication({ sessionDataDir, sessionId, turnId }: LarkRenewalCo
 
 function larkPublicationStillAllowed(entry: LarkPublication, args: LarkRenewalContext): boolean {
   try {
+    const live = livePlatformPublicationConfig(entry.botConfig, {
+      currentPolicy: args.currentPolicy, currentBotConfig: args.currentBotConfig,
+    });
+    if (!live) return false;
     const { sessionDataDir, sessionId, turnId } = entry;
-    if (args.speakerOpenId !== entry.senderOpenId || currentPublication(args) !== entry
+    if (args.speakerOpenId !== platformPublicationCaller(entry.authorization, entry.senderOpenId)
+      || currentPublication(args) !== entry
       || getLarkToolDelegation(sessionDataDir, sessionId, turnId)
       || readCliAuthEpoch(entry.senderOpenId) !== entry.authEpoch
-      || activePlatformCredentialBindingKey(platformBindingUrlForTransport(entry.botConfig.larkTransport)) !== entry.bindingKey
+      || (entry.unionIdEpoch !== undefined && readCliAuthEpoch(entry.unionId) !== entry.unionIdEpoch)
+      || activePlatformCredentialBindingKey(platformBindingUrlForTransport(live.botConfig.larkTransport)) !== entry.bindingKey
       || entry.validateBeforeWrite?.() === false || !args.executionStillCurrent()) return false;
-    const policy = args.currentPolicy();
-    const effective = policyFromConfig(policy);
-    return allowsPersonalIdentityForTurn(turnId, policy)
-      && effective.capabilities.has('lark-user') && effective.credentialSources['lark-user'] !== 'local';
+    return platformCredentialDecisionStillAllowed({
+      tool: 'lark-cli',
+      ...(entry.authorization ? { authorization: entry.authorization } : {}),
+      credentialOpenId: entry.senderOpenId,
+      credentialUnionId: entry.unionId,
+      botConfig: entry.botConfig,
+      currentPolicy: args.currentPolicy,
+      ...(args.currentBotConfig ? { currentBotConfig: args.currentBotConfig } : {}),
+      liveConfig: live,
+      sessionDataDir, sessionId, turnId,
+    });
   } catch {
     return false;
   }

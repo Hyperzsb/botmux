@@ -35,7 +35,6 @@ import { rememberLarkToolDelegation, getLarkToolDelegation } from './lark-tool-d
 import { registerActiveIdentityTurn, releaseActiveIdentityTurn } from './active-identity-turns.js';
 import {
   TRIGGER_USER_AUTH_TOOLS,
-  triggerUserAuthApplies,
   type TriggerUserAuthConfig,
   type TriggerUserAuthCredentialSource,
   type TriggerUserAuthTool,
@@ -44,8 +43,15 @@ import {
   normalizeToolIdentityPolicy,
   type NormalizedToolIdentityPolicy,
 } from '../services/tool-identity-config.js';
-import { selectToolCredential } from './tool-identity-policy.js';
 import { policyFromConfig, capabilityOfTool, type IdentityPolicy } from './identity-policy.js';
+import {
+  withDecisionBaseline,
+  platformToolCredentialDecision,
+  livePlatformPublicationConfig,
+  platformCredentialDecisionStillAllowed,
+  platformPublicationCaller,
+  type PlatformPublicationAuthorization,
+} from './platform-publication-auth.js';
 import type { IdentityStorageModel } from './lark-tool-binding.js';
 import type { ToolIdentityDecisionRecord } from './tool-identity-decision.js';
 import {
@@ -75,6 +81,8 @@ import {
   type IdentityTool,
 } from './cli-identity.js';
 import { allowsPersonalIdentityForTurn, isUnattendedIdentityTurnId, isWebhookCredentialTurn } from './workflow-event-turn.js';
+
+export { withDecisionBaseline };
 import { trackBytedcliIdentityRenewal } from './bytedcli-identity-renewal.js';
 import { writeProvenPlatformLarkIdentity } from './platform-lark-identity-renewal.js';
 import { GRANT_WAIT_CAP_MS } from '../platform/credential-grant-budget.js';
@@ -366,6 +374,33 @@ export function publishTurnCliIdentity(
   // publications and the renewal/retry closures retain this same fence.
   const keys = new Set([args.senderOpenId, args.delegatedIdentity?.credentialOpenId,
     args.delegatedIdentity?.targetOpenId, args.delegatedIdentity?.unionId].filter((key): key is string => !!key));
+  // A fixed bot user or bound-app selection publishes another person's
+  // credentials; that principal's revocation must fence this turn too.
+  const keysPolicy = withDecisionBaseline(
+    args.policy ?? normalizeToolIdentityPolicy(args.botConfig),
+    args.decision?.baseline,
+  );
+  const keysDelegated = args.delegatedIdentity ? {
+    grantRef: args.turnId ?? args.sessionId,
+    permitted: !args.delegatedIdentity.denialReason,
+    tools: args.delegatedIdentity.tools,
+  } : undefined;
+  for (const tool of args.tools ?? TRIGGER_USER_AUTH_TOOLS) {
+    const decision = platformToolCredentialDecision({
+      larkAppId: args.botConfig.larkAppId,
+      tool,
+      policy: keysPolicy,
+      ...(args.decision ? { decisionRecord: args.decision } : {}),
+      ...(keysDelegated ? { delegated: keysDelegated } : {}),
+      ...(args.senderOpenId ? { senderOpenId: args.senderOpenId } : {}),
+      bindingInstalled: tool === 'lark-cli'
+        && isLarkToolBound(args.botConfig, args.sessionDataDir, args.sessionId),
+    });
+    if (decision.mode === 'managed_user' || decision.mode === 'bound_app') {
+      if (decision.user?.openId) keys.add(decision.user.openId);
+      if (decision.user?.unionId) keys.add(decision.user.unionId);
+    }
+  }
   for (const key of [...keys]) { const person = personOf(key); if (person) keys.add(person.unionId); }
   const epochs = [...keys].map(key => [key, readCliAuthEpoch(key)] as const);
   const originalValidation = args.validateBeforeWrite;
@@ -380,30 +415,6 @@ export function publishTurnCliIdentity(
   return trackTurnIdentityPublication(
     args.sessionDataDir, args.sessionId, publishTurnCliIdentityNow(internalArgs),
   ).finally(() => forgetPublicationOwner(internalArgs));
-}
-
-export function withDecisionBaseline(
-  base: NormalizedToolIdentityPolicy,
-  baseline: ToolIdentityDecisionRecord['baseline'],
-): NormalizedToolIdentityPolicy {
-  if (!baseline) return base;
-  const capabilities = baseline.perTurnCapabilities
-    ? new Set(baseline.perTurnCapabilities)
-    : base.perTurnCapabilities;
-  const scalarSource = baseline.perTurnCredentialSource ?? base.perTurnCredentialSource;
-  const credentialSources = baseline.perTurnCredentialSources
-    ? { ...baseline.perTurnCredentialSources }
-    : baseline.perTurnCredentialSource !== undefined
-      ? { 'lark-user': baseline.perTurnCredentialSource, bytecloud: baseline.perTurnCredentialSource }
-      : base.perTurnCredentialSources;
-  return {
-    ...base,
-    perTurnTools: baseline.perTurnTools ?? base.perTurnTools,
-    perTurnCapabilities: capabilities,
-    perTurnCredentialSource: scalarSource,
-    perTurnCredentialSources: credentialSources,
-    fixedBotUser: baseline.fixedBotUser !== undefined ? baseline.fixedBotUser : base.fixedBotUser,
-  };
 }
 
 async function publishTurnCliIdentityNow(
@@ -492,25 +503,26 @@ async function publishToolIdentity(
   }
   const bindingInstalled = tool === 'lark-cli'
     && isLarkToolBound(botConfig, sessionDataDir, sessionId);
-  const decision = selectToolCredential({
+  const delegatedGrant = args.delegatedIdentity ? {
+    grantRef: turnId ?? sessionId,
+    permitted: !args.delegatedIdentity.denialReason,
+    tools: args.delegatedIdentity.tools,
+  } : undefined;
+  const decision = platformToolCredentialDecision({
     larkAppId: botConfig.larkAppId,
     tool,
-    authority: args.delegatedIdentity ? 'delegated' : args.decision?.authority ?? 'human',
     policy: identityPolicy,
-    ...(args.decision ? { turn: {
-      user: args.decision.user, source: args.decision.source === 'sender' ? 'provenance' : args.decision.source,
-      tools: args.decision.tools, failure: args.decision.failure,
-    } } : {}),
+    ...(args.decision ? { decisionRecord: args.decision } : {}),
+    ...(delegatedGrant ? { delegated: delegatedGrant } : {}),
     ...(senderOpenId ? { senderOpenId } : {}),
-    ...(args.delegatedIdentity ? {
-      delegatedGrant: {
-        grantRef: turnId ?? sessionId,
-        permitted: !args.delegatedIdentity.denialReason,
-        tools: args.delegatedIdentity.tools,
-      },
-    } : {}),
     bindingInstalled,
   });
+  const authorization: PlatformPublicationAuthorization = {
+    ...(senderOpenId ? { callerOpenId: senderOpenId } : {}),
+    decision,
+    ...(args.decision ? { decisionRecord: args.decision } : {}),
+    ...(delegatedGrant ? { delegated: { ...delegatedGrant, tools: [...delegatedGrant.tools] } } : {}),
+  };
   if (decision.mode === 'bound_app') {
     return { tool, state: 'off' }; // the managed session entry resolves this itself
   }
@@ -522,6 +534,12 @@ async function publishToolIdentity(
     try { clearSessionIdentity(sessionDataDir, sessionId, tool, turnId, storageModel); }
     catch { /* absence is the fail-closed state */ }
   }
+  // A managed decision whose principal is NOT the turn's sender (the fixed bot
+  // user assignment) publishes THAT principal's credentials — never
+  // accidentally the sender's, and never a mix of both.
+  const managedPrincipal = decision.mode === 'managed_user'
+    ? (decision.source === 'sender' ? senderOpenId : decision.user.openId)
+    : senderOpenId;
   if (decision.mode === 'host') {
     // A session can keep sender-auth wrappers while its automatic opening
     // explicitly runs natively. Publish a turn-bound host record so an
@@ -573,15 +591,9 @@ async function publishToolIdentity(
         );
       }
       return await publishDelegated(
-        tool, args, args.delegatedIdentity, decision.credentialSource, effectivePolicy,
+        tool, args, args.delegatedIdentity, decision.credentialSource, effectivePolicy, authorization,
       );
     }
-    // A managed decision whose principal is NOT the turn's sender (the
-    // fixed bot user assignment) publishes THAT principal's credentials —
-    // never accidentally the sender's, and never a mix of both.
-    const managedPrincipal = decision.source === 'sender'
-      ? senderOpenId
-      : decision.user?.openId;
     return await publishOne(
       tool,
       botConfig,
@@ -599,6 +611,7 @@ async function publishToolIdentity(
       args.validateBeforeWrite,
       recordWrite,
       canWrite,
+      authorization,
     );
   } catch (e) {
     // Fail closed through the SAME policy as an ordinary missing token, so a
@@ -620,13 +633,13 @@ async function publishToolIdentity(
       try {
         if (!writePublicationIdentity(args, tool, {
           tool, mode: 'denied', ...(turnId ? { turnId } : {}),
-          ...(!args.delegatedIdentity && senderOpenId ? { openId: senderOpenId } : {}),
+          ...(!args.delegatedIdentity && managedPrincipal ? { openId: managedPrincipal } : {}),
           message: locale === 'en'
             ? `botmux: ${tool} ByteCloud authorization service is unavailable. Stop automatic retries and repeated login requests; retry after the service recovers. Existing authorization is retained.\n${reasonTag('provider_unavailable')}`
             : `botmux: ${tool} 的 ByteCloud 授权服务暂时不可用。请停止自动重试和重复要求用户登录；服务恢复后再重试，已有授权会保留。\n${reasonTag('provider_unavailable')}`,
         })) return { tool, state: 'off' };
       } catch { clearSessionIdentity(sessionDataDir, sessionId, tool, turnId, storageModel); }
-      if (!args.delegatedIdentity && senderOpenId && turnId && storageModel === 'proven'
+      if (!args.delegatedIdentity && managedPrincipal && turnId && storageModel === 'proven'
         && effectivePolicy.capabilities.has('bytecloud')
         && localCredentialSourceAllowed(effectivePolicy, tool, platformBindingUrlForTransport(botConfig.larkTransport))) {
         rememberTransientRefusal({
@@ -635,9 +648,10 @@ async function publishToolIdentity(
           validateBeforeWrite: args.validateBeforeWrite, kind: 'unavailable',
           sessionSandbox: args.sessionSandbox,
           publishedTool: tool,
-          principalOpenId: senderOpenId, credentialOpenId: senderOpenId,
+          principalOpenId: managedPrincipal, credentialOpenId: managedPrincipal,
           credentialSource: decision.mode === 'managed_user' ? decision.credentialSource : 'local',
           policy: effectivePolicy,
+          authorization,
         });
       }
       return { tool, state: 'unavailable' };
@@ -645,7 +659,7 @@ async function publishToolIdentity(
     return args.delegatedIdentity
       ? denyDelegated(tool, args, args.delegatedIdentity)
       : await withholdIdentity(
-        tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, privateChat, recordWrite, canWrite,
+        tool, botConfig, sessionDataDir, sessionId, managedPrincipal, locale, turnId, storageModel, privateChat, recordWrite, canWrite,
       );
   }
 }
@@ -675,7 +689,7 @@ function denyDelegated(tool: TriggerUserAuthTool, args: PublishTurnIdentityArgs,
   return { tool, state: 'needs-authorization' };
 }
 
-async function publishDelegated(tool: TriggerUserAuthTool, args: PublishTurnIdentityArgs, user: DelegatedCliIdentity, credentialSource: TriggerUserAuthCredentialSource, policy: IdentityPolicy): Promise<ToolIdentityOutcome> {
+async function publishDelegated(tool: TriggerUserAuthTool, args: PublishTurnIdentityArgs, user: DelegatedCliIdentity, credentialSource: TriggerUserAuthCredentialSource, policy: IdentityPolicy, authorization?: PlatformPublicationAuthorization): Promise<ToolIdentityOutcome> {
   // The selector exposes `permitted`, but publication must enforce the grant
   // itself too: this is the last boundary before a credential is materialized.
   // A denied validation, inactive handoff, missing target principal or excluded
@@ -715,6 +729,7 @@ async function publishDelegated(tool: TriggerUserAuthTool, args: PublishTurnIden
       locale,
       privateChat: args.privateChat === true,
       ...(args.validateBeforeWrite ? { validateBeforeWrite: args.validateBeforeWrite } : {}),
+      ...(authorization ? { authorization } : {}),
       kind,
       ...(consent !== undefined ? { consent } : {}),
     });
@@ -811,6 +826,7 @@ async function publishDelegated(tool: TriggerUserAuthTool, args: PublishTurnIden
     writeProvenPlatformIdentity({
       sessionDataDir, sessionId, botConfig: args.botConfig, turnId,
       senderOpenId: targetOpenId, validateBeforeWrite: args.validateBeforeWrite,
+      ...(authorization ? { authorization } : {}),
     }, stamped, platformGrant);
     recordPublicationWrite(args, tool);
   } else {
@@ -833,6 +849,7 @@ async function publishDelegated(tool: TriggerUserAuthTool, args: PublishTurnIden
       privateChat: args.privateChat === true,
       turnId,
       ...(args.validateBeforeWrite ? { validateBeforeWrite: args.validateBeforeWrite } : {}),
+      ...(authorization ? { authorization } : {}),
     }, stamped);
   }
   if (localMint && turnId && storageModel === 'proven'
@@ -892,6 +909,7 @@ async function publishOne(
   validateBeforeWrite: (() => boolean) | undefined,
   recordWrite?: () => void,
   canWrite?: () => boolean,
+  authorization?: PlatformPublicationAuthorization,
 ): Promise<ToolIdentityOutcome> {
   const withheld = async () =>
     withholdIdentity(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, privateChat, recordWrite, canWrite);
@@ -923,6 +941,7 @@ async function publishOne(
       policy,
       locale, privateChat,
       ...(validateBeforeWrite ? { validateBeforeWrite } : {}),
+      ...(authorization ? { authorization } : {}),
       kind,
       ...(consent !== undefined ? { consent } : {}),
     });
@@ -935,6 +954,7 @@ async function publishOne(
     if (platformGrant && turnId && storageModel === 'proven') {
       writeProvenPlatformIdentity({
         sessionDataDir, sessionId, botConfig, turnId, senderOpenId, validateBeforeWrite,
+        ...(authorization ? { authorization } : {}),
       }, stamped, platformGrant);
     } else {
       writeSessionIdentity(sessionDataDir, sessionId, stamped, storageModel);
@@ -949,6 +969,7 @@ async function publishOne(
         policy,
         sessionDataDir, sessionId, locale, privateChat, turnId,
         ...(validateBeforeWrite ? { validateBeforeWrite } : {}),
+        ...(authorization ? { authorization } : {}),
       }, stamped);
     }
     if (localMint && turnId && storageModel === 'proven'
@@ -1023,8 +1044,11 @@ interface PlatformGrantContext {
   sessionId: string;
   turnId: string;
   botConfig: BotConfig;
+  /** Credential principal (fixed user / delegated target / sender). */
   senderOpenId: string;
   validateBeforeWrite?: () => boolean;
+  /** Frozen admission facts; caller identity can differ from senderOpenId. */
+  authorization?: PlatformPublicationAuthorization;
 }
 
 interface RegionalGrantAttempt {
@@ -1052,6 +1076,8 @@ interface PlatformBytedcliPublication extends PlatformGrantContext, PlatformGran
   identity: BytedCliIdentity;
   snapshot: ProvenIdentitySnapshot;
   authEpoch: number;
+  /** Union-id revocation epoch captured with the publication. */
+  unionIdEpoch?: number;
   /** The platform's deadline for each credential. Renewing one slot must not
    *  extend any other slot merely because their responses shared a grant. */
   grantExpiries: Map<PlatformBytedcliCredential, number>;
@@ -1090,7 +1116,7 @@ function writeProvenPlatformIdentity(
   const snapshot = recallProvenIdentitySnapshot(sessionDataDir, sessionId, turnId, 'bytedcli')!;
   platformBytedcliPublications.set(snapshot, {
     ...context, snapshot, identity: shaped, unionId: grant.unionId, bindingKey: grant.bindingKey,
-    authEpoch: readCliAuthEpoch(senderOpenId),
+    authEpoch: readCliAuthEpoch(senderOpenId), unionIdEpoch: readCliAuthEpoch(grant.unionId),
     grantExpiries: new Map(PLATFORM_BYTEDCLI_CREDENTIALS.map(credential => [credential, grant.expiresAt] as const)),
     attempts: new Map(), renewals: new Map(),
   });
@@ -1102,6 +1128,8 @@ interface RefreshPlatformGrantArgs {
   turnId: string;
   speakerOpenId?: string;
   currentPolicy: () => TriggerUserAuthConfig | undefined;
+  /** Live bot config reader; when present it supersedes currentPolicy. */
+  currentBotConfig?: () => BotConfig | undefined;
   executionStillCurrent: () => boolean;
   waitMs: number;
 }
@@ -1112,18 +1140,29 @@ function publishedPlatformBytedcli({ sessionDataDir, sessionId, turnId }: Pick<R
 }
 
 function platformPublicationStillAllowed(entry: PlatformBytedcliPublication, args: RefreshPlatformGrantArgs): boolean {
-  if (bytecloudExportBlocked(entry.sessionDataDir, entry.sessionId, args.currentPolicy())) return false;
+  const live = livePlatformPublicationConfig(entry.botConfig, {
+    currentPolicy: args.currentPolicy, currentBotConfig: args.currentBotConfig,
+  });
+  if (!live) return false;
+  if (bytecloudExportBlocked(entry.sessionDataDir, entry.sessionId, live.triggerUserAuth)) return false;
   const { sessionDataDir, sessionId, turnId } = entry;
   if (recallProvenIdentitySnapshot(sessionDataDir, sessionId, turnId, 'bytedcli') !== entry.snapshot
     || readCliAuthEpoch(entry.senderOpenId) !== entry.authEpoch
-    || activePlatformCredentialBindingKey(platformBindingUrlForTransport(entry.botConfig.larkTransport)) !== entry.bindingKey
+    || (entry.unionIdEpoch !== undefined && readCliAuthEpoch(entry.unionId) !== entry.unionIdEpoch)
+    || activePlatformCredentialBindingKey(platformBindingUrlForTransport(live.botConfig.larkTransport)) !== entry.bindingKey
     || getLarkToolDelegation(sessionDataDir, sessionId, turnId)
     || !publicationValid(entry.validateBeforeWrite) || !args.executionStillCurrent()) return false;
-  const policy = args.currentPolicy();
-  const effective = policyFromConfig(policy);
-  return triggerUserAuthApplies(policy, 'bytedcli') && effective.capabilities.has('bytecloud')
-    && effective.credentialSources.bytecloud !== 'local'
-    && allowsPersonalIdentityForTurn(turnId, policy);
+  return platformCredentialDecisionStillAllowed({
+    tool: 'bytedcli',
+    ...(entry.authorization ? { authorization: entry.authorization } : {}),
+    credentialOpenId: entry.senderOpenId,
+    credentialUnionId: entry.unionId,
+    botConfig: entry.botConfig,
+    currentPolicy: args.currentPolicy,
+    ...(args.currentBotConfig ? { currentBotConfig: args.currentBotConfig } : {}),
+    liveConfig: live,
+    sessionDataDir, sessionId, turnId,
+  });
 }
 
 function replacePlatformBytedcliPublication(
@@ -1207,7 +1246,8 @@ export async function refreshExpiredPlatformBytedcli(
     if (credential !== 'cn' || !entry.identity.cloudJwt || jwtClaims(entry.identity.cloudJwt)?.region !== 'cn') return 'untracked';
     credential = 'default';
   }
-  const stillAllowed = () => args.speakerOpenId === entry.senderOpenId && platformPublicationStillAllowed(entry, args);
+  const stillAllowed = () => args.speakerOpenId === platformPublicationCaller(entry.authorization, entry.senderOpenId)
+    && platformPublicationStillAllowed(entry, args);
   if (!publicationValid(stillAllowed)) return 'superseded';
   const jwt = platformBytedcliJwt(entry.identity, credential);
   const expiresAt = platformBytedcliCredentialExpiry(entry, credential);
@@ -1291,8 +1331,9 @@ export async function refreshExpiredPlatformBytedcli(
 export async function retryMissingRegionalGrant(args: RefreshPlatformGrantArgs & { region: BytedcliOverseasRegion }): Promise<void> {
   const { sessionId, turnId, region } = args;
   const entry = publishedPlatformBytedcli(args);
+  const expectedCaller = entry && platformPublicationCaller(entry.authorization, entry.senderOpenId);
   if (!entry || !entry.identity.retryRegionalCloudJwts || entry.identity.regionalCloudJwts?.[region]
-    || (args.speakerOpenId !== undefined && args.speakerOpenId !== entry.senderOpenId)) return;
+    || (args.speakerOpenId !== undefined && args.speakerOpenId !== expectedCaller)) return;
   const state = entry.identity.regionalCloudJwtStates?.[region];
   if (state === 'not_authorized' || state === 'reauth_required' || state === 'retry_exhausted') return;
 
@@ -1467,8 +1508,13 @@ interface TransientRefusal {
    *  principalOpenId; delegated cross-app turns deliberately keep them apart. */
   credentialOpenId: string;
   unionId?: string;
+  /** Union id whose revocation epoch fences this refusal (explicit or from
+   *  the person directory), kept separate from the request's unionId. */
+  unionIdKey?: string;
+  unionIdEpoch?: number;
   credentialSource: TriggerUserAuthCredentialSource;
   delegated?: DelegatedCliIdentity;
+  authorization?: PlatformPublicationAuthorization;
   /** Admission policy frozen when the refusal was published. Retries re-ask
    *  the same source/principal and never re-read a live Dashboard edit. */
   policy: IdentityPolicy;
@@ -1516,13 +1562,16 @@ function transientKey(sessionDataDir: string, sessionId: string, turnId: string,
 type TransientRefusalContext = Pick<TransientRefusal,
   | 'botConfig' | 'sessionSandbox' | 'tool' | 'principalOpenId' | 'credentialOpenId'
   | 'unionId' | 'credentialSource' | 'delegated' | 'policy' | 'sessionDataDir' | 'sessionId'
-  | 'locale' | 'privateChat' | 'turnId' | 'validateBeforeWrite'>;
+  | 'locale' | 'privateChat' | 'turnId' | 'validateBeforeWrite' | 'authorization'>;
 
 function rememberTransientRefusal(entry: Omit<TransientRefusal, 'body' | 'authEpoch' | 'createdAt' | 'lastAttemptAt' | 'retries'>): void {
   const body = recallProvenIdentityContent(entry.sessionDataDir, entry.sessionId, entry.turnId, entry.publishedTool);
   if (!body) return; // the refusal did not land; nothing to compare against
   const now = Date.now();
   const key = transientKey(entry.sessionDataDir, entry.sessionId, entry.turnId, entry.publishedTool);
+  const unionIdKey = entry.unionId
+    ?? (entry.authorization?.decision?.mode === 'managed_user' ? entry.authorization.decision.user.unionId : undefined)
+    ?? personOf(entry.credentialOpenId)?.unionId;
   transientRefusals.delete(key);
   transientRefusals.set(key, {
     ...entry,
@@ -1532,12 +1581,23 @@ function rememberTransientRefusal(entry: Omit<TransientRefusal, 'body' | 'authEp
     ...(entry.delegated
       ? { delegated: { ...entry.delegated, tools: [...entry.delegated.tools] } }
       : {}),
+    ...(entry.authorization ? {
+      authorization: {
+        ...entry.authorization,
+        ...(entry.authorization.decision ? { decision: structuredClone(entry.authorization.decision) } : {}),
+        ...(entry.authorization.decisionRecord ? { decisionRecord: structuredClone(entry.authorization.decisionRecord) } : {}),
+        ...(entry.authorization.delegated
+          ? { delegated: { ...entry.authorization.delegated, tools: [...entry.authorization.delegated.tools] } }
+          : {}),
+      },
+    } : {}),
     policy: {
       capabilities: new Set(entry.policy.capabilities),
       tools: new Set(entry.policy.tools),
       credentialSources: { ...entry.policy.credentialSources },
     },
     body, authEpoch: readCliAuthEpoch(entry.credentialOpenId),
+    ...(unionIdKey ? { unionIdKey, unionIdEpoch: readCliAuthEpoch(unionIdKey) } : {}),
     // A platform outage is re-asked on the turn's first call; "not authorized yet"
     // and a local bytedcli outage start their cooldown from the refusal itself so
     // a fresh 30s local CLI timeout is not repeated immediately on the next second.
@@ -1632,7 +1692,9 @@ export async function retryTransientTurnIdentity(args: {
  *  person has not revoked their credentials since. */
 function stillInForce(entry: TransientRefusal): boolean {
   return recallProvenIdentityContent(entry.sessionDataDir, entry.sessionId, entry.turnId, entry.publishedTool) === entry.body
-    && readCliAuthEpoch(entry.credentialOpenId) === entry.authEpoch;
+    && readCliAuthEpoch(entry.credentialOpenId) === entry.authEpoch
+    && (entry.unionIdKey === undefined || entry.unionIdEpoch === undefined
+      || readCliAuthEpoch(entry.unionIdKey) === entry.unionIdEpoch);
 }
 
 /** Strict ByteCloud sessions refuse credential exports permanently; a retry
@@ -1728,6 +1790,7 @@ async function runLocalTransientRetry(
         privateChat: entry.privateChat,
         turnId: entry.turnId,
         ...(entry.validateBeforeWrite ? { validateBeforeWrite: entry.validateBeforeWrite } : {}),
+        ...(entry.authorization ? { authorization: entry.authorization } : {}),
       }, stamped);
       if ((stamped.tool === 'bytedcli' || stamped.tool === 'larkdev') && !('mode' in stamped)) {
         trackBytedcliIdentityRenewal({
@@ -1821,6 +1884,7 @@ async function runTransientRetry(
         botConfig: entry.botConfig,
         senderOpenId: entry.principalOpenId,
         ...(entry.validateBeforeWrite ? { validateBeforeWrite: entry.validateBeforeWrite } : {}),
+        ...(entry.authorization ? { authorization: entry.authorization } : {}),
       }, stamped, platform);
       rememberCodebaseCompanionRefusal({
         botConfig: entry.botConfig,
@@ -1838,6 +1902,7 @@ async function runTransientRetry(
         privateChat: entry.privateChat,
         turnId: entry.turnId,
         ...(entry.validateBeforeWrite ? { validateBeforeWrite: entry.validateBeforeWrite } : {}),
+        ...(entry.authorization ? { authorization: entry.authorization } : {}),
       }, stamped);
       drop();
       logger.info(`[trigger-user-auth] platform ${entry.tool} grant recovered for session ${entry.sessionId} on retry`);
@@ -1884,6 +1949,7 @@ async function runTransientRetry(
         locale: entry.locale,
         privateChat: entry.privateChat,
         ...(entry.validateBeforeWrite ? { validateBeforeWrite: entry.validateBeforeWrite } : {}),
+        ...(entry.authorization ? { authorization: entry.authorization } : {}),
         ...refusalKindOf(platform),
       });
     }
