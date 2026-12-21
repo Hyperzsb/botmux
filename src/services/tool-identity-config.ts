@@ -22,6 +22,8 @@ import {
   type TriggerUserAuthCredentialSourceCapability,
   capabilitiesOf,
   credentialSourceOf,
+  governedTriggerUserAuthTools,
+  larkUserNative,
   triggerUserAuthApplies,
   type TriggerUserAuthCredentialSource,
 } from './trigger-user-auth.js';
@@ -356,6 +358,76 @@ export function senderToolCredentialSource(
     || fixed.user.openId !== senderOpenId
     || !fixed.tools.includes(tool)) return undefined;
   return fixed.credentialSource;
+}
+
+/**
+ * Extra per-turn evidence consulted by {@link larkUserNativeEffective}.
+ *
+ * `larkUserNative` only reads the legacy capability list. The V2 per-tool
+ * model allows a fixed user or a frozen automatic decision to claim
+ * `lark-cli` even when the sender capability list excludes `lark-user`;
+ * every admission/route/worker site must make the SAME native-vs-managed
+ * decision, so this context carries the turn-scoped facts those sites have.
+ */
+export interface LarkUserNativeDecisionContext {
+  /** The turn runs under a delegated grant; the grant, not native login, owns it. */
+  delegated?: boolean;
+  /** Frozen per-tool decision for this turn (see `tool-identity-decision.ts`). */
+  frozenDecision?: {
+    mode?: string;
+    source?: string;
+    tools?: readonly TriggerUserAuthTool[];
+    failure?: string;
+    user?: { openId?: string } | null;
+  } | null;
+  /** Wrapper-installation scope for the worker spawn, when evaluated. */
+  identityTools?: readonly TriggerUserAuthTool[];
+}
+
+export interface LarkUserNativeEffectiveInput extends LarkUserNativeDecisionContext {
+  triggerUserAuth?: Partial<Pick<TriggerUserAuthConfig, 'enabled' | 'tools' | 'capabilities'>> | null;
+  toolIdentity?: { tools?: readonly string[]; user?: { openId?: string }; invalid?: string } | null;
+  toolIdentityInvalid?: string | null;
+}
+
+/**
+ * Effective native-login decision for `lark-cli --as user` under the V2
+ * per-tool identity model (review R1).
+ *
+ * A bot whose legacy capability list excludes `lark-user` would otherwise
+ * take the native host path BEFORE the per-tool selector runs. That is only
+ * safe when nothing in the per-tool model claims `lark-cli`:
+ *
+ * - the governed sender tools must not include `lark-cli`;
+ * - a delegated grant must not own the turn;
+ * - a configured-but-invalid fixed assignment fails closed (never native);
+ * - a fixed user whose scope includes `lark-cli` claims the tool;
+ * - the worker wrapper scope (`identityTools`) including `lark-cli` claims it;
+ * - a frozen decision for this turn that applies to `lark-cli` and is not
+ *   host (managed user / bound app / delegated / denied) claims it.
+ *
+ * When any of those hold, the native branch must NOT short-circuit and the
+ * managed selector decides (fixed user B or an explicit refusal).
+ */
+export function larkUserNativeEffective(input: LarkUserNativeEffectiveInput): boolean {
+  if (!larkUserNative(input.triggerUserAuth as Pick<TriggerUserAuthConfig, 'enabled' | 'tools' | 'capabilities'> | null | undefined)) return false;
+  if (governedTriggerUserAuthTools(input.triggerUserAuth).includes('lark-cli')) return false;
+  if (input.delegated) return false;
+  if (input.toolIdentityInvalid !== undefined && input.toolIdentityInvalid !== null) return false;
+  const fixed = input.toolIdentity;
+  if (fixed) {
+    if (typeof (fixed as { invalid?: unknown }).invalid === 'string') return false;
+    if (fixed.tools?.includes('lark-cli')) return false;
+  }
+  if (input.identityTools?.includes('lark-cli')) return false;
+  const frozen = input.frozenDecision;
+  if (frozen) {
+    const inScope = frozen.tools === undefined || frozen.tools.includes('lark-cli');
+    if (inScope && (frozen.failure !== undefined || !!frozen.user?.openId
+      || (frozen.source !== undefined && frozen.source !== 'none')
+      || (frozen.mode !== undefined && frozen.mode !== 'host'))) return false;
+  }
+  return true;
 }
 
 /** Personal tools for which this exact sender may establish credentials. */

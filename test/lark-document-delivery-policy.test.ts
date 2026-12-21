@@ -28,4 +28,16 @@ describe('Bot document delivery eligibility', () => {
     expect(enabled({ triggerUserAuth: mixed, larkBotDocumentDelivery: true, larkToolBinding: false })).toBe(false);
     expect(enabled({ triggerUserAuth: mixed, larkBotDocumentDelivery: true, larkToolBinding: true })).toBe(true);
   });
+
+  it('stays dormant when a fixed, invalid, delegated or frozen decision claims lark-cli (R1)', () => {
+    const bot = { triggerUserAuth: mixed, larkBotDocumentDelivery: true, larkToolBinding: true };
+    const fixed = { larkAppId: 'cli_bot', openId: 'ou_fixed', unionId: 'on_fixed' };
+    expect(enabled({ ...bot, toolIdentity: { user: fixed, tools: ['lark-cli'], credentialSource: 'local' } })).toBe(false);
+    expect(enabled({ ...bot, toolIdentity: { user: fixed, tools: ['bytedcli'], credentialSource: 'local' } })).toBe(true);
+    expect(enabled({ ...bot, toolIdentityInvalid: 'foreign_app' })).toBe(false);
+    expect(enabled(bot, { delegated: true })).toBe(false);
+    expect(enabled(bot, { frozenDecision: { mode: 'managed_user', source: 'sender', user: { openId: 'ou_sender' }, tools: ['lark-cli'] } })).toBe(false);
+    expect(enabled(bot, { frozenDecision: { mode: 'host', source: 'none', tools: ['lark-cli', 'bytedcli'] } })).toBe(true);
+    expect(enabled({ ...bot, larkBotDocumentDelivery: false }, { delegated: true })).toBe(false);
+  });
 });

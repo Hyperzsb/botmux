@@ -443,6 +443,9 @@ export function buildManagedLarkToolPromptBlocks(
   headlessNoUserChannel = false,
   /** The people of the running turn, when it has several. */
   speakers?: ReadonlyArray<{ openId: string; name?: string }>,
+  /** Effective native lark-cli mode for this session (R1): when omitted,
+   *  falls back to the legacy `larkUserNative(policy)` capability check. */
+  larkToolUserNative?: boolean,
 ): string {
   const effectivePolicy = larkToolAppId && policy
     ? { ...policy, tools: policy.tools.filter(tool => tool !== 'lark-cli') }
@@ -454,7 +457,7 @@ export function buildManagedLarkToolPromptBlocks(
   const larkToolBoundary = larkToolAppId
     ? [
       '<botmux_lark_tool>',
-      `  ${escapeXmlTagLikeTokens(larkToolPrompt(larkToolAppId, locale, headlessNoUserChannel, larkUserNative(policy)))}`,
+      `  ${escapeXmlTagLikeTokens(larkToolPrompt(larkToolAppId, locale, headlessNoUserChannel, larkToolUserNative ?? larkUserNative(policy)))}`,
       '</botmux_lark_tool>',
     ].join('\n')
     : '';
@@ -536,6 +539,10 @@ export function buildBotmuxSystemPromptText(opts: {
    *  is removed from the legacy per-turn identity claim and receives its own
    *  bot-default / explicit-user guidance instead. */
   larkToolAppId?: string;
+  /** Effective native lark-cli mode resolved by the daemon (R1): fixed user,
+   *  frozen decision, delegated sessions and identity tools that claim lark-cli
+   *  suppress the native branch even when capabilities exclude `lark-user`. */
+  larkToolUserNative?: boolean;
   /** Per-bot replyDelivery frozen for this session (core/reply-delivery.ts).
    *  'transcript' (auto-forward final reply): the daemon forwards the final
    *  assistant message from the CLI session record, so `<botmux_routing>` does
@@ -564,7 +571,7 @@ export function buildBotmuxSystemPromptText(opts: {
   /** Dashboard preview only; omitted by every live adapter call. */
   featureOverrides?: PromptHintFeatureOverrides;
 }): string {
-  const { locale, botName, botOpenId, larkAppId, builtinSkillBlock, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, replyDelivery, solo, leadOnly, cliId, featureOverrides } = opts;
+  const { locale, botName, botOpenId, larkAppId, builtinSkillBlock, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, larkToolUserNative, replyDelivery, solo, leadOnly, cliId, featureOverrides } = opts;
   const transcript = !noTransport && replyDelivery === 'transcript';
   const humanBlockerKeys = humanBlockerHintKeys({
     replyDelivery: transcript ? 'transcript' : 'send',
@@ -702,7 +709,7 @@ export function buildBotmuxSystemPromptText(opts: {
   // determined user or a prompt injection. It exists because the likeliest way
   // these files get read is an agent troubleshooting an auth failure and
   // grepping the data directory, which a clear instruction does prevent.
-  const credentialBoundaryBlock = buildManagedLarkToolPromptBlocks(triggerUserAuth, larkToolAppId, locale, noTransport);
+  const credentialBoundaryBlock = buildManagedLarkToolPromptBlocks(triggerUserAuth, larkToolAppId, locale, noTransport, undefined, larkToolUserNative);
   return [
     '<botmux_routing>',
     ...routingInner,

@@ -1307,7 +1307,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       return discoverClaudeFamilySessions(variant.dataDir, limit, exclude);
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, claudeAdvisor, disableCliBypass, cliVersion, skillPluginDir, skillSystemPrompt, wikiSystemPrompt, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, claudeStateJsonPath, replyDelivery, solo, substituteReadOnly, leadOnly, promptInjection, promptCacheTtl, claudeCodeIsolation }) {
+    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, claudeAdvisor, disableCliBypass, cliVersion, skillPluginDir, skillSystemPrompt, wikiSystemPrompt, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, larkToolUserNative, settingsEnv, settingsFilePath, claudeStateJsonPath, replyDelivery, solo, substituteReadOnly, leadOnly, promptInjection, promptCacheTtl, claudeCodeIsolation }) {
       const args: string[] = [];
       if (resume) {
         const target = resumeSessionId ?? sessionId;
@@ -1482,7 +1482,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       // replyDelivery=transcript：系统提示改口为「最终回复由 botmux 自动转发」。v3 workflow
       // 子会话（GOAL_ENV.V3_MARKER）的收口靠 botmux send，强制保持 send 措辞。
       const effectiveReplyDelivery = process.env[GOAL_ENV.V3_MARKER] === '1' ? 'send' : replyDelivery;
-      const systemPrompt = buildBotmuxSystemPromptText({ locale, botName, botOpenId, larkAppId, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, replyDelivery: effectiveReplyDelivery, solo, leadOnly: leadOnlyActive, cliId: 'claude-code' });
+      const systemPrompt = buildBotmuxSystemPromptText({ locale, botName, botOpenId, larkAppId, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, larkToolUserNative, replyDelivery: effectiveReplyDelivery, solo, leadOnly: leadOnlyActive, cliId: 'claude-code' });
       // Keep the latest Wiki at the tail so the stable Botmux system prefix
       // remains cacheable across cold resume and Wiki edits. Native Skill
       // revocation sits between the stable prefix and that latest Wiki block.

@@ -196,6 +196,42 @@ describe('Feishu authorization flow without the managed lark-cli binding', () =>
   });
 });
 
+describe('effective native lark-cli mode (R1)', () => {
+  const bytecloudOnly = parseTriggerUserAuthConfig({ enabled: true, capabilities: ['bytecloud'] })!;
+
+  it('uses the explicit effective native decision for the managed lark block', () => {
+    const blocks = (userNative?: boolean) => buildManagedLarkToolPromptBlocks(
+      { ...policy, tools: ['lark-cli', 'bytedcli'] }, 'cli_bound', 'en', false, undefined, userNative,
+    );
+    const nativeText = blocks(true);
+    const managedText = blocks(false);
+    expect(nativeText).toContain(`<botmux_lark_tool>\n  ${escapeXmlTagLikeTokens(larkToolPrompt('cli_bound', 'en', false, true))}\n</botmux_lark_tool>`);
+    expect(managedText).toContain(`<botmux_lark_tool>\n  ${escapeXmlTagLikeTokens(larkToolPrompt('cli_bound', 'en', false, false))}\n</botmux_lark_tool>`);
+    expect(nativeText).toContain("this machine's own lark-cli configuration");
+    expect(managedText).not.toContain("this machine's own lark-cli configuration");
+  });
+
+  it('buildBotmuxSystemPromptText forwards the effective native decision', () => {
+    const prompt = (larkToolUserNative: boolean) => buildBotmuxSystemPromptText({
+      locale: 'en', larkToolAppId: 'cli_bound', larkToolUserNative, triggerUserAuth: bytecloudOnly,
+    });
+    expect(prompt(true)).toContain("this machine's own lark-cli configuration");
+    expect(prompt(false)).toContain("botmux picks that person's authorization");
+    expect(prompt(false)).not.toContain("this machine's own lark-cli configuration");
+  });
+
+  it.each(['claude-code', 'pi'] as const)('%s forwards larkToolUserNative into its system prompt', (cli) => {
+    const env: Record<string, string> = {};
+    const args = createCliAdapterSync(cli).buildArgs({
+      sessionId: 'sess-r1', resume: false, locale: 'en', larkAppId: 'cli_bound',
+      triggerUserAuth: bytecloudOnly, larkToolAppId: 'cli_bound', larkToolUserNative: true, env,
+    });
+    const text = cli === 'pi' ? env.BOTMUX_APPEND_SYSTEM_PROMPT : args.find(arg => arg.includes('<botmux_lark_tool>'));
+    expect(text).toContain("this machine's own lark-cli configuration");
+    expect(text).not.toContain("botmux picks that person's authorization");
+  });
+});
+
 describe('buildBotmuxSystemPromptText — claude-family path', () => {
   it.each(['claude-code', 'genius', 'grok'] as const)('%s carries the credential block into its system prompt', (cli) => {
     const args = createCliAdapterSync(cli).buildArgs({
@@ -481,5 +517,31 @@ describe('buildNewTopicPrompt — inline prompt path', () => {
         delete process.env.BOTMUX_WORKFLOW;
       }
     });
+  });
+
+  it('uses managed guidance when a fixed user claims lark-cli under a bytecloud-only policy', () => {
+    const fixed = { larkAppId: APP, openId: 'ou_fixed', unionId: 'on_fixed' };
+    stubbedBots.set(APP, { config: {
+      larkAppId: APP, larkToolBinding: true,
+      triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: ['bytecloud'] }),
+      toolIdentity: { user: fixed, tools: ['lark-cli'], credentialSource: 'local' },
+    } });
+    try {
+      const text = boundOpening();
+      expect(text).toContain('lark-cli 固定使用当前机器人的应用');
+      expect(text).toContain('默认以 bot 身份调用');
+      expect(text).not.toContain('使用本机 lark-cli 自己的配置和用户登录');
+    } finally { stubbedBots.delete(APP); }
+  });
+
+  it('keeps native guidance for a bytecloud-only policy without a lark-cli claim', () => {
+    stubbedBots.set(APP, { config: {
+      larkAppId: APP, larkToolBinding: true,
+      triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: ['bytecloud'] }),
+    } });
+    try {
+      const text = boundOpening();
+      expect(text).toContain('使用本机 lark-cli 自己的配置和用户登录');
+    } finally { stubbedBots.delete(APP); }
   });
 });

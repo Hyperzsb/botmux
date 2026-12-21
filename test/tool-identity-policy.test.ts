@@ -102,6 +102,7 @@ const {
   senderLoginTools,
   senderToolCredentialSource,
   wrapperIdentityTools,
+  larkUserNativeEffective,
 } = await import('../src/services/tool-identity-config.js');
 const { selectTurnExecutionUser, selectToolCredential } = await import('../src/core/tool-identity-policy.js');
 const { buildAutomaticTurnDecision, toolIdentityDecisionFromReplyTarget } = await import('../src/core/tool-identity-decision.js');
@@ -659,5 +660,47 @@ describe('fixed user persistence and independent tool policy', () => {
     };
     expect(senderToolCredentialSource(config, ALICE.openId, 'bytedcli')).toBe('platform');
     expect(senderToolCredentialSource(config, BOB.openId, 'bytedcli')).toBe('platform');
+  });
+});
+
+describe('larkUserNativeEffective (R1: per-tool claims suppress the native branch)', () => {
+  const bytecloudOnly = { enabled: true, capabilities: ['bytecloud'] as const };
+  const fixedLark = { user: ALICE, tools: ['lark-cli' as const], credentialSource: 'local' as const };
+
+  it('keeps the legacy native baseline only while no per-tool claim names lark-cli', () => {
+    expect(larkUserNativeEffective({ triggerUserAuth: bytecloudOnly })).toBe(true);
+    expect(larkUserNativeEffective({ triggerUserAuth: bytecloudOnly, toolIdentity: { tools: ['bytedcli'] } })).toBe(true);
+    expect(larkUserNativeEffective({ triggerUserAuth: bytecloudOnly, identityTools: ['bytedcli'] })).toBe(true);
+  });
+
+  it('requires the legacy native baseline before anything can be native', () => {
+    expect(larkUserNativeEffective({})).toBe(false);
+    expect(larkUserNativeEffective({ triggerUserAuth: { enabled: false, capabilities: ['bytecloud'] } })).toBe(false);
+    expect(larkUserNativeEffective({ triggerUserAuth: { enabled: true, capabilities: ['bytecloud', 'lark-user'] } })).toBe(false);
+    expect(larkUserNativeEffective({ triggerUserAuth: { enabled: true, tools: ['lark-cli'] } })).toBe(false);
+  });
+
+  it('a fixed user or invalid assignment claiming lark-cli suppresses native', () => {
+    expect(larkUserNativeEffective({ triggerUserAuth: bytecloudOnly, toolIdentity: fixedLark })).toBe(false);
+    expect(larkUserNativeEffective({ triggerUserAuth: bytecloudOnly, toolIdentity: { invalid: 'foreign_app' } })).toBe(false);
+    expect(larkUserNativeEffective({ triggerUserAuth: bytecloudOnly, toolIdentityInvalid: 'foreign_app' })).toBe(false);
+  });
+
+  it('governed, wrapper and delegated scopes claiming lark-cli suppress native', () => {
+    // An in-memory config can carry both fields; governed tools win in
+    // governedTriggerUserAuthTools even though capabilities exclude lark-user.
+    expect(larkUserNativeEffective({ triggerUserAuth: { enabled: true, capabilities: ['bytecloud'], tools: ['lark-cli', 'bytedcli'] } })).toBe(false);
+    expect(larkUserNativeEffective({ triggerUserAuth: bytecloudOnly, identityTools: ['lark-cli'] })).toBe(false);
+    expect(larkUserNativeEffective({ triggerUserAuth: bytecloudOnly, delegated: true })).toBe(false);
+  });
+
+  it('a frozen decision suppresses native only inside its tool scope', () => {
+    const allTools = ['lark-cli', 'bytedcli'] as const;
+    expect(larkUserNativeEffective({ triggerUserAuth: bytecloudOnly, frozenDecision: { mode: 'host', source: 'none', tools: allTools } })).toBe(true);
+    expect(larkUserNativeEffective({ triggerUserAuth: bytecloudOnly, frozenDecision: { mode: 'managed_user', source: 'sender', user: { openId: 'ou_sender' }, tools: allTools } })).toBe(false);
+    expect(larkUserNativeEffective({ triggerUserAuth: bytecloudOnly, frozenDecision: { mode: 'bound_app', tools: allTools } })).toBe(false);
+    expect(larkUserNativeEffective({ triggerUserAuth: bytecloudOnly, frozenDecision: { mode: 'denied', failure: 'missing_provenance', tools: allTools } })).toBe(false);
+    expect(larkUserNativeEffective({ triggerUserAuth: bytecloudOnly, frozenDecision: { mode: 'managed_user', source: 'sender', user: { openId: 'ou_sender' }, tools: ['bytedcli'] } })).toBe(true);
+    expect(larkUserNativeEffective({ triggerUserAuth: bytecloudOnly, frozenDecision: { mode: 'host', source: 'none', tools: ['bytedcli'] } })).toBe(true);
   });
 });

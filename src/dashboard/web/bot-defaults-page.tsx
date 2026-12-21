@@ -9766,6 +9766,8 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
       capabilities: policy.legacyCapabilities ? undefined : policy.capabilities,
       bytecloudExecution: policy.bytecloudExecution,
     } : undefined,
+    toolIdentity: bot.toolIdentity ?? undefined,
+    toolIdentityInvalid: bot.toolIdentityInvalid ?? undefined,
   });
   async function saveDocumentDelivery(next: boolean): Promise<void> {
     if (busy || !documentDeliveryEligible) return;

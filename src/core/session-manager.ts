@@ -70,6 +70,7 @@ import { collectProtectedHttpEgressPolicies } from './protected-http-egress.js';
 import { buildBotmuxShellHints, buildManagedLarkToolPromptBlocks, buildTurnSpeakersBlock, feishuReplyPresentationGuidance, nativeGatewayIdentityBlock, needsFollowUpSessionIdMarker, transcriptPromptTeachesSend, type PromptHintFeatureOverrides } from '../adapters/cli/shared-hints.js';
 export { needsFollowUpSessionIdMarker };
 import type { TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
+import { larkUserNativeEffective } from '../services/tool-identity-config.js';
 import { usesLarkToolBinding } from './lark-tool-binding.js';
 import { effectiveReplyDelivery, type ReplyDelivery } from './reply-delivery.js';
 import {
@@ -1683,13 +1684,19 @@ function credentialBoundaryForPrompt(
 ): string {
   if (!larkAppId) return '';
   try {
-    const policy = getBot(larkAppId).config.triggerUserAuth;
+    const botConfig = getBot(larkAppId).config;
+    const policy = botConfig.triggerUserAuth;
     return buildManagedLarkToolPromptBlocks(
       policy,
       localTools ? managedLarkToolAppIdForPrompt(larkAppId, sessionId, chatId, resume) : undefined,
       locale,
       sessionIsNoTransport(larkAppId, chatId),
       speakers,
+      larkUserNativeEffective({
+        triggerUserAuth: policy,
+        toolIdentity: botConfig.toolIdentity,
+        toolIdentityInvalid: botConfig.toolIdentityInvalid,
+      }),
     );
   } catch { return ''; }
 }

@@ -543,6 +543,7 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
       attentionSendSupported,
       triggerUserAuth,
       larkToolAppId,
+      larkToolUserNative,
       replyDelivery,
       promptInjection,
       solo,
@@ -633,6 +634,7 @@ export function createQodercliAdapter(pathOverride?: string): CliAdapter {
           attentionSendSupported,
           triggerUserAuth,
           larkToolAppId,
+          larkToolUserNative,
           // v3 workflow nodes settle via `botmux send`, so keep send wording even
           // when the underlying bot defaults/configures `replyDelivery: 'transcript'`.
           replyDelivery: process.env[GOAL_ENV.V3_MARKER] === '1' ? 'send' : replyDelivery,

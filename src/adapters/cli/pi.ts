@@ -372,6 +372,7 @@ export function createPiAdapter(
       attentionSendSupported,
       triggerUserAuth,
       larkToolAppId,
+      larkToolUserNative,
       replyDelivery,
       solo,
       skillPluginDir,
@@ -393,6 +394,7 @@ export function createPiAdapter(
         attentionSendSupported,
         triggerUserAuth,
         larkToolAppId,
+        larkToolUserNative,
         replyDelivery: effectiveReplyDelivery,
         solo,
         // A native gateway's core gives this CLI no built-in plugin dir, which

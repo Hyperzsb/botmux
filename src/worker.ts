@@ -140,7 +140,8 @@ import { workerCliExecutionReport } from './core/cli-execution-mode.js';
 import { prepareLarkToolEnv, usesLarkToolBinding, cleanupLarkToolBinding, larkToolBindingPath, resolveLarkToolDataDir, resolveIdentityStorageModel, larkToolLoopbackService, type WorkflowLarkBindingMode } from './core/lark-tool-binding.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { protectedResultProfileAvailable } from './services/protected-result-delivery.js';
-import { larkToolBindingEnabled, tokenStoreProtection, triggerUserAuthApplies, capabilityOn, capabilitiesOf, governedTriggerUserAuthTools, larkUserNative } from './services/trigger-user-auth.js';
+import { larkToolBindingEnabled, tokenStoreProtection, triggerUserAuthApplies, capabilityOn, capabilitiesOf, governedTriggerUserAuthTools } from './services/trigger-user-auth.js';
+import { larkUserNativeEffective } from './services/tool-identity-config.js';
 import { installAidenCodexShim, writeAidenCodexShellConfigs } from './services/aiden-codex-shim.js';
 import { scanCredentialBearingMcpServers, credentialBearingMcpAdvisory } from './services/credential-bearing-mcp.js';
 import { homedir, tmpdir, userInfo } from 'node:os';
@@ -2507,7 +2508,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       { appId: cfg.larkAppId, ...(engineIdentityModel === 'proven'
         ? { ipcPort: parseDaemonIpcPort(process.env.BOTMUX_DAEMON_IPC_PORT) } : {}) });
     if (boundLark) prepareLarkToolEnv({ env: engineEnv, dataDir: process.env.SESSION_DATA_DIR!,
-      sessionId: cfg.sessionId, appId: cfg.larkAppId, brand: cfg.brand, userNative: larkUserNative(cfg.larkToolTriggerUserAuth ?? cfg.triggerUserAuth) });
+      sessionId: cfg.sessionId, appId: cfg.larkAppId, brand: cfg.brand, userNative: larkUserNativeEffective({ triggerUserAuth: cfg.larkToolTriggerUserAuth ?? cfg.triggerUserAuth, identityTools: cfg.identityTools }) });
     const protectedKeys = protectedMcpRedactedEnvKeys(cfg.protectedMcpPolicy);
     for (const key of protectedKeys) delete engineEnv[key];
     applyOncallBytedcliTraceBinEnv(engineEnv);
@@ -50447,7 +50448,7 @@ async function spawnCliBody(
         applyOncallTraceDirEnv(env, cfg.oncallTraceDir);
         if (larkToolBindingEnabled(cfg)) {
           prepareLarkToolEnv({ env, dataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
-            sessionId, appId: cfg.larkAppId, brand: cfg.brand, userNative: larkUserNative(cfg.larkToolTriggerUserAuth ?? cfg.triggerUserAuth) });
+            sessionId, appId: cfg.larkAppId, brand: cfg.brand, userNative: larkUserNativeEffective({ triggerUserAuth: cfg.larkToolTriggerUserAuth ?? cfg.triggerUserAuth, identityTools: cfg.identityTools }) });
         }
         const pinned = resolveChildBotsConfig(cfg.loadedBotsConfigPath, cfg.loadedBotsConfigProvenance);
         if (pinned) env.BOTS_CONFIG = pinned;
@@ -52956,6 +52957,7 @@ async function spawnCliBody(
     // way that happens is an agent grepping the data dir to debug an auth error.
     triggerUserAuth: cfg.triggerUserAuth,
     larkToolAppId: boundLark ? cfg.larkAppId : undefined,
+    larkToolUserNative: larkUserNativeEffective({ triggerUserAuth: cfg.larkToolTriggerUserAuth ?? cfg.triggerUserAuth, identityTools: cfg.identityTools }),
     // Codex and TraeX explicitly set these in tool shells instead of depending
     // on the CLI's default inheritance policy; other adapters inherit normally.
     ...(Object.keys(identityShellEnv).length ? { shellSubprocessEnv: identityShellEnv } : {}),
@@ -53243,7 +53245,7 @@ async function spawnCliBody(
       ? { ipcPort: parseDaemonIpcPort(process.env.BOTMUX_DAEMON_IPC_PORT) } : {}) },
     { canonicalPaths: sandboxRequested, loopbackShared: spawnNetworkShape.loopbackShared, attestedLoopback, effectivePath: perBotInjectEnv.PATH ?? childEnv.PATH, effectiveShell: perBotInjectEnv.SHELL ?? childEnv.SHELL });
   const preparedLarkToolBinding = boundLark ? prepareLarkToolEnv({ env: childEnv, effectivePath: perBotInjectEnv.PATH ?? childEnv.PATH, effectiveShell: perBotInjectEnv.SHELL ?? childEnv.SHELL, dataDir: process.env.SESSION_DATA_DIR!,
-    sessionId: cfg.sessionId, appId: cfg.larkAppId, brand: cfg.brand, canonicalPaths: sandboxRequested, userNative: larkUserNative(cfg.larkToolTriggerUserAuth ?? cfg.triggerUserAuth) }) : undefined;
+    sessionId: cfg.sessionId, appId: cfg.larkAppId, brand: cfg.brand, canonicalPaths: sandboxRequested, userNative: larkUserNativeEffective({ triggerUserAuth: cfg.larkToolTriggerUserAuth ?? cfg.triggerUserAuth, identityTools: cfg.identityTools }) }) : undefined;
   if (cfg.triggerUserAuth?.enabled && process.env.SESSION_DATA_DIR) {
     // Say plainly how protected the token store actually is. Without the
     // allowlist sandbox the agent runs as the same OS user as botmux and can

@@ -70,9 +70,9 @@ import { ModelPinBusyError, modelPinClearError } from './model-pin.js';
 import { botModelPins, clearModelPins } from './model-pin-store.js';
 import { listAutomationUsers, resolveAutomationUser, resolveFixedToolUser } from '../services/automation-identity.js';
 import { automationIdentityTools } from '../services/automation-identity-config.js';
-import { managedSessionCapable, normalizeToolIdentityPolicy } from '../services/tool-identity-config.js';
+import { larkUserNativeEffective, managedSessionCapable, normalizeToolIdentityPolicy } from '../services/tool-identity-config.js';
 import { selectToolCredential } from './tool-identity-policy.js';
-import { toolIdentityDecisionFromReplyTarget } from './tool-identity-decision.js';
+import { toolIdentityDecisionFromReplyTarget, type ToolIdentityReplyTargetFields } from './tool-identity-decision.js';
 import { getConnector } from '../services/connector-store.js';
 import { normalizeCodexProfile, scanCodexProfiles, validateCodexProfile, CodexProfileError } from '../services/codex-profiles.js';
 import { REPLY_FOOTER_KEYS, normalizeReplyFooter, type ReplyFooterPreferences } from '../services/reply-footer.js';
@@ -918,7 +918,7 @@ import { readPluginBytedcliOperationPresets } from './plugins/bytedcli-operation
 import { BytedcliCommandDiscoveryError } from './bytedcli-command-discovery.js';
 import { applyPluginBytedcliOperationPreset } from '../services/bytedcli-operation-preset-store.js';
 import { revokeTriggerUserAuth } from '../services/revoke-trigger-user-auth.js';
-import { tokenStoreProtection, triggerUserAuthApplies, larkUserNative, credentialSourceOf, larkToolBindingEnabled, capabilityOn, capabilitiesOf, IDENTITY_ROUTE_TOOLS, TRIGGER_USER_AUTH_TOOLS, type IdentityRouteTool, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
+import { tokenStoreProtection, triggerUserAuthApplies, credentialSourceOf, larkUserNative, larkToolBindingEnabled, capabilityOn, capabilitiesOf, IDENTITY_ROUTE_TOOLS, TRIGGER_USER_AUTH_TOOLS, type IdentityRouteTool, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { platformCredentialsUrl } from '../platform/credential-grant-client.js';
 import { scanCredentialBearingMcpServers, credentialBearingMcpAdvisory } from '../services/credential-bearing-mcp.js';
 import { clampSessionTagName, defaultSessionTagName } from '../services/feed-group-tagger.js';
@@ -6907,6 +6907,31 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   let bot: ReturnType<typeof getBot>['config'];
   try { bot = larkToolBotConfig(targetLarkAppId!); }
   catch { return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' }); }
+  // One effective native decision for every route below (review R1): the
+  // legacy capability check is necessary but not sufficient when the V2
+  // per-tool model (fixed user, frozen decision, delegated grant) claims
+  // `lark-cli`.
+  const larkNativeDecisionFor = (
+    cfg: Pick<typeof bot, 'triggerUserAuth' | 'toolIdentity' | 'toolIdentityInvalid'>,
+    turnId: string | undefined,
+    replyTargets: Record<string, ToolIdentityReplyTargetFields | undefined> | undefined,
+    delegated: boolean,
+  ): boolean => larkUserNativeEffective({
+    triggerUserAuth: cfg.triggerUserAuth,
+    toolIdentity: cfg.toolIdentity,
+    toolIdentityInvalid: cfg.toolIdentityInvalid,
+    delegated,
+    frozenDecision: turnId ? toolIdentityDecisionFromReplyTarget(replyTargets?.[turnId]) : undefined,
+  });
+  const larkDocumentPolicyFor = (
+    cfg: Pick<typeof bot, 'larkBotDocumentDelivery' | 'triggerUserAuth' | 'larkToolBinding' | 'toolIdentity' | 'toolIdentityInvalid'>,
+    turnId: string | undefined,
+    session: { replyTargets?: Record<string, ToolIdentityReplyTargetFields | undefined> } | undefined,
+    delegated: boolean,
+  ): boolean => larkBotDocumentDeliveryEnabled(cfg, {
+    delegated,
+    frozenDecision: turnId ? toolIdentityDecisionFromReplyTarget(session?.replyTargets?.[turnId]) : undefined,
+  });
   if (!ephemeralWorkflow && ds && (sessionStore.hasInternalTaskSessionBinding(ds.session) || ds.initConfig?.internalTaskExecution === true
     || ds.managedTurnOrigin?.turnId?.startsWith('trg_runas_internal_'))) {
     const live = process.platform === 'linux' && peer?.ok
@@ -6938,7 +6963,18 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   }
   // Document delivery is a separate, attested host operation. No caller argv,
   // target person or post-create object id is accepted as creation evidence.
-  const documentPolicyEnabled = larkBotDocumentDeliveryEnabled(bot);
+  const documentPolicyTurn = ds?.managedTurnOrigin?.identityTurnId
+    ?? ds?.managedTurnOrigin?.turnId
+    ?? detachedScheduled?.scheduledTurnId;
+  const documentPolicySession = ds?.session ?? detachedScheduled?.session;
+  const documentDelegationFor = (turnId: string | undefined) => turnId
+    ? currentLarkToolDelegation(config.session.dataDir, params.sessionId, turnId)
+    : undefined;
+  const documentPolicyForBot = (cfg: typeof bot): boolean =>
+    cfg.larkBotDocumentDelivery === true && larkUserNative(cfg.triggerUserAuth)
+      ? larkDocumentPolicyFor(cfg, documentPolicyTurn, documentPolicySession, !!documentDelegationFor(documentPolicyTurn))
+      : false;
+  const documentPolicyEnabled = documentPolicyForBot(bot);
   const documentExecutionInput = documentPolicyEnabled && ds && peer?.ok
     ? { sessionId: params.sessionId, peer: peer.peer, findSession, allowScheduledToolActor: true }
     : undefined;
@@ -6971,7 +7007,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       }
       if (documentOrigin?.trustedCaller?.senderType === 'user' && !documentPerson) return false;
       const liveDelegated = documentTurn ? currentLarkToolDelegation(config.session.dataDir, params.sessionId, documentTurn) : undefined;
-      return larkBotDocumentDeliveryEnabled(liveBot) && liveBot.apiOnly !== true && liveBot.assistantMode !== true
+      const livePolicySession = ds?.session ?? detachedScheduled?.session;
+      return larkDocumentPolicyFor(liveBot, documentTurn, livePolicySession, !!liveDelegated)
+        && liveBot.apiOnly !== true && liveBot.assistantMode !== true
         && ds?.session.sandboxWithholdBotSecret !== true && detachedScheduled?.session.sandboxWithholdBotSecret !== true
         && !!documentTurn && process.platform === 'linux'
         && boundLarkToolRequest(req, params.sessionId, targetLarkAppId, liveBot)
@@ -7018,7 +7056,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   if (body.policyOnly === true) {
     const recipientMatches = trackedDocument ? await matchesDocumentRecipient(trackedDocument) : false;
     const active = documentRequestCurrent();
-    return jsonRes(res, 200, { ok: true, policyOnly: true, documentDelivery: active, documentDeliveryRequired: larkBotDocumentDeliveryEnabled(bot),
+    return jsonRes(res, 200, { ok: true, policyOnly: true, documentDelivery: active, documentDeliveryRequired: documentPolicyForBot(bot),
       ...(active ? { documentDeliveryTurn: documentTurn } : {}),
       ...(body.documentId ? { documentIdentity: active && recipientMatches ? 'bot' : 'user' } : {}) });
   }
@@ -7092,7 +7130,16 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     if (!trackedDocument || !await matchesDocumentRecipient(trackedDocument)) return jsonRes(res, documentDeadline?.expired ? 409 : 403, { ok: false, error: documentDeadline?.expired ? 'document_delivery_timed_out' : 'document_delivery_recipient_mismatch' });
   }
   // Per-person auth is on but lark-user is not among its capabilities: the machine's own lark-cli login serves `--as user`.
-  if (body.mode === 'user' && larkUserNative(bot.triggerUserAuth)) {
+  // The V2 per-tool model (fixed user, frozen decision, delegated grant) can
+  // still claim lark-cli in that configuration; only a truly native decision
+  // may take the host path (review R1).
+  const preNativeTurnId = ds?.managedTurnOrigin?.identityTurnId
+    ?? ds?.managedTurnOrigin?.turnId
+    ?? detachedScheduled?.scheduledTurnId;
+  const preNativeSession = ds?.session ?? detachedScheduled?.session;
+  const preNativeDelegated = body.mode === 'user' && larkUserNative(bot.triggerUserAuth)
+    ? documentDelegationFor(preNativeTurnId) : undefined;
+  if (body.mode === 'user' && larkNativeDecisionFor(bot, preNativeTurnId, preNativeSession?.replyTargets, !!preNativeDelegated)) {
     // An ephemeral workflow never exports the host login. This branch precedes
     // both native:true and machineCredential, including the second request the
     // Linux runner makes automatically after a native response.
@@ -7160,14 +7207,21 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
             && targetMatches(liveBackground) && !liveBackground.session.headless
             && (!liveBackground.ds || (targetMatches(liveBackground.ds) && !liveBackground.ds.session.headless))
             && !sessionTransportDisabled(liveBackground);
-        if (!targetStillValid || live.apiOnly === true || !larkUserNative(live.triggerUserAuth)
+        const liveTurnId = ds
+          ? (ds.managedTurnOrigin?.identityTurnId ?? ds.managedTurnOrigin?.turnId)
+          : liveBackground?.scheduledTurnId;
+        const liveSession = ds?.session ?? liveBackground?.session;
+        const liveDelegated = ds && larkUserNative(live.triggerUserAuth)
+          ? documentDelegationFor(liveTurnId) : undefined;
+        if (!targetStillValid || live.apiOnly === true
+          || !larkNativeDecisionFor(live, liveTurnId, liveSession?.replyTargets, !!liveDelegated)
           || !boundLarkToolRequest(req, params.sessionId, targetLarkAppId, live)) {
           return jsonRes(res, 409, { ok: false, error: 'lark_tool_machine_policy_changed' });
         }
       } catch { return jsonRes(res, 409, { ok: false, error: 'lark_tool_machine_policy_changed' }); }
       return jsonRes(res, 200, { ok: true, ...identity, mode: 'user', issuer: 'machine', credentialType: 'user_access_token' });
     }
-    return jsonRes(res, 200, { ok: true, appId: bot.larkAppId, mode: 'user', native: true, ...(larkBotDocumentDeliveryEnabled(bot) ? { documentDelivery: documentCurrent(), documentDeliveryRequired: true } : {}) });
+    return jsonRes(res, 200, { ok: true, appId: bot.larkAppId, mode: 'user', native: true, ...(documentPolicyForBot(bot) ? { documentDelivery: documentCurrent(), documentDeliveryRequired: true } : {}) });
   }
   if (body.machineCredential === true) return jsonRes(res, 409, { ok: false, error: 'lark_tool_machine_policy_changed' });
   if (body.mode === 'user' && validHeadlessSession) {
@@ -7241,7 +7295,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       }
       return jsonRes(res, 200, { ok: true, appId: bot.larkAppId, mode: 'bot', hosted: true,
         ...(botResponse ? { botResponse } : {}),
-        ...(larkBotDocumentDeliveryEnabled(bot) ? { documentDelivery: documentCurrent(), documentDeliveryRequired: true } : {}) });
+        ...(documentPolicyForBot(bot) ? { documentDelivery: documentCurrent(), documentDeliveryRequired: true } : {}) });
     }
     let token: unknown;
     try {
@@ -7281,7 +7335,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     if (body.documentId !== undefined && (!trackedDocument || !await matchesDocumentRecipient(trackedDocument))) return jsonRes(res, documentDeadline?.expired ? 409 : 403, { ok: false, error: documentDeadline?.expired ? 'document_delivery_timed_out' : 'document_delivery_recipient_mismatch' });
     return jsonRes(res, 200, {
       ok: true, appId: bot.larkAppId, mode: 'bot', credentialType: 'tenant_access_token', credential: token,
-      ...(larkBotDocumentDeliveryEnabled(bot) ? { documentDelivery: documentCurrent(), documentDeliveryRequired: true } : {}),
+      ...(documentPolicyForBot(bot) ? { documentDelivery: documentCurrent(), documentDeliveryRequired: true } : {}),
     });
   }
   // F3 fail-closed: a sticky identity-decision conflict means the live worker's
@@ -7488,12 +7542,18 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   if (larkDecision.mode === 'denied') {
     return jsonRes(res, 403, { ok: false, error: `tool_identity_${larkDecision.reason}` });
   }
-  const selectedManagedUser = !delegated && larkDecision.mode === 'bound_app'
+  const selectedManagedUser = !delegated
+    && (larkDecision.mode === 'bound_app'
+      || (larkDecision.mode === 'managed_user' && larkDecision.source !== 'sender'))
     ? larkDecision.user
     : undefined;
-  if (selectedManagedUser && (selectedManagedUser.larkAppId !== bot.larkAppId
-    || !selectedManagedUser.unionId?.startsWith('on_')
-    || !canOperate(bot.larkAppId, targetChatId, selectedManagedUser.openId, selectedManagedUser.unionId))) {
+  const selectedManagedStrict = larkDecision.mode === 'bound_app'
+    || (larkDecision.mode === 'managed_user' && larkDecision.source === 'automatic_default');
+  if (selectedManagedUser && (
+    ((selectedManagedStrict || selectedManagedUser.larkAppId !== undefined)
+      && selectedManagedUser.larkAppId !== bot.larkAppId)
+    || (selectedManagedStrict && (!selectedManagedUser.unionId?.startsWith('on_')
+      || !canOperate(bot.larkAppId, targetChatId, selectedManagedUser.openId, selectedManagedUser.unionId))))) {
     return jsonRes(res, 403, { ok: false, error: 'tool_identity_access_denied' });
   }
   if (selectedManagedUser?.unionId) {
@@ -7609,11 +7669,14 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       const liveDs = detachedForUser ? undefined : findSession(params.sessionId);
       const liveDetached = detachedForUser && backgroundInput
         ? resolveRegisteredBackgroundContext(backgroundInput) : null;
+      const liveReplySession = detachedForUser ? liveDetached?.session : liveDs?.session;
+      const liveDelegated = !detachedForUser && larkUserNative(liveBot.triggerUserAuth)
+        ? documentDelegationFor(identityTurn) : undefined;
       return liveBot.larkAppId === targetLarkAppId && liveBot.apiOnly !== true
         && boundLarkToolRequest(req, params.sessionId, targetLarkAppId, liveBot)
         // A request admitted as managed must not finish under a newly native or
         // capability-revoked policy. Re-evaluate both against the LIVE bot too.
-        && !larkUserNative(liveBot.triggerUserAuth)
+        && !larkNativeDecisionFor(liveBot, identityTurn, liveReplySession?.replyTargets, !!liveDelegated)
         && (!delegated || triggerUserAuthApplies(liveBot.triggerUserAuth, 'lark-cli'))
         && (detachedForUser
           ? !!liveDetached && liveDetached.job.id === detachedForUser.job.id
@@ -8492,7 +8555,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     // keeps completing it while the session/app stay valid (isAuthorizationValid),
     // and auth-status publishes the token only to a live turn whose caller is
     // the same human (frozen on the request). A different caller stays refused.
-    if (larkUserNative(cfg.triggerUserAuth) || (!boundTool && !triggerUserAuthApplies(cfg.triggerUserAuth, 'lark-cli')) || !authorizationAdmitted) {
+    if (larkNativeDecisionFor(cfg, identityTurnId, ds.session.replyTargets, !!delegated) || (!boundTool && !triggerUserAuthApplies(cfg.triggerUserAuth, 'lark-cli')) || !authorizationAdmitted) {
       return jsonRes(res, 409, { ok: false, error: 'lark_user_auth_disabled' });
     }
 
@@ -8601,7 +8664,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     if (action === 'auth-check') {
       const sourceLiveCfg = getBot(ds.larkAppId).config;
       const liveCfg=internalOrigin?{...sourceLiveCfg,triggerUserAuth:internalToolCredentialPolicy(sourceLiveCfg,'lark-cli')}:sourceLiveCfg;
-      if (larkUserNative(liveCfg.triggerUserAuth) || (!boundTool && !triggerUserAuthApplies(liveCfg.triggerUserAuth, 'lark-cli'))) {
+      if (larkNativeDecisionFor(liveCfg, identityTurnId, ds.session.replyTargets, !!delegated) || (!boundTool && !triggerUserAuthApplies(liveCfg.triggerUserAuth, 'lark-cli'))) {
         return jsonRes(res, 409, { ok: false, error: 'lark_user_auth_disabled' });
       }
       const appId = liveCfg.larkAppId;
@@ -8697,7 +8760,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
           && JSON.stringify(live.larkTransport ?? { mode: 'direct' }) === transportIdentity
           && JSON.stringify(live.clientAssertion ?? null) === assertionKey
           && normalizeBrand(live.brand) === brand
-          && !larkUserNative(live.triggerUserAuth)
+          && !larkNativeDecisionFor(live, identityTurnId, ds.session.replyTargets, !!delegated)
           && (!!boundTool || triggerUserAuthApplies(live.triggerUserAuth, 'lark-cli'))
           && boundLarkPlatformPolicy(live) === larkPolicy;
       } catch { return false; }

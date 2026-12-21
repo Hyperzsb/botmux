@@ -304,7 +304,7 @@ export function createCodebuddyAdapter(pathOverride?: string): CliAdapter {
     buildArgs({
       sessionId, resume, resumeSessionId, forkSession, workingDir, model, reasoningEffort,
       disableCliBypass, botName, botOpenId, larkAppId, locale, noTransport, attentionSendSupported, triggerUserAuth,
-      larkToolAppId, promptInjection, replyDelivery, solo, env, envUnset, readIsolation,
+      larkToolAppId, larkToolUserNative, promptInjection, replyDelivery, solo, env, envUnset, readIsolation,
     }) {
       const args: string[] = [];
       let nativeId = sessionId;
@@ -359,6 +359,7 @@ export function createCodebuddyAdapter(pathOverride?: string): CliAdapter {
           attentionSendSupported,
           triggerUserAuth,
           larkToolAppId,
+          larkToolUserNative,
           builtinSkillBlock: builtinSkillBlockForInjectsSessionContext(larkAppId, locale, {
             asksViaHook: false,
             whiteboardEnabled: whiteboardEnabled(),

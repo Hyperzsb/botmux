@@ -624,6 +624,90 @@ describe('session application identity route', () => {
       'cli_bound', 'bound-secret', 'feishu', 'ou_fixed', undefined, undefined,
     );
   });
+  describe('R1: per-tool lark-cli claims suppress the bytecloud-only native branch', () => {
+    const fixedUser = { larkAppId: 'cli_bound', openId: 'ou_fixed', unionId: 'on_fixed' };
+    const bytecloudOnly = () => parseTriggerUserAuthConfig({ enabled: true, capabilities: ['bytecloud'] })!;
+    const post = (body: Record<string, unknown>) => fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+      body: JSON.stringify(body),
+    });
+    const useFixedBot = (allowedUsers: string[] = [fixedUser.openId], extra: Record<string, unknown> = {}) => {
+      vi.mocked(bots.getBot).mockReturnValue({
+        config: {
+          larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', larkToolBinding: true,
+          triggerUserAuth: bytecloudOnly(),
+          toolIdentity: { user: fixedUser, tools: ['lark-cli'], credentialSource: 'local' },
+          ...extra,
+        },
+        resolvedAllowedUsers: allowedUsers,
+        resolvedBlockedUsers: [],
+      } as any);
+      vi.mocked(identities.resolveVerifiedUserIdentity).mockImplementation(async (_app, openId) => ({
+        openId, unionId: openId === fixedUser.openId ? fixedUser.unionId : undefined, type: 'user',
+      } as any));
+      vi.mocked(tokens.resolveUserToken).mockImplementation(async (_app, _secret, _brand, openId) => `grant:${openId}`);
+    };
+
+    it('uses the fixed lark-cli user instead of the machine native branch', async () => {
+      useFixedBot();
+      const response = await post({ mode: 'user' });
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      expect(body).toMatchObject({
+        ok: true, appId: 'cli_bound', mode: 'user',
+        credentialType: 'user_access_token', credential: 'grant:ou_fixed',
+      });
+      expect(body).not.toHaveProperty('native');
+      expect(body).not.toHaveProperty('issuer');
+      expect(tokens.resolveUserToken).toHaveBeenCalledExactlyOnceWith(
+        'cli_bound', 'bound-secret', 'feishu', 'ou_fixed', undefined, undefined,
+      );
+    });
+
+    it('refuses a fixed user who cannot operate the bot instead of falling back to machine or native', async () => {
+      useFixedBot(['ou_owner']);
+      const response = await post({ mode: 'user' });
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ ok: false, error: 'tool_identity_access_denied' });
+      expect(tokens.resolveUserToken).not.toHaveBeenCalled();
+    });
+
+    it('rejects machineCredential when the fixed user claims lark-cli', async () => {
+      useFixedBot();
+      const response = await post({ mode: 'user', machineCredential: true });
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({ ok: false, error: 'lark_tool_machine_policy_changed' });
+      expect(tokens.resolveUserToken).not.toHaveBeenCalled();
+    });
+
+    it('keeps the explicit native branch and bot role when no fixed user claims lark-cli', async () => {
+      vi.mocked(bots.getBot).mockReturnValue({
+        config: {
+          larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', larkToolBinding: true,
+          triggerUserAuth: bytecloudOnly(),
+        },
+        resolvedAllowedUsers: ['ou_sender'], resolvedBlockedUsers: [],
+      } as any);
+      const user = await post({ mode: 'user' });
+      expect(user.status).toBe(200);
+      expect(await user.json()).toEqual({ ok: true, appId: 'cli_bound', mode: 'user', native: true });
+      expect(tokens.resolveUserToken).not.toHaveBeenCalled();
+      const bot = await request('bot');
+      expect(bot.status).toBe(200);
+      expect(await bot.json()).toMatchObject({
+        ok: true, appId: 'cli_bound', mode: 'bot',
+        credentialType: 'tenant_access_token', credential: 'bound-bot-token',
+      });
+    });
+
+    it('fails closed when the fixed lark-cli assignment is configured invalid', async () => {
+      useFixedBot(undefined, { toolIdentity: undefined, toolIdentityInvalid: 'foreign_app' });
+      const response = await post({ mode: 'user' });
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ ok: false, error: 'tool_identity_config_invalid' });
+      expect(tokens.resolveUserToken).not.toHaveBeenCalled();
+    });
+  });
   it('refuses managed Lark user identity when the frozen automation scope excludes lark-cli', async () => {
     session.session.replyTargets = {
       om_turn: {

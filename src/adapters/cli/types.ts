@@ -358,6 +358,10 @@ export interface CliAdapter {
      *  to state that lark-cli defaults to the bot even when other tools keep
      *  per-turn initiator credentials. */
     larkToolAppId?: string;
+    /** Effective native lark-cli mode resolved by the daemon (R1); forwarded to
+     *  buildBotmuxSystemPromptText so fixed-user / frozen / delegated sessions
+     *  never keep the native guidance. */
+    larkToolUserNative?: boolean;
     /** Env the CLI must forward to the SHELL COMMANDS it runs, not merely hold
      *  itself. Codex does not pass its own environment to shell subprocesses,
      *  so the trigger-user wrapper vars (BOTMUX_IDENTITY_BIN / ZDOTDIR /

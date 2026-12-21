@@ -266,6 +266,7 @@ export function createOhMyPiAdapter(
       replyDelivery,
       triggerUserAuth,
       larkToolAppId,
+      larkToolUserNative,
       noTransport,
       attentionSendSupported,
       solo,
@@ -301,6 +302,7 @@ export function createOhMyPiAdapter(
         attentionSendSupported,
         triggerUserAuth,
         larkToolAppId,
+        larkToolUserNative,
         replyDelivery: effectiveReplyDelivery,
         solo,
         // A native gateway's core gives this CLI no built-in plugin dir, which
