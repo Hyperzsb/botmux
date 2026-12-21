@@ -56,6 +56,7 @@ beforeEach(() => {
     'fi',
     'printf "%s\\t%s\\n" "$HOME" "$*" >> "$STUB_LOG"',
     'printf "%s|%s|%s\\n" "$MEEGLE_USER_ACCESS_TOKEN" "$BYTEDCLI_MEEGO_ACCESS_TOKEN" "$BYTEDCLI_MEEGO_COOKIE" >> "$STUB_LOG.env"',
+    'if [ -n "$STUB_SITE_LOG" ]; then printf "%s|%s\\n" "$BYTECLOUD_CLI_API_JWT_TOKEN_CN" "$BYTECLOUD_CLI_API_JWT_TOKEN_I18N_TT" >> "$STUB_SITE_LOG"; fi',
     'store="$HOME/.meegle"',
     '[ "$1" = -j ] && shift',
     '[ "$1" = meego ] || { echo \'{"status":"success","data":{}}\'; exit 0; }',
@@ -136,6 +137,39 @@ function session(id: string, openId: string | undefined): string {
 
 function actAs(id: string, openId: string): void {
   writeSessionIdentity(dataDir(), id, { tool: 'bytedcli', cloudJwt: 'jwt', openId, meegoHome: ensureMeegoStore(openId) }, 'single');
+}
+
+/** A session whose current turn carries multi-site local grants (`cloudJwts`),
+ *  which the wrapper routes through its `bytedcli-user` branch. */
+function multiSiteSession(
+  id: string,
+  openId: string | undefined,
+  opts: {
+    cloudJwts?: Partial<Record<'cn' | 'i18n-tt' | 'i18n-bd' | 'us-ttp' | 'eu-ttp', string>>;
+    meegoConsentRequired?: boolean;
+    turnId?: string;
+    meegoOnly?: boolean;
+    nativeCapabilities?: Parameters<typeof renderIdentityWrapper>[4];
+  } = {},
+): string {
+  ensureSessionTempDir(dataDir(), id);
+  const wrapper = join(dir, `wrapper-${id}`);
+  writeFileSync(wrapper, renderIdentityWrapper('bytedcli', realCli, 'single', undefined, opts.nativeCapabilities));
+  const identity: CliIdentity = opts.meegoOnly
+    ? {
+        tool: 'bytedcli', cloudJwt: '', meegoOnly: true,
+        ...(openId ? { openId, meegoHome: ensureMeegoStore(openId) } : {}),
+        ...(opts.meegoConsentRequired ? { meegoConsentRequired: true as const } : {}),
+        ...(opts.turnId ? { turnId: opts.turnId } : {}),
+      }
+    : {
+        tool: 'bytedcli', cloudJwts: opts.cloudJwts ?? { cn: 'jwt-cn' },
+        ...(openId ? { openId, meegoHome: ensureMeegoStore(openId) } : {}),
+        ...(opts.meegoConsentRequired ? { meegoConsentRequired: true as const } : {}),
+        ...(opts.turnId ? { turnId: opts.turnId } : {}),
+      };
+  writeSessionIdentity(dataDir(), id, identity, 'single');
+  return wrapper;
 }
 
 interface RunOpts {
@@ -550,5 +584,157 @@ describe('a bot without consent and no shared login yet', () => {
     expect(asked.code).toBe(77);
     expect(botmuxCalls()).toEqual(['auth request --provider meego']);
     expect(cliCalls()).toEqual([]);
+  });
+});
+
+describe('multi-site local grants (bytedcli-user) keep the Meego login behavior', () => {
+  it('shares the person\'s Meego login across sessions and uses their store link', () => {
+    const first = multiSiteSession('sess-ms-first', ALICE);
+    const second = multiSiteSession('sess-ms-second', ALICE);
+    const siteLog = join(dir, 'ms-site.log');
+
+    const before = run(first, 'sess-ms-first', ['-j', 'meego', 'user', 'me'], { env: { STUB_SITE_LOG: siteLog } });
+    expect(before.code).toBe(77);
+    expect(before.stderr).toContain('已把授权链接私聊发给你');
+    expect(botmuxCalls()).toEqual(['auth request --provider meego']);
+
+    loginInStore(ALICE, 'alice-multi');
+    const retry = run(first, 'sess-ms-first', ['-j', 'meego', 'user', 'me'], { env: { STUB_SITE_LOG: siteLog } });
+    expect(retry.code).toBe(0);
+    expect(retry.stdout).toContain('alice-multi');
+    expect(run(second, 'sess-ms-second', ['-j', 'meego', 'user', 'me']).stdout).toContain('alice-multi');
+
+    const home = bytedcliTurnHome(dataDir(), 'sess-ms-first', { openId: ALICE });
+    expect(cliCalls().at(-2)?.home).toBe(home);
+    expect(lstatSync(join(home, '.meegle')).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(join(home, '.meegle'))).toBe(join(storeHome(ALICE), '.meegle'));
+    // The site-labelled grant still reaches the governed CLI as its CN token.
+    expect(readFileSync(siteLog, 'utf8').trim().split('\n')).toEqual(['jwt-cn|', 'jwt-cn|']);
+  });
+
+  it('runs region-free Meego even with only an overseas site ticket, while ordinary ByteCloud commands stay guarded', () => {
+    const wrapper = multiSiteSession('sess-ms-overseas', ALICE, { cloudJwts: { 'i18n-tt': 'jwt-tt' } });
+    loginInStore(ALICE, 'alice-overseas');
+
+    const meego = run(wrapper, 'sess-ms-overseas', ['-j', 'meego', 'user', 'me']);
+    expect(meego.code).toBe(0);
+    expect(meego.stdout).toContain('alice-overseas');
+
+    const refused = run(wrapper, 'sess-ms-overseas', ['auth', 'userinfo']);
+    expect(refused.code).toBe(77);
+    expect(refused.stderr).toContain('没有站点 cn 的 ByteCloud 凭证');
+    expect(cliCalls().map(c => c.args)).toEqual(['meego user me']);
+
+    const selected = run(wrapper, 'sess-ms-overseas', ['auth', 'userinfo'], { env: { BYTEDCLI_CLOUD_SITE: 'i18n-tt' } });
+    expect(selected.code).toBe(0);
+    expect(cliCalls().map(c => c.args)).toEqual(['meego user me', 'auth userinfo']);
+  });
+
+  it('keeps the shared-store consent gate for reads and mutations', () => {
+    const wrapper = multiSiteSession('sess-ms-consent', ALICE, { meegoConsentRequired: true });
+    loginInStore(ALICE, 'alice-consent');
+
+    const asked = run(wrapper, 'sess-ms-consent', ['-j', 'meego', 'user', 'me'], { botmuxMsg: '已私下请 TA 确认' });
+    expect(asked.code).toBe(77);
+    expect(asked.stderr).toContain('已私下请 TA 确认');
+    expect(asked.stdout).not.toContain('alice-consent');
+    expect(cliCalls()).toEqual([]);
+    expect(botmuxCalls()).toEqual(['auth request --provider meego']);
+
+    const allowed = run(wrapper, 'sess-ms-consent', ['-j', 'meego', 'user', 'me'], { botmuxExit: 0 });
+    expect(allowed.code).toBe(0);
+    expect(allowed.stdout).toContain('alice-consent');
+
+    const callsBeforeStatus = cliCalls().length;
+    const status = run(wrapper, 'sess-ms-consent', ['-j', 'meego', 'status']);
+    expect(status.code).toBe(77);
+    expect(cliCalls().length).toBe(callsBeforeStatus);
+    expect(storedCredential(ALICE)).toBe('alice-consent');
+
+    const logout = run(wrapper, 'sess-ms-consent', ['-j', 'meego', 'logout'], { botmuxExit: 0 });
+    expect(logout.code).toBe(0);
+    expect(existsSync(join(storeHome(ALICE), '.meegle', 'credentials-bytedcli.enc'))).toBe(false);
+  });
+
+  it('never runs the real Meego login and preserves tenant and unattended rules', () => {
+    const wrapper = multiSiteSession('sess-ms-login', ALICE);
+    const plain = run(wrapper, 'sess-ms-login', ['meego', 'login']);
+    expect(plain.code).toBe(77);
+    expect(plain.stderr).toContain('已把授权链接私聊发给你');
+    expect(`${plain.stdout}${plain.stderr}`).not.toMatch(/https?:\/\//);
+    expect(cliCalls()).toEqual([]);
+    expect(botmuxCalls()).toEqual(['auth request --provider meego']);
+
+    const tenant = run(wrapper, 'sess-ms-login', ['meego', 'login', '--tenant', 'dcar']);
+    expect(tenant.code).toBe(77);
+    expect(cliCalls()).toEqual([{
+      home: bytedcliTurnHome(dataDir(), 'sess-ms-login', { openId: ALICE }),
+      args: 'meego config --tenant dcar',
+    }]);
+    expect(botmuxCalls().at(-1)).toBe('auth request --provider meego --tenant dcar');
+
+    const job = multiSiteSession('sess-ms-job', ALICE, { turnId: 'schedule:task:turn' });
+    const unattended = run(job, 'sess-ms-job', ['-j', 'meego', 'user', 'me']);
+    expect(unattended.code).toBe(77);
+    expect(unattended.stderr).toContain('无人值守的运行不会发起 Meego 登录');
+    expect(botmuxCalls().at(-1)).toBe('auth request --provider meego --unattended');
+    expect(cliCalls()).toHaveLength(1);
+  });
+
+  it('ByteCloud-only (native Meego): Meego runs natively in the machine HOME while ByteCloud commands keep the multi-site identity', () => {
+    const wrapper = multiSiteSession('sess-ms-native-meego', ALICE, {
+      cloudJwts: { cn: 'jwt-cn' }, nativeCapabilities: { meego: true },
+    });
+    loginInStore(ALICE, 'alice-login');
+    const machineHome = process.env.HOME!;
+    mkdirSync(join(machineHome, '.meegle'), { recursive: true });
+    writeFileSync(join(machineHome, '.meegle', 'credentials-bytedcli.enc'), 'machine-login');
+    const siteLog = join(dir, 'native-meego-site.log');
+
+    const meego = run(wrapper, 'sess-ms-native-meego', ['-j', 'meego', 'user', 'me'], { env: { STUB_SITE_LOG: siteLog } });
+    expect(meego.code).toBe(0);
+    expect(meego.stdout).toContain('machine-login');
+    expect(meego.stdout).not.toContain('alice-login');
+    expect(cliCalls().at(-1)?.home).toBe(machineHome);
+    expect(botmuxCalls()).toEqual([]);
+    expect(existsSync(join(bytedcliTurnHome(dataDir(), 'sess-ms-native-meego', { openId: ALICE }), '.meegle'))).toBe(false);
+
+    const cloud = run(wrapper, 'sess-ms-native-meego', ['auth', 'userinfo'], { env: { STUB_SITE_LOG: siteLog } });
+    expect(cloud.code).toBe(0);
+    expect(cliCalls().at(-1)?.home).toBe(bytedcliTurnHome(dataDir(), 'sess-ms-native-meego', { openId: ALICE }));
+    expect(readFileSync(siteLog, 'utf8').trim().split('\n')).toEqual(['|', 'jwt-cn|']);
+  });
+
+  it('Meego-only (native ByteCloud): Meego stays in the person\'s shared store while ordinary commands run natively', () => {
+    const wrapper = multiSiteSession('sess-ms-meego-only', ALICE, {
+      meegoOnly: true, nativeCapabilities: { bytecloud: true },
+    });
+    loginInStore(ALICE, 'alice-meego-only');
+    const machineHome = process.env.HOME!;
+    mkdirSync(join(machineHome, '.meegle'), { recursive: true });
+    writeFileSync(join(machineHome, '.meegle', 'credentials-bytedcli.enc'), 'machine-login');
+
+    const meego = run(wrapper, 'sess-ms-meego-only', ['-j', 'meego', 'user', 'me']);
+    expect(meego.code).toBe(0);
+    expect(meego.stdout).toContain('alice-meego-only');
+    expect(meego.stdout).not.toContain('machine-login');
+    const home = bytedcliTurnHome(dataDir(), 'sess-ms-meego-only', { openId: ALICE });
+    expect(cliCalls().at(-1)?.home).toBe(home);
+    expect(readlinkSync(join(home, '.meegle'))).toBe(join(storeHome(ALICE), '.meegle'));
+
+    const native = run(wrapper, 'sess-ms-meego-only', ['auth', 'userinfo']);
+    expect(native.code).toBe(0);
+    expect(cliCalls().at(-1)?.home).toBe(machineHome);
+    expect(botmuxCalls()).toEqual([]);
+
+    const bob = multiSiteSession('sess-ms-meego-only-bob', BOB, {
+      meegoOnly: true, nativeCapabilities: { bytecloud: true },
+    });
+    const asked = run(bob, 'sess-ms-meego-only-bob', ['-j', 'meego', 'user', 'me']);
+    expect(asked.code).toBe(77);
+    expect(botmuxCalls()).toEqual(['auth request --provider meego']);
+    const bobNative = run(bob, 'sess-ms-meego-only-bob', ['auth', 'userinfo']);
+    expect(bobNative.code).toBe(0);
+    expect(cliCalls().at(-1)?.home).toBe(machineHome);
   });
 });

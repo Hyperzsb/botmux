@@ -2686,7 +2686,9 @@ export function renderIdentityWrapper(
     // Site-labelled local grants require an explicit token for the selected
     // partition. A legacy platform JWT keeps the SDK's own site validation;
     // the fresh HOME below still prevents any machine-login fallback.
-    '    if [ -z "$BYTEDCLI_USER_CLOUD_JWT" ]; then',
+    // Region-free commands (help, codebase, meego) never send the site
+    // partition's ByteCloud JWT, so a missing site ticket must not block them.
+    '    if [ -z "$BYTEDCLI_USER_CLOUD_JWT" ] && ! __botmux_bd_region_free "$@"; then',
     '      :',
     ...bytedcliSiteGuard,
     '    fi',
@@ -2732,6 +2734,11 @@ export function renderIdentityWrapper(
     "    trap '__botmux_bytedcli_forward INT' INT",
     "    trap '__botmux_bytedcli_forward TERM' TERM",
     '    trap __botmux_bytedcli_cleanup EXIT',
+    // Multi-site local grants select the bytedcli-user branch. It must keep
+    // the same Meego store/consent/login handling as the ordinary user branch.
+    '    __botmux_home="$__botmux_bytedcli_home"',
+    ...(governsMeego ? bytedcliMeegoBlock(realBinaryPath) : []),
+    `    unset ${UNATTENDED_VAR} ${MEEGO_HOME_VAR} ${MEEGO_CONSENT_VAR}`,
     '    exec 9<&0',
     '    (',
     // Non-interactive shells may make asynchronous children ignore INT/QUIT
