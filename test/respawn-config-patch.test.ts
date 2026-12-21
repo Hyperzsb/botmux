@@ -181,6 +181,39 @@ describe('respawnConfigPatchFromMessage', () => {
     expect(cfg.launchShell).toBe(forkSnapshot().launchShell);
   });
 
+  it('identityTools 三分态：undefined 保留、null/[] 清空、列表去重且不别名', () => {
+    const kept: Cfg = { ...forkSnapshot(), identityTools: ['lark-cli', 'bytedcli'] };
+    applyRespawnConfigPatch(kept, {});
+    expect(kept.identityTools).toEqual(['lark-cli', 'bytedcli']);
+
+    for (const clear of [null, [] as const]) {
+      const cleared: Cfg = { ...forkSnapshot(), identityTools: ['bytedcli'] };
+      applyRespawnConfigPatch(cleared, { identityTools: clear });
+      expect(cleared.identityTools).toBeUndefined();
+    }
+
+    const replaced: Cfg = { ...forkSnapshot(), identityTools: ['lark-cli'] };
+    const carried: ('lark-cli' | 'bytedcli' | 'larkdev')[] = ['larkdev', 'bytedcli', 'larkdev'];
+    applyRespawnConfigPatch(replaced, { identityTools: carried });
+    expect(replaced.identityTools).toEqual(['larkdev', 'bytedcli']);
+    carried.push('lark-cli');
+    expect(replaced.identityTools).toEqual(['larkdev', 'bytedcli']);
+  });
+
+  it('identityTools 与 model/binding 一样不受 parked 门控，并保留 null 清空语义', () => {
+    const next: ('lark-cli' | 'bytedcli' | 'larkdev')[] = ['lark-cli', 'larkdev'];
+    for (const parked of [false, true]) {
+      const cfg: Cfg = { ...forkSnapshot(), identityTools: ['bytedcli'] };
+      const patch = respawnConfigPatchFromMessage({ identityTools: next }, parked);
+      expect(patch.identityTools).toBe(next);
+      applyRespawnConfigPatch(cfg, patch);
+      expect(cfg.identityTools).toEqual(['lark-cli', 'larkdev']);
+    }
+    const cfg: Cfg = { ...forkSnapshot(), identityTools: ['bytedcli'] };
+    applyRespawnConfigPatch(cfg, respawnConfigPatchFromMessage({ identityTools: null }, false));
+    expect(cfg.identityTools).toBeUndefined();
+  });
+
   it('triggerUserAuth 与 model/binding 一样不受 parked 门控，并保留 null 清空语义', () => {
     const next = { enabled: false, tools: [] as string[] };
     for (const parked of [false, true]) {

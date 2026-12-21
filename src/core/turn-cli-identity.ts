@@ -461,7 +461,7 @@ async function publishTurnCliIdentityNow(
   if (personalIdentityAllowedAtStart && args.validateBeforeWrite && !publicationValid(args.validateBeforeWrite)) {
     rollbackOwnedPublication(args);
     args.afterPublication?.([], true);
-    return TRIGGER_USER_AUTH_TOOLS.map(tool => ({ tool, state: 'off' as const }));
+    return publicationTools.map(tool => ({ tool, state: 'off' as const }));
   }
   for (const result of settled) {
     if (result.status === 'rejected') throw result.reason;

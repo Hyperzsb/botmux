@@ -35,6 +35,7 @@ import { bytedcliInvocationRoot } from '../src/core/bytedcli-invocation-audit.js
 import { bytedcliAuditCommitLockRoot } from '../src/core/bytedcli-audit-lock.js';
 import { enumerateScratchSecretPaths } from '../src/adapters/backend/scratch-credentials.js';
 import { buildMacScratchProfile, macScratchNativeCarvePaths } from '../src/adapters/backend/scratch-sandbox-darwin.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 let root: string;
 beforeEach(() => {
@@ -547,5 +548,119 @@ printf 'MG_STORE='; read_host "$HOME/.meegle/credentials.enc"; printf '\\n'
     for (const [key, value] of Object.entries(expected)) {
       expect(inside.stdout, `${governed}: ${key}`).toContain(`${key}=${value}`);
     }
+  });
+});
+
+
+describe('hostBytedcliMaskForPolicy derives the sandbox mask from the managed scope (N4)', () => {
+  const identityPolicyForSpawn = loadWorkerFunction<(
+    cfg: { triggerUserAuth?: unknown; identityTools?: readonly string[] },
+    boundLark: boolean,
+  ) => Record<string, any> | undefined>('identityPolicyForSpawn', {});
+  const hostBytedcliMaskForPolicy = loadWorkerFunction<(
+    policy: unknown,
+    homeDir: string,
+    canonicalize: (path: string) => string,
+    env?: NodeJS.ProcessEnv,
+  ) => Record<string, any> | undefined>('hostBytedcliMaskForPolicy', {});
+
+  it('a fixed-user bytedcli assignment governs both ByteCloud and Meego even with sender auth off', () => {
+    const policy = identityPolicyForSpawn({
+      triggerUserAuth: { enabled: false, tools: [] },
+      identityTools: ['bytedcli'],
+    }, false);
+    expect(policy).toMatchObject({
+      enabled: true,
+      tools: ['bytedcli'],
+      capabilities: ['bytecloud', 'meego'],
+    });
+    expect(hostBytedcliMaskForPolicy(policy, '/home/u', p => p, {})).toEqual({
+      bytecloud: true,
+      meego: true,
+      extraPaths: ['/home/u/.local/share/bytedcli/data'],
+    });
+  });
+
+  it('honors custom BYTEDCLI_HOME / BYTEDCLI_CONFIG_DIR aliases through clean + canonicalize', () => {
+    const canonicalize = (p: string) => p.startsWith('/home/') ? '/mnt' + p : p;
+    const mask = hostBytedcliMaskForPolicy(
+      { enabled: true, tools: ['bytedcli'], capabilities: ['bytecloud'] },
+      '/home/u',
+      canonicalize,
+      { BYTEDCLI_HOME: '  /home/u/custom/../bcli  ', BYTEDCLI_CONFIG_DIR: 'relative/config' },
+    );
+    expect(mask).toEqual({
+      bytecloud: true,
+      meego: false,
+      extraPaths: ['/mnt/home/u/.local/share/bytedcli/data'],
+      homePaths: ['/mnt/home/u/bcli'],
+    });
+    expect(mask).not.toHaveProperty('configPaths');
+  });
+
+  it('ignores control-character env paths while keeping valid config aliases', () => {
+    const mask = hostBytedcliMaskForPolicy(
+      { enabled: true, tools: ['bytedcli'], capabilities: ['bytecloud'] },
+      '/home/u',
+      p => p,
+      { BYTEDCLI_HOME: '/home/u/\nbad', BYTEDCLI_CONFIG_DIR: '/home/u/config' },
+    );
+    expect(mask).toEqual({
+      bytecloud: true,
+      meego: false,
+      extraPaths: ['/home/u/.local/share/bytedcli/data'],
+      configPaths: ['/home/u/config'],
+    });
+    expect(mask).not.toHaveProperty('homePaths');
+  });
+
+  it.each([
+    ['meego-only', { enabled: true, tools: ['bytedcli'], capabilities: ['meego'] }, false, true],
+    ['bytecloud-only', { enabled: true, tools: ['bytedcli'], capabilities: ['bytecloud'] }, true, false],
+    ['fixed larkdev', identityPolicyForSpawn({
+      triggerUserAuth: { enabled: false, tools: [] },
+      identityTools: ['larkdev'],
+    }, false), true, false],
+  ] as const)('%s derives only its own capabilities', (_label, policy, bytecloud, meego) => {
+    expect(hostBytedcliMaskForPolicy(policy, '/home/u', p => p, {})).toEqual({
+      bytecloud,
+      meego,
+      extraPaths: ['/home/u/.local/share/bytedcli/data'],
+    });
+  });
+
+  it('returns undefined when no ByteCloud or Meego capability is governed', () => {
+    const cases = [
+      undefined,
+      { enabled: false, tools: ['bytedcli'], capabilities: ['bytecloud', 'meego'] },
+      { enabled: true, tools: [], capabilities: [] },
+      { enabled: true, tools: ['lark-cli'] },
+    ];
+    for (const policy of cases) {
+      expect(hostBytedcliMaskForPolicy(policy, '/home/u', p => p, {})).toBeUndefined();
+    }
+  });
+
+  it('feeds default and aliased credential roots into Linux scratch secret enumeration', () => {
+    const home = join(root, 'mask-home');
+    const customHome = join(home, 'custom-home');
+    const data = join(home, '.local', 'share', 'bytedcli', 'data');
+    const customData = join(customHome, '.local', 'share', 'bytedcli', 'data');
+    mkdirSync(customData, { recursive: true });
+    const policy = identityPolicyForSpawn({
+      triggerUserAuth: { enabled: false, tools: [] },
+      identityTools: ['bytedcli'],
+    }, false);
+    const mask = hostBytedcliMaskForPolicy(policy, home, p => p, { BYTEDCLI_HOME: customHome });
+    expect(mask).toBeDefined();
+    const secrets = enumerateScratchSecretPaths({
+      botmuxHomes: [join(home, '.botmux')],
+      dataDirs: [join(home, '.botmux', 'data')],
+      homeDir: home,
+      sessionId: 'sess-n4-mask',
+      maskHostBytedcliCredentials: mask as any,
+    });
+    expect(secrets.denyPaths).toContain(data);
+    expect(secrets.denyPaths).toContain(customData);
   });
 });

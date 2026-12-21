@@ -79,7 +79,7 @@ function restartHarness(s: ReturnType<typeof fixture>, opts: {
     latestModelForRespawn: () => undefined, latestTraexAutoModelForRespawn: () => undefined,
     latestCodexRpcInputForRespawn: () => undefined, latestLarkToolBindingForRespawn: () => undefined, latestReplyDeliveryForRespawn: () => undefined,
     latestQoderPermissionModeForRespawn: () => undefined, latestDisableCliBypassForRespawn: () => undefined,
-    latestTriggerUserAuthForRespawn: () => undefined,
+    latestTriggerUserAuthForRespawn: () => undefined, latestIdentityToolsForRespawn: () => undefined,
     latestPinEffortForRespawn: () => ({}), latestLaunchCommandsForRespawn: () => ({}), latestClaudeAdvisorForRespawn: () => ({}),
     destroyLivePaneBeforeRestart: vi.fn(), existsSync, forkWorker, logger: { warn: vi.fn(), info: vi.fn() }, tag: () => 'test' };
   scope.restartCoordinator = loadWorkerPoolClosure('restartCoordinator', scope);

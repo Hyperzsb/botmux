@@ -140,7 +140,7 @@ import { workerCliExecutionReport } from './core/cli-execution-mode.js';
 import { prepareLarkToolEnv, usesLarkToolBinding, cleanupLarkToolBinding, larkToolBindingPath, resolveLarkToolDataDir, resolveIdentityStorageModel, larkToolLoopbackService, type WorkflowLarkBindingMode } from './core/lark-tool-binding.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { protectedResultProfileAvailable } from './services/protected-result-delivery.js';
-import { larkToolBindingEnabled, tokenStoreProtection, triggerUserAuthApplies, capabilityOn, larkUserNative } from './services/trigger-user-auth.js';
+import { larkToolBindingEnabled, tokenStoreProtection, triggerUserAuthApplies, capabilityOn, capabilitiesOf, governedTriggerUserAuthTools, larkUserNative } from './services/trigger-user-auth.js';
 import { installAidenCodexShim, writeAidenCodexShellConfigs } from './services/aiden-codex-shim.js';
 import { scanCredentialBearingMcpServers, credentialBearingMcpAdvisory } from './services/credential-bearing-mcp.js';
 import { homedir, tmpdir, userInfo } from 'node:os';
@@ -49084,15 +49084,70 @@ export function identityPolicyForSpawn(
   const base = boundLark && cfg.triggerUserAuth
     ? { ...cfg.triggerUserAuth, tools: cfg.triggerUserAuth.tools.filter(tool => tool !== 'lark-cli') }
     : cfg.triggerUserAuth;
-  const extra = cfg.identityTools ?? [];
+  // A bound lark-cli is owned by the managed application binding, never by
+  // the trigger-user transport; filter it from the fixed-user extras too.
+  const extra = (cfg.identityTools ?? []).filter(tool => !(boundLark && tool === 'lark-cli'));
   if (!extra.length) return base;
-  const tools = new Set(base?.enabled ? base.tools : []);
-  for (const tool of extra) tools.add(tool);
+  if (!base?.enabled) {
+    // A disabled policy may still carry dormant capabilities/git fields. Do not
+    // revive them: derive the merged scope only from the transport tools.
+    const tools = [...new Set(extra)];
+    return {
+      enabled: true,
+      tools,
+      capabilities: [...capabilitiesOf({ enabled: true, tools })],
+      ...(base?.legacyFallback ? { legacyFallback: base.legacyFallback } : {}),
+      credentialSource: base?.credentialSource ?? 'auto',
+    };
+  }
+  const baseTools = new Set(governedTriggerUserAuthTools(base));
+  const tools = new Set(baseTools);
+  const capabilities = new Set(capabilitiesOf(base));
+  for (const tool of extra) {
+    tools.add(tool);
+    if (baseTools.has(tool)) continue;
+    if (tool === 'lark-cli') capabilities.add('lark-user');
+    else if (tool === 'bytedcli') {
+      capabilities.add('bytecloud');
+      capabilities.add('meego');
+    } else if (tool === 'larkdev') capabilities.add('bytecloud');
+  }
   return {
+    ...base,
     enabled: true,
     tools: [...tools],
-    ...(base?.legacyFallback ? { legacyFallback: base.legacyFallback } : {}),
-    credentialSource: base?.credentialSource ?? 'auto',
+    capabilities: [...capabilities],
+  };
+}
+
+/**
+ * Host bytedcli credential mask for the current identity policy, shared by the
+ * sandbox and scratch spawn paths. `canonicalize` resolves a lexically clean
+ * absolute path to the physical path namespace of the active sandbox.
+ */
+export function hostBytedcliMaskForPolicy(
+  identityPolicy: import('./services/trigger-user-auth.js').TriggerUserAuthConfig | undefined,
+  homeDir: string,
+  canonicalize: (path: string) => string,
+  env: NodeJS.ProcessEnv = process.env,
+): HostBytedcliMaskOptions | undefined {
+  const capabilities = capabilitiesOf(identityPolicy);
+  const bytecloud = capabilities.has('bytecloud');
+  const meego = capabilities.has('meego');
+  if (!bytecloud && !meego) return undefined;
+  const envPath = (key: 'BYTEDCLI_HOME' | 'BYTEDCLI_CONFIG_DIR'): string | undefined => {
+    const raw = env[key]?.trim();
+    const clean = raw ? cleanPosixAbsPath(raw) : null;
+    return clean ? canonicalize(clean) : undefined;
+  };
+  const homePath = envPath('BYTEDCLI_HOME');
+  const configPath = envPath('BYTEDCLI_CONFIG_DIR');
+  return {
+    bytecloud,
+    meego,
+    extraPaths: [canonicalize(join(homeDir, '.local', 'share', 'bytedcli', 'data'))],
+    ...(homePath ? { homePaths: [homePath] } : {}),
+    ...(configPath ? { configPaths: [configPath] } : {}),
   };
 }
 
@@ -54606,26 +54661,7 @@ async function spawnCliBody(
       log(`[file-sandbox] could not list untracked files of ${botmuxInstallRoot} (${installRootMasks.fallbackReason}); `
         + `masking the well-known credential names only`);
     }
-    const sandboxHostBytedcliMask: HostBytedcliMaskOptions | undefined = (() => {
-      if (!cfg.triggerUserAuth?.enabled) return undefined;
-      const bytecloud = capabilityOn(cfg.triggerUserAuth, 'bytecloud');
-      const meego = capabilityOn(cfg.triggerUserAuth, 'meego');
-      if (!bytecloud && !meego) return undefined;
-      const envPath = (key: 'BYTEDCLI_HOME' | 'BYTEDCLI_CONFIG_DIR'): string | undefined => {
-        const raw = process.env[key]?.trim();
-        const clean = raw ? cleanPosixAbsPath(raw) : null;
-        return clean ? canonicalNearestAncestor(clean) : undefined;
-      };
-      const homePath = envPath('BYTEDCLI_HOME');
-      const configPath = envPath('BYTEDCLI_CONFIG_DIR');
-      return {
-        bytecloud,
-        meego,
-        extraPaths: [canonicalNearestAncestor(join(sandboxHome, '.local', 'share', 'bytedcli', 'data'))],
-        ...(homePath ? { homePaths: [homePath] } : {}),
-        ...(configPath ? { configPaths: [configPath] } : {}),
-      };
-    })();
+    const sandboxHostBytedcliMask = hostBytedcliMaskForPolicy(identityPolicy, sandboxHome, canonicalNearestAncestor);
     const sandboxHostBytedcliNativePaths = existingHostBytedcliNativeReadOnlyPaths(
       sandboxHome,
       sandboxHostBytedcliMask,
@@ -55118,26 +55154,7 @@ async function spawnCliBody(
     // keys, external BOTS_CONFIG and the shared lark-cli keystore from the
     // on-disk layout — a hand-built list once drifted and left bots.json
     // readable inside scratch (PR #1513 review).
-    const scratchBytedcliMask: HostBytedcliMaskOptions | undefined = (() => {
-      if (!cfg.triggerUserAuth?.enabled) return undefined;
-      const bytecloud = capabilityOn(cfg.triggerUserAuth, 'bytecloud');
-      const meego = capabilityOn(cfg.triggerUserAuth, 'meego');
-      if (!bytecloud && !meego) return undefined;
-      const envPath = (key: 'BYTEDCLI_HOME' | 'BYTEDCLI_CONFIG_DIR'): string | undefined => {
-        const raw = process.env[key]?.trim();
-        const clean = raw ? cleanPosixAbsPath(raw) : null;
-        return clean ? canonicalPathNearest(clean) : undefined;
-      };
-      const homePath = envPath('BYTEDCLI_HOME');
-      const configPath = envPath('BYTEDCLI_CONFIG_DIR');
-      return {
-        bytecloud,
-        meego,
-        extraPaths: [canonicalPathNearest(join(scratchHome, '.local', 'share', 'bytedcli', 'data'))],
-        ...(homePath ? { homePaths: [homePath] } : {}),
-        ...(configPath ? { configPaths: [configPath] } : {}),
-      };
-    })();
+    const scratchBytedcliMask = hostBytedcliMaskForPolicy(identityPolicy, scratchHome, canonicalPathNearest);
     const scratchBytedcliNativePaths = cfg.bytedcliContainment ? [] : existingHostBytedcliNativeReadOnlyPaths(
       scratchHome,
       scratchBytedcliMask,
@@ -67922,6 +67939,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           traexAutoModel: msg.traexAutoModel,
           larkToolBinding: msg.larkToolBinding,
           triggerUserAuth: msg.triggerUserAuth,
+          identityTools: msg.identityTools,
           startupCommands: msg.startupCommands,
           launchShell: msg.launchShell,
           replyDelivery: msg.replyDelivery,

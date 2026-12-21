@@ -1,9 +1,11 @@
-import { type ChildProcess } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { type ChildProcess, spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
+import { IDENTITY_DENIED_EXIT_CODE, sessionIdentityBinDir } from '../src/core/cli-identity.js';
+import type { TriggerUserAuthConfig, TriggerUserAuthTool } from '../src/services/trigger-user-auth.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { isBunRuntime, spawnTsScript } from './helpers/ts-runner.js';
 import { killWorkerTmuxSession } from './helpers/worker-tmux-session.js';
@@ -20,6 +22,8 @@ interface Harness {
   crashSignal?: string;
   launchCount?: string;
   tmuxSession?: string;
+  realBin: string;
+  mojoPath: string;
 }
 
 const children = new Set<ChildProcess>();
@@ -64,13 +68,27 @@ function revokesSince(harness: Harness, index: number): OriginRevoke[] {
     .filter((message): message is OriginRevoke => message.type === 'managed_turn_origin_revoked');
 }
 
-function startWorker(backendType: 'pty' | 'tmux' | 'mojo', opts: { initialAtMostOnce?: boolean } = {}): Harness {
+function startWorker(
+  backendType: 'pty' | 'tmux' | 'mojo',
+  opts: {
+    initialAtMostOnce?: boolean;
+    identityTools?: TriggerUserAuthTool[];
+    triggerUserAuth?: TriggerUserAuthConfig;
+  } = {},
+): Harness {
   const root = mkdtempSync(join(tmpdir(), 'botmux-restart-policy-'));
   tempDirs.add(root);
   const launchCount = join(root, 'launch-count');
   const crashSignal = join(root, 'crash-now');
+  const mojoPath = join(root, 'mojo-path');
+  const realBin = join(root, 'real-bin');
+  mkdirSync(realBin, { recursive: true });
+  for (const tool of ['bytedcli', 'lark-cli', 'larkdev', 'codebase', 'bitscli', 'git']) {
+    writeFileSync(join(realBin, tool), '#!/bin/sh\nprintf "ARGS=%s\\n" "$*"\n', { mode: 0o755 });
+  }
   const fakeCli = join(root, backendType === 'mojo' ? 'mojo' : 'trae');
   writeFileSync(fakeCli, backendType === 'mojo' ? `#!/usr/bin/env bash
+printf '%s' "$PATH" > '${mojoPath}'
 echo '{"type":"system","subtype":"init","session_id":"mojo-restart-session"}'
 echo '{"type":"result","status":"ok","result":"ok","session_id":"mojo-restart-session","warnings":[]}'
 ` : `#!/usr/bin/env bash
@@ -114,6 +132,7 @@ fi
       BOTMUX_SESSION_ID: sessionId,
       LARK_APP_ID: 'app_restart_policy',
       LARK_APP_SECRET: 'secret',
+      PATH: `${realBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
     },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
@@ -134,11 +153,13 @@ fi
     prompt: 'opening turn',
     turnId: 'turn-before-restart',
     ...(opts.initialAtMostOnce ? { atMostOnce: true } : {}),
+    ...(opts.identityTools !== undefined ? { identityTools: opts.identityTools } : {}),
+    ...(opts.triggerUserAuth !== undefined ? { triggerUserAuth: opts.triggerUserAuth } : {}),
     larkAppId: 'app_restart_policy',
     larkAppSecret: 'secret',
     launchShell: '/bin/sh',
   } satisfies DaemonToWorker);
-  return { child, logs, messages, root, sessionId, crashSignal, launchCount, tmuxSession };
+  return { child, logs, messages, root, sessionId, crashSignal, launchCount, tmuxSession, realBin, mojoPath };
 }
 
 async function waitForInitialOrigin(harness: Harness): Promise<Origin> {
@@ -151,8 +172,12 @@ async function waitForInitialOrigin(harness: Harness): Promise<Origin> {
   return origins(harness).filter(message => message.turnId === 'turn-before-restart').at(-1)!;
 }
 
-async function restartAndPublishNextTurn(harness: Harness, attemptId: string): Promise<Origin> {
-  harness.child.send({ type: 'restart', attemptId } satisfies DaemonToWorker);
+async function restartAndPublishNextTurn(
+  harness: Harness,
+  attemptId: string,
+  patch: Pick<Extract<DaemonToWorker, { type: 'restart' }>, 'identityTools'> = {},
+): Promise<Origin> {
+  harness.child.send({ type: 'restart', attemptId, ...patch } satisfies DaemonToWorker);
   await waitFor(
     harness,
     () => harness.messages.some(message => message.type === 'restart_result'
@@ -294,4 +319,74 @@ describe('worker restart policy capability lifecycle', () => {
     // the replacement to retain it and any restart revocation to exclude it.
     expect(restartRevokes.every(message => message.policyCapability === undefined)).toBe(true);
   }, 45_000);
+
+  it('applies fixed-user identity tool add, replace and remove on in-worker restart without replacing the worker', async () => {
+    const harness = startWorker('mojo', {
+      triggerUserAuth: { enabled: false, tools: [] },
+      identityTools: ['lark-cli'],
+    });
+    const workerPid = harness.child.pid;
+    const binDir = sessionIdentityBinDir(harness.root, harness.sessionId);
+    const pathSegments = (): string[] => readFileSync(harness.mojoPath, 'utf8').split(':').filter(Boolean);
+    const binNames = (): string[] => readdirSync(binDir);
+    const toolEnv = (): Record<string, string> => ({
+      HOME: harness.root,
+      SESSION_DATA_DIR: harness.root,
+      BOTMUX_SESSION_ID: harness.sessionId,
+      PATH: [binDir, harness.realBin, '/usr/bin', '/bin'].join(':'),
+    });
+
+    await waitForInitialOrigin(harness);
+    expect(harness.child.pid).toBe(workerPid);
+    expect(harness.child.exitCode).toBeNull();
+    expect(binNames()).toContain('lark-cli');
+    expect(binNames()).not.toContain('bytedcli');
+    expect(pathSegments()[0]).toBe(binDir);
+    const initialTool = spawnSync(join(binDir, 'lark-cli'), ['--version'], {
+      env: toolEnv(), encoding: 'utf8', timeout: 20_000,
+    });
+    expect(initialTool.status, initialTool.stderr).toBe(IDENTITY_DENIED_EXIT_CODE);
+    expect(initialTool.stdout).toBe('');
+    expect(initialTool.stderr).toContain('identity_not_published');
+
+    await restartAndPublishNextTurn(harness, 'identity-add-bytedcli', { identityTools: ['bytedcli'] });
+    expect(harness.child.pid).toBe(workerPid);
+    expect(binNames()).toEqual(expect.arrayContaining([
+      'bytedcli', '.bytedcli-identity', 'codebase', 'bitscli', 'bits-cli', 'botmux-git-askpass',
+    ]));
+    expect(binNames()).not.toContain('lark-cli');
+    expect(pathSegments()[0]).toBe(binDir);
+    const bytedcliRun = spawnSync(join(binDir, 'bytedcli'), ['cloud', 'whoami'], {
+      env: toolEnv(), encoding: 'utf8', timeout: 20_000,
+    });
+    expect(bytedcliRun.status, bytedcliRun.stderr).toBe(IDENTITY_DENIED_EXIT_CODE);
+    expect(bytedcliRun.stdout).toBe('');
+    expect(bytedcliRun.stderr).toContain('identity_not_published');
+
+    await restartAndPublishNextTurn(harness, 'identity-replace-larkdev', { identityTools: ['larkdev'] });
+    expect(harness.child.pid).toBe(workerPid);
+    expect(binNames()).toContain('larkdev');
+    for (const absent of ['bytedcli', 'codebase', 'bitscli', 'bits-cli', 'lark-cli']) {
+      expect(binNames()).not.toContain(absent);
+    }
+    expect(pathSegments()[0]).toBe(binDir);
+    const larkdevRun = spawnSync(join(binDir, 'larkdev'), ['--version'], {
+      env: toolEnv(), encoding: 'utf8', timeout: 20_000,
+    });
+    expect(larkdevRun.status, larkdevRun.stderr).toBe(IDENTITY_DENIED_EXIT_CODE);
+    expect(larkdevRun.stdout).toBe('');
+    expect(larkdevRun.stderr).toContain('identity_not_published');
+
+    await restartAndPublishNextTurn(harness, 'identity-remove-all', { identityTools: null });
+    expect(harness.child.pid).toBe(workerPid);
+    expect(harness.child.exitCode).toBeNull();
+    expect(binNames()).not.toContain('larkdev');
+    const clearedPath = pathSegments();
+    expect(clearedPath).not.toContain(binDir);
+    const resolved = spawnSync('/bin/sh', ['-c', 'command -v bytedcli'], {
+      env: { ...toolEnv(), PATH: clearedPath.join(':') }, encoding: 'utf8', timeout: 20_000,
+    });
+    expect(resolved.status, resolved.stderr).toBe(0);
+    expect(resolved.stdout.trim()).toBe(join(harness.realBin, 'bytedcli'));
+  }, 90_000);
 });

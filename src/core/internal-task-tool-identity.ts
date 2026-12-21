@@ -60,14 +60,25 @@ export async function resolveInternalToolIdentity(input: {
     return {kind:'ready',lark:credential,env:renderIdentityEnv({tool:'lark-cli',appId:credential.appId,userAccessToken:credential.credential,
       openId:origin.userOpenId,turnId:input.executor.turnId})};
   }
-  const outcomes=await deps.publish({botConfig:bot,currentPolicy:policy,tools:[input.tool==='larkdev'?'larkdev':'bytedcli'],sessionDataDir:input.dataDir,
-    sessionId:input.executor.sessionId,senderOpenId:origin.userOpenId,turnId:input.executor.turnId,
-    storageModel:'proven',privateChat:false,validateBeforeWrite:current});
+  const mainTool = input.tool === 'larkdev' ? 'larkdev' : 'bytedcli';
+  let outcomes: Awaited<ReturnType<typeof deps.publish>>;
+  try {
+    outcomes=await deps.publish({botConfig:bot,currentPolicy:policy,tools:[mainTool],sessionDataDir:input.dataDir,
+      sessionId:input.executor.sessionId,senderOpenId:origin.userOpenId,turnId:input.executor.turnId,
+      storageModel:'proven',privateChat:false,validateBeforeWrite:current});
+  } catch {
+    if(!current()) return {kind:'blocked',reason:'internal_identity_changed'};
+    return {kind:'blocked',reason:'internal_bytecloud_provider_unavailable'};
+  }
   if(!current()) return {kind:'blocked',reason:'internal_identity_changed'};
   const env=deps.recall(input.dataDir,input.executor.sessionId,input.executor.turnId,input.tool);
-  if(outcomes[0]?.state!=='user') {
+  // Publication is scoped to the requested main tool, so select that tool's
+  // own outcome instead of relying on array position or on sibling tools
+  // (lark-cli / larkdev) whose "off" state says nothing about ByteCloud.
+  const outcome = outcomes.find(item => item.tool === mainTool);
+  if(outcome?.state!=='user') {
     const missing = hasReason(env, ['not_authorized','unattended','platform_not_authorized','platform_consent_missing']);
-    return {kind:'blocked',reason:outcomes[0]?.state==='needs-authorization' && missing
+    return {kind:'blocked',reason:outcome?.state==='needs-authorization' && missing
       ? 'internal_bytecloud_authorization_required' : 'internal_bytecloud_provider_unavailable'};
   }
   // Companion credentials can be denied even when ByteCloud itself is ready.

@@ -2587,3 +2587,42 @@ it('records signed delegation without resolving ByteCloud material in strict mod
   expect(getLarkToolDelegation(dir, SESSION, 'strict-delegation')?.credentialOpenId).toBe(ALICE);
   expect(vi.mocked(mintByteCloudUserJwts).mock.calls.length).toBe(before);
 });
+
+describe('publishTurnCliIdentity — partial publication scope (N1)', () => {
+  it('publishes only the requested tool and reports only its outcome', async () => {
+    larkHomes.set(ALICE, '/homes/alice');
+    byteCloudJwts.set(ALICE, { cn: 'cloud-alice' });
+    const config = botConfig({ enabled: true, tools: ['lark-cli', 'bytedcli'] });
+    const base = {
+      botConfig: config, turnId: 'turn-partial', storageModel: 'proven' as const,
+      sessionDataDir: dir, sessionId: SESSION, senderOpenId: ALICE,
+    };
+    await publishTurnCliIdentity({ ...base, tools: ['lark-cli'] });
+    expect(published('lark-cli', 'turn-partial')).toBe(true);
+    expect(published('bytedcli', 'turn-partial')).toBe(false);
+
+    const outcomes = await publishTurnCliIdentity({ ...base, tools: ['bytedcli'] });
+    expect(outcomes.map(outcome => outcome.tool)).toEqual(['bytedcli']);
+    expect(outcomes[0]?.state).toBe('user');
+    // The earlier Lark publication is not rewritten or cleared by the scoped resend.
+    expect(identityBody('lark-cli', 'turn-partial')).toContain('/homes/alice');
+    expect(identityBody('bytedcli', 'turn-partial')).toContain('cloud-alice');
+  });
+
+  it('rolls back only the tools written by the failed scoped publication', async () => {
+    larkHomes.set(ALICE, '/homes/alice');
+    byteCloudJwts.set(ALICE, { cn: 'cloud-alice' });
+    const config = botConfig({ enabled: true, tools: ['lark-cli', 'bytedcli'] });
+    const base = {
+      botConfig: config, turnId: 'turn-rollback', storageModel: 'proven' as const,
+      sessionDataDir: dir, sessionId: SESSION, senderOpenId: ALICE,
+    };
+    await publishTurnCliIdentity({ ...base, tools: ['lark-cli'] });
+    await expect(publishTurnCliIdentity({
+      ...base, tools: ['bytedcli'],
+      afterPublication: () => { throw new Error('post-publication failure'); },
+    })).rejects.toThrow('post-publication failure');
+    expect(published('bytedcli', 'turn-rollback')).toBe(false);
+    expect(identityBody('lark-cli', 'turn-rollback')).toContain('/homes/alice');
+  });
+});

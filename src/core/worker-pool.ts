@@ -119,7 +119,7 @@ import { enqueueTurnTerminal } from '../services/turn-completion-events.js';
 import { canTalk, evaluateTalk } from '../im/lark/event-dispatcher.js';
 import { cancelDeploymentContinuation, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
-import { larkToolBindingEnabled } from '../services/trigger-user-auth.js';
+import { larkToolBindingEnabled, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { wrapperIdentityTools } from '../services/tool-identity-config.js';
 import { CliProgressNotifier, cliProgressNoticeCard } from '../services/cli-progress-notice.js';
 import { executionDisplayTurnId, sessionExecutionActivity, sessionExecutionSource } from './session-execution-activity.js';
@@ -621,6 +621,11 @@ const pendingRestartTraeHome = new Map<string, {
   worker: ChildProcess;
   workerGeneration: number | undefined;
   requestedTraeHome: string | undefined;
+}>();
+const pendingRestartIdentityTools = new Map<string, {
+  worker: ChildProcess;
+  workerGeneration: number | undefined;
+  identityTools: TriggerUserAuthTool[] | null;
 }>();
 
 function isAdoptedActiveSession(ds: DaemonSession): boolean {
@@ -6249,6 +6254,7 @@ export function ensureReadonlyTaskContinuationAttached(
           && current.trustedController.requestLarkAppId !== ds.larkAppId)) return false;
       try {
         const parkedQoderSeq = ds.crashDiagnosticParked ? stageParkedQoderLaunchIntent(ds) : undefined;
+        const parkedIdentityTools = ds.crashDiagnosticParked ? latestIdentityToolsForRespawn(ds) : undefined;
         const execution = controller && dispatch.turnId
           ? controller.admitInput(dispatch.turnId, dispatch.dispatchAttempt)
           : undefined;
@@ -6259,6 +6265,7 @@ export function ensureReadonlyTaskContinuationAttached(
           dispatchAttempt: dispatch.dispatchAttempt,
           ...(execution ? { sessionCommand: { version: 2 as const, execution } } : {}),
           ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestLaunchCommandsForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
+          ...(ds.crashDiagnosticParked ? { larkToolBinding: latestLarkToolBindingForRespawn(ds), triggerUserAuth: latestTriggerUserAuthForRespawn(ds), identityTools: parkedIdentityTools } : {}),
           ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
           ...(ds.crashDiagnosticParked ? latestQoderLaunchPatchForRespawn(ds) : {}),
           trustedCaller: current.trustedCaller,
@@ -6278,6 +6285,7 @@ export function ensureReadonlyTaskContinuationAttached(
         // backpressure, not rejection, so confirm even when it returned false.
         if (ds.crashDiagnosticParked) {
           adoptParkedQoderLaunchPatch(ds, parkedQoderSeq);
+          adoptParkedIdentityToolsPatch(ds, parkedIdentityTools);
         }
         if (ds.session.oncallTraceDir) {
           rememberOncallTraceDispatch(ds, dispatch.turnId, dispatch.prompt, dispatch.dispatchAttempt);
@@ -13252,9 +13260,36 @@ function latestCodexRpcInputForRespawn(ds: DaemonSession): boolean | undefined {
  * 不安装应用绑定，respawn 必须清除旧绑定而不是沿用快照）；undefined = 异常保持快照不动。
  */
 /** 与应用绑定一起随每次 CLI respawn 更新，查不到时保留旧快照。 */
-export function latestTriggerUserAuthForRespawn(ds: DaemonSession): import('../services/trigger-user-auth.js').TriggerUserAuthConfig | null | undefined {
+export function latestTriggerUserAuthForRespawn(ds: DaemonSession): TriggerUserAuthConfig | null | undefined {
   try { return internalTaskWorkerBotConfig(ds, getBot(ds.larkAppId).config).triggerUserAuth ?? null; }
   catch { return undefined; }
+}
+
+/** Wrapper TRANSPORT scope shared by fresh forks, adopt/reattach re-forks, and
+ *  in-worker respawns. Internal task workers force their tool policy through
+ *  the same computation. */
+export function identityToolsForBot(
+  ds: Pick<DaemonSession, 'session' | 'larkAppId'>,
+  botCfg: {
+    triggerUserAuth?: TriggerUserAuthConfig;
+    larkToolBinding?: boolean;
+    toolIdentity?: import('../services/tool-identity-config.js').ToolIdentitySetting;
+    toolIdentityInvalid?: string;
+  },
+): TriggerUserAuthTool[] {
+  return wrapperIdentityTools(internalTaskWorkerBotConfig(ds, botCfg));
+}
+
+/** Latest wrapper transport scope for an in-worker respawn (`/restart` or a
+ *  crash-parked message). Tri-state: an array replaces the worker snapshot,
+ *  null clears it, undefined (lookup failed) keeps the snapshot. */
+export function latestIdentityToolsForRespawn(ds: DaemonSession): TriggerUserAuthTool[] | null | undefined {
+  try {
+    const tools = identityToolsForBot(ds, getBot(ds.larkAppId).config);
+    return tools.length ? tools : null;
+  } catch {
+    return undefined;
+  }
 }
 
 /** replyDelivery for an in-worker respawn (`/restart`): the replacement CLI's
@@ -13558,6 +13593,17 @@ export function adoptParkedQoderLaunchPatch(ds: DaemonSession, identity?: number
   }
 }
 
+/** Mirror the wrapper transport scope carried by a crash-parked message into
+ *  the daemon init snapshot once the handoff was accepted. Undefined (lookup
+ *  failed) leaves the snapshot untouched; null explicitly clears it. */
+export function adoptParkedIdentityToolsPatch(
+  ds: DaemonSession,
+  identityTools: TriggerUserAuthTool[] | null | undefined,
+): void {
+  if (!ds.initConfig || identityTools === undefined) return;
+  applyRespawnConfigPatch(ds.initConfig, { identityTools });
+}
+
 
 export function latestLarkToolBindingForRespawn(ds: DaemonSession): boolean | null | undefined {
   try {
@@ -13717,6 +13763,7 @@ export function requestSessionRestart(
         if (!joinableUncertainTimeout) {
           untouchedRestartReadiness.delete(attemptId);
           pendingRestartTraeHome.delete(attemptId);
+          pendingRestartIdentityTools.delete(attemptId);
         }
         if (opts.topicEffort
           && topicEffortRestartReadiness.get(ds.session.sessionId)?.attemptId === settingAttempt) {
@@ -13904,6 +13951,7 @@ export function requestSessionRestart(
           // real delivery order. When no bootstrap queue exists this dispatches
           // synchronously.
           const dispatchRestart = (queued?: boolean): void => {
+            const restartIdentityTools = opts.topicEffort ? undefined : latestIdentityToolsForRespawn(ds);
             try {
               restartTarget.send({ type: 'restart', attemptId, ...restartIpcReason(observer.source), ...cwdMove,
                 ...(opts.allowUnconfirmedActivationReplay === true ? { allowUnconfirmedActivationReplay: true as const } : {}),
@@ -13915,9 +13963,17 @@ export function requestSessionRestart(
                 ...(opts.topicEffort ? {} : { codexRpcInput: latestCodexRpcInputForRespawn(ds),
                   larkToolBinding: latestLarkToolBindingForRespawn(ds),
                   triggerUserAuth: latestTriggerUserAuthForRespawn(ds),
+                  identityTools: restartIdentityTools,
                   replyDelivery: latestReplyDeliveryForRespawn(ds, restartEnv),
                   ...latestLaunchCommandsForRespawn(ds),
                   ...(nextStatuslineLaunchGen ? { statuslineLaunchGen: nextStatuslineLaunchGen } : {}) }) } as DaemonToWorker);
+              if (!opts.topicEffort && restartIdentityTools !== undefined) {
+                pendingRestartIdentityTools.set(attemptId, {
+                  worker: restartTarget,
+                  workerGeneration: ds.workerGeneration,
+                  identityTools: restartIdentityTools,
+                });
+              }
             } catch (sendError) {
               // Roll back the model in both paths.
               if (!opts.topicEffort && ds.session.model !== previousSessionModel) {
@@ -13999,6 +14055,7 @@ export function requestSessionRestart(
     } catch (error) {
       handleRestartStartFailure(error);
       pendingRestartTraeHome.delete(attemptId);
+      pendingRestartIdentityTools.delete(attemptId);
       // Rethrow: the coordinator settles this fresh attempt as `failed`.
       throw error;
     }
@@ -14013,6 +14070,7 @@ export function __testOnly_resetRestartCoordinator(): void {
   topicEffortRestartReadiness.clear();
   untouchedRestartReadiness.clear();
   pendingRestartTraeHome.clear();
+  pendingRestartIdentityTools.clear();
   for (const timer of codexModelPinCheckpointRetryTimers.values()) clearTimeout(timer);
   codexModelPinCheckpointRetryTimers.clear();
   restartCoordinator.reset();
@@ -26874,6 +26932,7 @@ function sendWorkerInputUnmetered(
   // Route through sendWorkerSessionInput so an in-flight routing transfer
   // buffers this turn instead of dropping it (master's transfer input gate),
   // while preserving PR #597's accepted-dispatch ledger + reply-context wiring.
+  const parkedIdentityTools = ds.crashDiagnosticParked ? latestIdentityToolsForRespawn(ds) : undefined;
   const message: Extract<DaemonToWorker, { type: 'message' }> = {
     type: 'message',
     scheduledRun: scheduledRunForWorker(ds, effectiveTurnId),
@@ -26886,7 +26945,7 @@ function sendWorkerInputUnmetered(
     // itself. Only while parked: an ordinary turn changes no launch config, and
     // an unconditional field would be pure noise on every message.
     ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
-    ...(ds.crashDiagnosticParked ? { larkToolBinding: latestLarkToolBindingForRespawn(ds), triggerUserAuth: latestTriggerUserAuthForRespawn(ds) } : {}),
+    ...(ds.crashDiagnosticParked ? { larkToolBinding: latestLarkToolBindingForRespawn(ds), triggerUserAuth: latestTriggerUserAuthForRespawn(ds), identityTools: parkedIdentityTools } : {}),
     ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
     ...(ds.crashDiagnosticParked ? latestQoderLaunchPatchForRespawn(ds) : {}),
     ...(ds.crashDiagnosticParked ? latestLaunchCommandsForRespawn(ds) : {}),
@@ -26999,6 +27058,7 @@ function sendWorkerInputUnmetered(
       // lastInitConfig; mirror it into the daemon snapshot too and confirm the
       // durable adopted mode only now that the handoff was accepted.
       adoptParkedQoderLaunchPatch(ds, parkedQoderSeq);
+      adoptParkedIdentityToolsPatch(ds, parkedIdentityTools);
     }
   } catch (error) {
     rollbackAcceptedCodexAppDispatch(
@@ -27635,6 +27695,7 @@ export function promoteQueuedActivationTail(
       }
     }
     const promotedParkedQoderSeq = ds.crashDiagnosticParked ? stageParkedQoderLaunchIntent(ds) : undefined;
+    const promotedParkedIdentityTools = ds.crashDiagnosticParked ? latestIdentityToolsForRespawn(ds) : undefined;
     ds.worker!.send({
       type: 'message',
       content: exactInput.content,
@@ -27643,7 +27704,7 @@ export function promoteQueuedActivationTail(
       ...(promotedTitlePlan?.nativePrompt ? { nativeSessionTitlePrompt: promotedTitlePlan.nativePrompt } : {}),
       // Same parked-worker launch-snapshot refresh as the ordinary send.
       ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
-      ...(ds.crashDiagnosticParked ? { larkToolBinding: latestLarkToolBindingForRespawn(ds), triggerUserAuth: latestTriggerUserAuthForRespawn(ds) } : {}),
+      ...(ds.crashDiagnosticParked ? { larkToolBinding: latestLarkToolBindingForRespawn(ds), triggerUserAuth: latestTriggerUserAuthForRespawn(ds), identityTools: promotedParkedIdentityTools } : {}),
       ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
       ...(ds.crashDiagnosticParked ? latestQoderLaunchPatchForRespawn(ds) : {}),
       ...(ds.crashDiagnosticParked ? latestLaunchCommandsForRespawn(ds) : {}),
@@ -27685,6 +27746,7 @@ export function promoteQueuedActivationTail(
     // No throw => transport owns the handoff; false is backpressure, not reject.
     if (ds.crashDiagnosticParked) {
       adoptParkedQoderLaunchPatch(ds, promotedParkedQoderSeq);
+      adoptParkedIdentityToolsPatch(ds, promotedParkedIdentityTools);
     }
     if (ds.session.oncallTraceDir) {
       rememberOncallTraceDispatch(ds, head.turnId, exactInput.content, head.dispatchAttempt);
@@ -29584,7 +29646,7 @@ export function internalTaskWorkerBotConfig<T extends { triggerUserAuth?: import
   // Unknown/missing internal proofs still install the managed wrappers so their
   // host checks deny; native machine credentials are never a fallback.
   return { ...cfg, larkToolBinding: true, triggerUserAuth: { ...cfg.triggerUserAuth,
-    enabled: true, tools: ['lark-cli', 'bytedcli'], capabilities: ['lark-user', 'bytecloud', 'meego'] } };
+    enabled: true, tools: ['lark-cli', 'bytedcli', 'larkdev'], capabilities: ['lark-user', 'bytecloud', 'meego'] } };
 }
 
 export function internalTaskWorkerInitFlags(ds: Pick<DaemonSession, 'session' | 'larkAppId'>): { internalTaskExecution?: true } {
@@ -31122,6 +31184,7 @@ function forkWorkerPrepared(
   if (initStatuslineLaunchGen) speculateStatuslineLaunchGen(ds, initStatuslineLaunchGen);
   const nativeStatusRelayWitness = ds.session.nativeStatusRelayWitness;
   const effectiveInstanceBinding = effectiveCodexInstanceBinding(ds.session.cliInstanceBinding, ds.session);
+  const workerIdentityTools = identityToolsForBot(ds, botCfg);
   initMsg = {
     type: 'init',
     ...internalTaskWorkerInitFlags(ds),
@@ -31235,7 +31298,7 @@ function forkWorkerPrepared(
     ...(botCfg.triggerUserAuth ? { triggerUserAuth: botCfg.triggerUserAuth } : {}),
     ...(bytedcliContainment ? { bytedcliContainment } : {}),
     ...(ds.session.substituteReadOnly ? { substituteReadOnly: structuredClone(ds.session.substituteReadOnly) } : {}),
-    ...(wrapperIdentityTools(botCfg).length ? { identityTools: wrapperIdentityTools(botCfg) } : {}),
+    ...(workerIdentityTools.length ? { identityTools: workerIdentityTools } : {}),
     larkToolBinding: larkToolBindingEnabled(botCfg),
     // Startup commands run on every fresh spawn (incl. resume) so session-only
     // settings like `/effort ultracode` are re-established. Adopt sessions are
@@ -37050,7 +37113,16 @@ function setupWorkerHandlers(
         if (restartSettled || pendingTraeHome?.worker === worker) {
           pendingRestartTraeHome.delete(msg.attemptId);
         }
+        const pendingIdentityTools = pendingRestartIdentityTools.get(msg.attemptId);
+        if (restartSettled || pendingIdentityTools?.worker === worker) {
+          pendingRestartIdentityTools.delete(msg.attemptId);
+        }
         if (restartSettled && validSettingReceipt && msg.status === 'succeeded') {
+          if (ds.initConfig
+            && pendingIdentityTools?.worker === worker
+            && pendingIdentityTools.workerGeneration === workerGeneration) {
+            applyRespawnConfigPatch(ds.initConfig, { identityTools: pendingIdentityTools.identityTools });
+          }
           const reportedRestartTraeHome = typeof msg.traeHome === 'string' && msg.traeHome.trim().length > 0
             ? msg.traeHome.trim()
             : undefined;
@@ -48565,6 +48637,7 @@ function forkAdoptWorkerUnmetered(
     ds.session.terminalCardEpoch = randomUUID();
     sessionStore.updateSession(ds.session);
   }
+  const workerIdentityTools = identityToolsForBot(ds, botCfg);
   initMsg = {
     type: 'init',
     ...internalTaskWorkerInitFlags(ds),
@@ -48633,7 +48706,7 @@ function forkAdoptWorkerUnmetered(
     webPort: ds.session.webPort,
     larkAppId: botCfg.larkAppId,
     ...(botCfg.triggerUserAuth ? { triggerUserAuth: botCfg.triggerUserAuth } : {}),
-    ...(wrapperIdentityTools(botCfg).length ? { identityTools: wrapperIdentityTools(botCfg) } : {}),
+    ...(workerIdentityTools.length ? { identityTools: workerIdentityTools } : {}),
     larkToolBinding: larkToolBindingEnabled(botCfg),
     // Freeze on the session transport capability: a no-transport session
     // (apiOnly bot OR HTTP virtual chat) must not even RECEIVE the real secret —

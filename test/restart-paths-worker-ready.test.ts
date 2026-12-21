@@ -637,3 +637,84 @@ describe('#1863 role-switch cwd move (updateWorkingDir)', () => {
     expect(onPreReadyExit).toHaveBeenCalledOnce();
   });
 });
+
+// ─── 4. Identity-tools snapshot on in-worker restart (N10) ─────────────────
+
+function registerFixedBot(tools: ('lark-cli' | 'bytedcli' | 'larkdev')[] | undefined): void {
+  registerBot({
+    larkAppId: APP_ID,
+    larkAppSecret: 'secret',
+    cliId: 'claude-code',
+    triggerUserAuth: { enabled: false, tools: [] },
+    ...(tools ? {
+      toolIdentity: {
+        user: { larkAppId: APP_ID, openId: 'ou_fixed', unionId: 'on_fixed' },
+        tools,
+        credentialSource: 'auto',
+      },
+    } : {}),
+  } as any);
+}
+
+function armWithIdentitySnapshot(identityTools: ('lark-cli' | 'bytedcli' | 'larkdev')[]) {
+  return armSession({
+    configure: ds => {
+      ds.initConfig = { workingDir: '/tmp', identityTools: [...identityTools] } as any;
+    },
+  });
+}
+
+describe('restart_result mirrors the daemon identityTools snapshot (N10)', () => {
+  it('adds a newly fixed tool to the restart IPC and mirrors it only after a succeeded receipt', async () => {
+    registerFixedBot(['bytedcli']);
+    const { ds, worker } = armWithIdentitySnapshot(['lark-cli']);
+
+    const attempt = workerPool.requestSessionRestart(ds, { source: 'slash', notify: vi.fn() } as any)!;
+    const [msg] = restartSends(worker);
+    expectCorrelated(msg);
+    expect(msg.identityTools).toEqual(['bytedcli']);
+    expect((ds.initConfig as any).identityTools).toEqual(['lark-cli']);
+
+    receipt(worker, attempt.attemptId, 'succeeded');
+    await vi.waitFor(() => expect((ds.initConfig as any).identityTools).toEqual(['bytedcli']));
+  });
+
+  it('clears the daemon snapshot when the bot configures no wrapper tools', async () => {
+    registerFixedBot(undefined);
+    const { ds, worker } = armWithIdentitySnapshot(['bytedcli']);
+
+    const attempt = workerPool.requestSessionRestart(ds, { source: 'slash', notify: vi.fn() } as any)!;
+    const [msg] = restartSends(worker);
+    expect(msg.identityTools).toBeNull();
+    expect((ds.initConfig as any).identityTools).toEqual(['bytedcli']);
+
+    receipt(worker, attempt.attemptId, 'succeeded');
+    await vi.waitFor(() => expect((ds.initConfig as any).identityTools).toBeUndefined());
+  });
+
+  it('replaces the snapshot when the fixed tool changes', async () => {
+    registerFixedBot(['larkdev']);
+    const { ds, worker } = armWithIdentitySnapshot(['bytedcli']);
+
+    const attempt = workerPool.requestSessionRestart(ds, { source: 'slash', notify: vi.fn() } as any)!;
+    const [msg] = restartSends(worker);
+    expect(msg.identityTools).toEqual(['larkdev']);
+
+    receipt(worker, attempt.attemptId, 'succeeded');
+    await vi.waitFor(() => expect((ds.initConfig as any).identityTools).toEqual(['larkdev']));
+  });
+
+  it('keeps the snapshot on a failed receipt and ignores a late success for the settled attempt', async () => {
+    registerFixedBot(['bytedcli']);
+    const { ds, worker } = armWithIdentitySnapshot(['lark-cli']);
+
+    const attempt = workerPool.requestSessionRestart(ds, { source: 'slash', notify: vi.fn() } as any)!;
+    receipt(worker, attempt.attemptId, 'failed');
+    await new Promise(resolve => setImmediate(resolve));
+    expect((ds.initConfig as any).identityTools).toEqual(['lark-cli']);
+
+    receipt(worker, attempt.attemptId, 'succeeded');
+    await new Promise(resolve => setImmediate(resolve));
+    expect((ds.initConfig as any).identityTools).toEqual(['lark-cli']);
+  });
+});

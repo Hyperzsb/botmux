@@ -45,7 +45,7 @@ describe('production worker-init internal classification',()=>{
   const project=loadWorkerPoolFunction<(ds:any,cfg:any)=>any>('internalTaskWorkerBotConfig',{internalTaskWorkerInitFlags:flags});
   expect(project(ds,cfg)).toBe(cfg);
   Object.assign(ds.session,{internalTask:{authorityMode:'original-user'}});
-  expect(project(ds,cfg)).toMatchObject({larkToolBinding:true,triggerUserAuth:{enabled:true,tools:['lark-cli','bytedcli']}});
+  expect(project(ds,cfg)).toMatchObject({larkToolBinding:true,triggerUserAuth:{enabled:true,tools:['lark-cli','bytedcli','larkdev']}});
   Object.assign(ds.session,{internalTask:undefined});expect(project(ds,cfg).triggerUserAuth.enabled).toBe(true);
   Object.assign(ds.session,{internalTask:{authorityMode:'independent'}});expect(project(ds,cfg)).toBe(cfg);
   expect(cfg.triggerUserAuth.enabled).toBe(false);

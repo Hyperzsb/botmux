@@ -49,3 +49,62 @@ describe('internal same-host actual credential provider adapter',()=>{
   expect(await resolveInternalToolIdentity(f.input,f.deps)).toEqual({kind:'blocked',reason:'internal_lark_authorization_required'});
  });
 });
+
+describe('internal ByteCloud tool outcome selection (N1)',()=>{
+ const withOutcomes=(outcomes:any[],env='BOTMUX_IDENTITY_MODE=\'bytedcli-user\'\nBOTMUX_IDENTITY_OPEN_ID=\'ou_original\'')=>{
+  const f=fixture();
+  vi.mocked(f.deps.publish).mockResolvedValue(outcomes as any);
+  vi.mocked(f.deps.recall).mockReturnValue(env);
+  return f;
+ };
+ it.each(['bytedcli','codebase','bitscli'] as const)('publishes only bytedcli and selects its outcome for %s',async tool=>{
+  const f=withOutcomes([
+   {tool:'lark-cli',state:'off'},
+   {tool:'larkdev',state:'off'},
+   {tool:'bytedcli',state:'user'},
+  ]);
+  const result=await resolveInternalToolIdentity({...f.input,tool},f.deps);
+  expect(result.kind).toBe('ready');
+  expect(f.deps.publish).toHaveBeenCalledWith(expect.objectContaining({tools:['bytedcli']}));
+  expect(f.deps.recall).toHaveBeenCalledWith('/unused-test-data','worker-session',executor.turnId,tool);
+ });
+ it('publishes and selects larkdev independently of Lark/off and ByteCloud entries',async()=>{
+  const f=withOutcomes([
+   {tool:'lark-cli',state:'off'},
+   {tool:'bytedcli',state:'user'},
+   {tool:'larkdev',state:'user'},
+  ]);
+  const result=await resolveInternalToolIdentity({...f.input,tool:'larkdev'},f.deps);
+  expect(result.kind).toBe('ready');
+  expect(f.deps.publish).toHaveBeenCalledWith(expect.objectContaining({tools:['larkdev']}));
+  expect(f.deps.recall).toHaveBeenCalledWith('/unused-test-data','worker-session',executor.turnId,'larkdev');
+ });
+ it('blocks with authorization_required only when the requested tool is missing authorization',async()=>{
+  const f=withOutcomes([
+   {tool:'lark-cli',state:'off'},
+   {tool:'bytedcli',state:'needs-authorization'},
+  ],'BOTMUX_IDENTITY_MODE=\'denied\'\n[reason=not_authorized]');
+  expect(await resolveInternalToolIdentity({...f.input,tool:'codebase'},f.deps))
+   .toEqual({kind:'blocked',reason:'internal_bytecloud_authorization_required'});
+ });
+ it('distinguishes provider failure from missing authorization',async()=>{
+  const f=withOutcomes([
+   {tool:'lark-cli',state:'off'},
+   {tool:'bytedcli',state:'unavailable'},
+  ],'BOTMUX_IDENTITY_MODE=\'denied\'\n[reason=provider_unavailable]');
+  expect(await resolveInternalToolIdentity({...f.input,tool:'bytedcli'},f.deps))
+   .toEqual({kind:'blocked',reason:'internal_bytecloud_provider_unavailable'});
+  const throwing=fixture();
+  vi.mocked(throwing.deps.publish).mockRejectedValue(new Error('provider timeout'));
+  expect(await resolveInternalToolIdentity({...throwing.input,tool:'bytedcli'},throwing.deps))
+   .toEqual({kind:'blocked',reason:'internal_bytecloud_provider_unavailable'});
+ });
+ it('rejects a ready main tool when a companion credential was denied',async()=>{
+  const f=withOutcomes([
+   {tool:'lark-cli',state:'off'},
+   {tool:'bytedcli',state:'user'},
+  ],'BOTMUX_IDENTITY_MODE=\'denied\'\n[reason=not_authorized]');
+  expect(await resolveInternalToolIdentity({...f.input,tool:'codebase'},f.deps))
+   .toEqual({kind:'blocked',reason:'internal_bytecloud_authorization_required'});
+ });
+});

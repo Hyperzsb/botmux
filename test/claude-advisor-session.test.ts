@@ -448,6 +448,7 @@ describe('applying a pick with an in-place reload', () => {
       latestLarkToolBindingForRespawn: () => undefined,
       latestReplyDeliveryForRespawn: () => undefined,
       latestTriggerUserAuthForRespawn: () => undefined,
+      latestIdentityToolsForRespawn: () => undefined,
       latestPinEffortForRespawn: () => ({}),
       latestLaunchCommandsForRespawn: () => ({}),
       latestClaudeAdvisorForRespawn: () => ({ claudeAdvisor: null }),

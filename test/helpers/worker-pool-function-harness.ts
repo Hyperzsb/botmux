@@ -20,6 +20,7 @@ import { decideCodexAppSettlementActivationToken } from '../../src/services/queu
 import { hasConfirmedNativeGrokEffort, noteExplicitEffortPreferenceEdit } from '../../src/core/terminal-effort-writeback.js';
 import { assertSessionLaunchModelChoiceAllowed, resolveQoderEffortIntent } from '../../src/core/session-model.js';
 import { applyRespawnConfigPatch } from '../../src/core/respawn-config-patch.js';
+import { wrapperIdentityTools } from '../../src/services/tool-identity-config.js';
 import { traexHomeFromSpawn } from '../../src/services/transcript-resolver.js';
 import { resolveNextForkLaunchFacts } from '../../src/core/assistant-mode.js';
 import { cliModelMayKeepReasoningEffort } from '../../src/services/codex-reasoning-effort.js';
@@ -262,6 +263,11 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'untouchedRestartReadiness') return scope.untouchedRestartReadiness ??= new Map();
   // Confirmed-home restart receipts use the same per-attempt lifecycle.
   if (key === 'pendingRestartTraeHome') return scope.pendingRestartTraeHome ??= new Map();
+  if (key === 'pendingRestartIdentityTools') return scope.pendingRestartIdentityTools ??= new Map();
+  if (key === 'wrapperIdentityTools') return wrapperIdentityTools;
+  if (typeof key === 'string' && ['identityToolsForBot', 'latestIdentityToolsForRespawn', 'adoptParkedIdentityToolsPatch'].includes(key)) {
+    return scope[key] ??= loadWorkerPoolFunction(key, scope);
+  }
   if (key === 'collectSessionTurnGarbage') return () => {};
   // Qoder startup-mode durability is a session-store side effect of the real
   // fork/restart closures; sliced harnesses exercise admission/contract
