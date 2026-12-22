@@ -45502,7 +45502,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     }
     // The creation precheck must target the person the task will actually run
     // as, not the stored owner. A mismatched app binding fails closed.
-    const runnerOpenId = runAs?.larkAppId === appId ? runAs.openId : undefined;
+    const runnerOpenId = runAs && runAs.larkAppId === appId ? runAs.openId : undefined;
     if (!runnerOpenId || !appId) return;
     const ds = creatingTurn ? findActiveBySessionId(creatingTurn.sessionId) : undefined;
     const sameTurn = !!ds && !!creatingTurn && ds.larkAppId === appId
