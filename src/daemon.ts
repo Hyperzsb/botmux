@@ -45500,11 +45500,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         hostedTurnProvenance.boundSourceRefForTurn(appId, creatingTurn.sessionId, creatingTurn.turnId))
         .catch(error => logger.warn(`[schedule-hosted] task=${task.id} not registered: ${error instanceof Error ? error.message : String(error)}`));
     }
-    const runnerOpenId = task.ownerOpenId;
+    // The creation precheck must target the person the task will actually run
+    // as, not the stored owner. A mismatched app binding fails closed.
+    const runnerOpenId = runAs?.larkAppId === appId ? runAs.openId : undefined;
     if (!runnerOpenId || !appId) return;
     const ds = creatingTurn ? findActiveBySessionId(creatingTurn.sessionId) : undefined;
-    const sameTurn = !!ds && ds.larkAppId === appId && ds.managedTurnOrigin?.callerOpenId === runnerOpenId
-      && ds.managedTurnOrigin.turnId === creatingTurn!.turnId
+    const sameTurn = !!ds && !!creatingTurn && ds.larkAppId === appId
+      && ds.managedTurnOrigin?.callerOpenId === runnerOpenId
+      && ds.managedTurnOrigin.turnId === creatingTurn.turnId
       && identityStorageModelForDaemonSession(ds) === 'proven';
     const identityTurnId = ds?.managedTurnOrigin?.identityTurnId ?? creatingTurn?.turnId;
     const botConfig = getBot(appId).config;
@@ -45525,7 +45528,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       await offerAuthorizationAtCreation({
         botConfig, openId: runnerOpenId,
         locale: localeForBot(appId), sendDirect: privateNoticeSender(appId, task), sendCard: privateCardSender(appId, task),
-        ...(sameTurn ? { published: tool => recallProvenIdentityContent(config.session.dataDir, creatingTurn!.sessionId, identityTurnId!, tool) } : {}),
+        ...(sameTurn ? {
+          published: tool => recallProvenIdentityContent(config.session.dataDir, creatingTurn!.sessionId, identityTurnId!, tool),
+          publishedTurnId: identityTurnId!,
+        } : {}),
         ...(requestContext ? { requestContext: { ...requestContext, inPlaceDelivery } } : {}),
       });
     })().catch(error => logger.warn(`[schedule-auth] creation precheck failed: ${error instanceof Error ? error.message : String(error)}`));

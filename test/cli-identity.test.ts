@@ -23,6 +23,7 @@ import {
   prepareTriggerUserCliEnv,
   publishedIdentityShape,
   renderIdentityEnv,
+  isUsableProvenIdentity,
   renderIdentityWrapper,
   sessionIdentityDataDir,
   IDENTITY_DENIED_EXIT_CODE,
@@ -314,6 +315,97 @@ describe('renderIdentityEnv', () => {
     // No credential text at all: not the token, and not an app secret.
     expect(body).not.toContain('LARKSUITE_CLI_USER_ACCESS_TOKEN');
     expect(body).not.toContain('LARKSUITE_CLI_APP_SECRET');
+  });
+});
+
+describe('isUsableProvenIdentity', () => {
+  const NOW = 1_700_000_000_000;
+  const OPEN_ID = 'ou_alice';
+  const TURN = 'om_turn_usable';
+  const jwt = (expSeconds: number) =>
+    `h.${Buffer.from(JSON.stringify({ exp: expSeconds })).toString('base64url')}.s`;
+  const future = jwt(Math.floor(NOW / 1000) + 3600);
+  const expired = jwt(Math.floor(NOW / 1000) - 60);
+  const opts = { openId: OPEN_ID, turnId: TURN, now: NOW } as const;
+
+  it('lark-cli user identity needs app id, token, matching open id and turn', () => {
+    const body = renderIdentityEnv({
+      tool: 'lark-cli', appId: 'cli_app', userAccessToken: 'u-tok', openId: OPEN_ID, turnId: TURN,
+    });
+    expect(isUsableProvenIdentity(body, { ...opts, tool: 'lark-cli' })).toBe(true);
+    expect(isUsableProvenIdentity(body, { ...opts, tool: 'lark-cli', openId: 'ou_other' })).toBe(false);
+    expect(isUsableProvenIdentity(body, { ...opts, tool: 'lark-cli', turnId: 'om_other' })).toBe(false);
+    expect(isUsableProvenIdentity(
+      renderIdentityEnv({ tool: 'lark-cli', appId: 'cli_app', userAccessToken: '', openId: OPEN_ID, turnId: TURN }),
+      { ...opts, tool: 'lark-cli' },
+    )).toBe(false);
+    expect(isUsableProvenIdentity(
+      renderIdentityEnv({ tool: 'lark-cli', mode: 'denied', message: 'no', openId: OPEN_ID, turnId: TURN }),
+      { ...opts, tool: 'lark-cli' },
+    )).toBe(false);
+  });
+
+  it('lark-cli user-home identity requires an existing HOME directory', () => {
+    const home = mkdtempSync(join(tmpdir(), 'botmux-identity-home-'));
+    try {
+      const body = renderIdentityEnv({ tool: 'lark-cli', mode: 'user-home', home, openId: OPEN_ID, turnId: TURN });
+      expect(isUsableProvenIdentity(body, { ...opts, tool: 'lark-cli' })).toBe(true);
+      const missing = renderIdentityEnv({
+        tool: 'lark-cli', mode: 'user-home', home: join(home, 'missing'), openId: OPEN_ID, turnId: TURN,
+      });
+      expect(isUsableProvenIdentity(missing, { ...opts, tool: 'lark-cli' })).toBe(false);
+      const file = join(home, 'not-a-dir');
+      writeFileSync(file, 'x');
+      const notDir = renderIdentityEnv({ tool: 'lark-cli', mode: 'user-home', home: file, openId: OPEN_ID, turnId: TURN });
+      expect(isUsableProvenIdentity(notDir, { ...opts, tool: 'lark-cli' })).toBe(false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('bytedcli accepts platform user and multi-site bytedcli-user modes with an unexpired JWT', () => {
+    const platform = renderIdentityEnv({ tool: 'bytedcli', cloudJwt: future, openId: OPEN_ID, turnId: TURN });
+    expect(isUsableProvenIdentity(platform, { ...opts, tool: 'bytedcli' })).toBe(true);
+    const site = renderIdentityEnv({ tool: 'bytedcli', cloudJwts: { cn: future }, openId: OPEN_ID, turnId: TURN });
+    expect(site).toContain("BOTMUX_IDENTITY_MODE='bytedcli-user'");
+    expect(isUsableProvenIdentity(site, { ...opts, tool: 'bytedcli' })).toBe(true);
+    const noAuthAs = site.replace("BYTECLOUD_AUTH_AS='user'\n", '');
+    expect(isUsableProvenIdentity(noAuthAs, { ...opts, tool: 'bytedcli' })).toBe(false);
+    const meegoOnly = renderIdentityEnv({ tool: 'bytedcli', openId: OPEN_ID, turnId: TURN });
+    expect(isUsableProvenIdentity(meegoOnly, { ...opts, tool: 'bytedcli' })).toBe(false);
+  });
+
+  it('expired JWTs are unusable for readiness but recognizable for renewal probes', () => {
+    const platform = renderIdentityEnv({ tool: 'bytedcli', cloudJwt: expired, openId: OPEN_ID, turnId: TURN });
+    expect(isUsableProvenIdentity(platform, { ...opts, tool: 'bytedcli' })).toBe(false);
+    expect(isUsableProvenIdentity(platform, { ...opts, tool: 'bytedcli', allowExpired: true })).toBe(true);
+    const site = renderIdentityEnv({ tool: 'bytedcli', cloudJwts: { cn: expired }, openId: OPEN_ID, turnId: TURN });
+    expect(isUsableProvenIdentity(site, { ...opts, tool: 'bytedcli' })).toBe(false);
+    expect(isUsableProvenIdentity(site, { ...opts, tool: 'bytedcli', allowExpired: true })).toBe(true);
+  });
+
+  it('larkdev requires larkdev-user, BYTECLOUD_AUTH_AS=user and a valid site JWT', () => {
+    const body = renderIdentityEnv({ tool: 'larkdev', cloudJwts: { cn: future }, openId: OPEN_ID, turnId: TURN });
+    expect(isUsableProvenIdentity(body, { ...opts, tool: 'larkdev' })).toBe(true);
+    expect(isUsableProvenIdentity(body, { ...opts, tool: 'larkdev', openId: 'ou_other' })).toBe(false);
+    expect(isUsableProvenIdentity(body, { ...opts, tool: 'larkdev', turnId: 'om_other' })).toBe(false);
+    const expiredBody = renderIdentityEnv({ tool: 'larkdev', cloudJwts: { cn: expired }, openId: OPEN_ID, turnId: TURN });
+    expect(isUsableProvenIdentity(expiredBody, { ...opts, tool: 'larkdev' })).toBe(false);
+    expect(isUsableProvenIdentity(expiredBody, { ...opts, tool: 'larkdev', allowExpired: true })).toBe(true);
+    expect(isUsableProvenIdentity(body.replace("BYTECLOUD_AUTH_AS='user'\n", ''), { ...opts, tool: 'larkdev' })).toBe(false);
+    expect(isUsableProvenIdentity(body, { ...opts, tool: 'bytedcli' })).toBe(false);
+  });
+
+  it('rejects malformed bodies, missing credentials, invalid open ids and mismatched tools', () => {
+    expect(isUsableProvenIdentity(undefined, { ...opts, tool: 'lark-cli' })).toBe(false);
+    expect(isUsableProvenIdentity("BOTMUX_IDENTITY_MODE='user'", { ...opts, tool: 'lark-cli' })).toBe(false);
+    expect(isUsableProvenIdentity("not-an-assignment\n", { ...opts, tool: 'lark-cli' })).toBe(false);
+    const body = renderIdentityEnv({
+      tool: 'lark-cli', appId: 'cli_app', userAccessToken: 'u-tok', openId: OPEN_ID, turnId: TURN,
+    });
+    expect(isUsableProvenIdentity(body, { ...opts, openId: 'bad id', tool: 'lark-cli' })).toBe(false);
+    expect(isUsableProvenIdentity(body, { ...opts, tool: 'bytedcli' })).toBe(false);
+    expect(isUsableProvenIdentity(body, { ...opts, tool: 'larkdev' })).toBe(false);
   });
 });
 

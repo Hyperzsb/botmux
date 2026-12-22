@@ -35,7 +35,7 @@ import { bytedcliAuditCommitLockRoot } from './bytedcli-audit-lock.js';
  * call for zero benefit, since these files hold exactly a couple of opaque
  * values.
  */
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, type Dirent } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, type Dirent } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { userInfo } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
@@ -1231,6 +1231,94 @@ export function renderIdentityEnv(identity: CliIdentity): string {
   if ('openId' in identity && identity.openId) pairs.push([OPEN_ID_VAR, identity.openId]);
   const header = '# botmux trigger-user identity — rewritten each turn, do not edit\n';
   return header + pairs.map(([k, v]) => `${k}=${quoteFor(k, v)}`).join('\n') + '\n';
+}
+
+/** Parse the single-quoted KEY='value' lines emitted by renderIdentityEnv.
+ *  Malformed lines fail closed so a truncated or hand-edited body can never
+ *  satisfy a usability check. */
+function parseProvenIdentityEnv(body: string): Record<string, string> | undefined {
+  const env: Record<string, string> = {};
+  for (const line of body.split('\n')) {
+    if (line === '' || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) return undefined;
+    const key = line.slice(0, eq);
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) return undefined;
+    const raw = line.slice(eq + 1);
+    if (raw.length < 2 || !raw.startsWith("'") || !raw.endsWith("'")) return undefined;
+    if (key in env) continue;
+    env[key] = raw.slice(1, -1).replaceAll("'\\''", "'");
+  }
+  return env;
+}
+
+function usableJwt(jwt: string | undefined, now: number, allowExpired: boolean): boolean {
+  if (!jwt) return false;
+  if (allowExpired) return true;
+  const claims = jwtClaims(jwt);
+  return !!claims && typeof claims.exp === 'number' && Number.isFinite(claims.exp) && claims.exp * 1000 > now;
+}
+
+export interface UsableProvenIdentityOptions {
+  tool: TriggerUserAuthTool;
+  openId: string;
+  turnId?: string;
+  now?: number;
+  /** Renewal probes need to recognize a published identity whose JWT has
+   *  already expired so they can reacquire it; readiness still checks expiry. */
+  allowExpired?: boolean;
+}
+
+/**
+ * Whether a published proven-model identity body is actually usable for the
+ * given tool, person and turn. A bare `mode=user` substring is not evidence:
+ * user-home, larkdev-user and bytedcli-user are the other user-execution
+ * modes, and each tool needs its own credential material to be present and
+ * (for JWT-backed tools) unexpired.
+ */
+export function isUsableProvenIdentity(
+  body: string | undefined,
+  opts: UsableProvenIdentityOptions,
+): boolean {
+  if (!body || !isUsableOpenId(opts.openId)) return false;
+  const env = parseProvenIdentityEnv(body);
+  if (!env) return false;
+  if (env[OPEN_ID_VAR] !== opts.openId) return false;
+  if (opts.turnId !== undefined && env[TURN_VAR] !== opts.turnId) return false;
+  const mode = env[MODE_VAR];
+  const now = opts.now ?? Date.now();
+  const allowExpired = opts.allowExpired === true;
+  switch (opts.tool) {
+    case 'lark-cli': {
+      if (mode === 'user') {
+        return !!env.LARKSUITE_CLI_APP_ID && !!env.LARKSUITE_CLI_USER_ACCESS_TOKEN;
+      }
+      if (mode === 'user-home') {
+        const home = env[HOME_VAR];
+        if (!home) return false;
+        try { return statSync(home).isDirectory(); } catch { return false; }
+      }
+      return false;
+    }
+    case 'bytedcli': {
+      if (mode !== 'user' && mode !== 'bytedcli-user') return false;
+      if (mode === 'bytedcli-user' && env.BYTECLOUD_AUTH_AS !== 'user') return false;
+      const jwts = [
+        env.BYTEDCLI_USER_CLOUD_JWT,
+        ...Object.values(BYTECLOUD_USER_JWT_ENV_BY_SITE).map(key => env[key]),
+        ...Object.values(BYTEDCLI_REGIONAL_JWT_VARS).map(key => env[key]),
+      ];
+      return jwts.some(jwt => usableJwt(jwt, now, allowExpired));
+    }
+    case 'larkdev': {
+      if (mode !== 'larkdev-user' || env.BYTECLOUD_AUTH_AS !== 'user') return false;
+      return Object.values(BYTECLOUD_USER_JWT_ENV_BY_SITE)
+        .map(key => env[key])
+        .some(jwt => usableJwt(jwt, now, allowExpired));
+    }
+    default:
+      return false;
+  }
 }
 
 const SNAPSHOT_EPOCH_KEYS = ['BOTMUX_IDENTITY_AUTH_EPOCH_PATH', 'BOTMUX_IDENTITY_AUTH_EPOCH',

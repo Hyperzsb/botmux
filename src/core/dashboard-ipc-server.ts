@@ -926,7 +926,7 @@ import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { getIdentity, resolveVerifiedUserIdentity } from '../im/lark/identity-cache.js';
 import { isValidLarkScopeSyntax } from '../utils/lark-scope-catalog.js';
 import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
-import { missingManagedToolsAdvisory, clearSessionIdentity, recallProvenIdentityContent, recallProvenIdentitySnapshot, refreshSessionIdentity, renderIdentityEnv, sessionIdentityAllowsLarkUserAuthorization, sessionIdentityMaterialPresent } from './cli-identity.js';
+import { missingManagedToolsAdvisory, clearSessionIdentity, isUsableProvenIdentity, recallProvenIdentityContent, recallProvenIdentitySnapshot, refreshSessionIdentity, renderIdentityEnv, sessionIdentityAllowsLarkUserAuthorization, sessionIdentityMaterialPresent } from './cli-identity.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
 import { personOf } from '../services/person-directory.js';
 import { renderWebhookToolCredential, webhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
@@ -7764,7 +7764,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
         isCurrent: credentialRequestStillCurrent });
       if (!credentialRequestStillCurrent()) return refusalIfChanged();
       const result = asked.kind !== 'legacy' ? await platformCardOutcome(ds, asked, credentialRequestStillCurrent)
-        : page ? await deliverPlatformAuthorization(ds, bot, sender, page, 'lark-cli', undefined, credentialRequestStillCurrent) : undefined;
+        : page ? await deliverPlatformAuthorization(ds, bot, sender, page, 'lark-cli', undefined, credentialRequestStillCurrent, senderTurnId) : undefined;
       return jsonRes(res, 403, { ok: false, error: [result?.message, tag].filter(Boolean).join(' ') });
     }
     return jsonRes(res, 403, { ok: false, error: resolved.error });
@@ -8037,7 +8037,9 @@ async function handleProviderAuthRequest(
       } catch { return false; }
     };
     let needsRenewalAuthorization = false;
-    if (provider === 'bytedcli' && published?.('bytedcli')?.includes("BOTMUX_IDENTITY_MODE='user'")) {
+    if (provider === 'bytedcli' && isUsableProvenIdentity(published?.('bytedcli'), {
+      tool: 'bytedcli', openId, turnId: publishedTurnId, allowExpired: true,
+    })) {
       const renewed = await refreshBytedcli();
       if (!executionStillCurrent()) return renewalUnavailable(true);
       if (renewed === 'ready' || renewed === 'untracked') {
@@ -8060,7 +8062,7 @@ async function handleProviderAuthRequest(
     if (larkAuthorizationFence?.() === false) return refuseStaleLarkAuthorization();
     if (asked.kind === 'legacy') {
       const delivered = await deliverPlatformAuthorization(ds, cfg, openId, platformUrl,
-        provider as AuthProvider | 'lark-cli', published, larkAuthorizationFence);
+        provider as AuthProvider | 'lark-cli', published, larkAuthorizationFence, publishedTurnId);
       return jsonRes(res, 200, { ok: true, provider, ...delivered });
     }
     if (asked.kind === 'ready') {
@@ -8071,13 +8073,17 @@ async function handleProviderAuthRequest(
       });
       // The card endpoint reports authorization, while readiness also requires
       // a usable JWT in this turn, including if the recovery just published it.
-      if (provider === 'bytedcli' && published?.('bytedcli')?.includes("BOTMUX_IDENTITY_MODE='user'")) {
+      if (provider === 'bytedcli' && isUsableProvenIdentity(published?.('bytedcli'), {
+        tool: 'bytedcli', openId, turnId: publishedTurnId, allowExpired: true,
+      })) {
         const renewed = await refreshBytedcli({ afterPlatformReady: true });
         if (!executionStillCurrent()) return renewalUnavailable(true);
         if (renewed === 'denied') return renewalDenied();
         if (renewed !== 'ready' && renewed !== 'untracked') return renewalUnavailable(renewed === 'superseded');
       }
-      if (provider === 'lark-cli' && published?.('lark-cli')?.includes("BOTMUX_IDENTITY_MODE='user'")) {
+      if (provider === 'lark-cli' && isUsableProvenIdentity(published?.('lark-cli'), {
+        tool: 'lark-cli', openId, turnId: publishedTurnId, allowExpired: true,
+      })) {
         const renewed = await refreshPlatformLarkGrant({ ...larkRefresh,
           waitMs: Math.min(routeDeadline - Date.now(), GRANT_WAIT_CAP_MS), force: true });
         if (renewed === 'superseded' || larkAuthorizationFence?.() === false) return refuseStaleLarkAuthorization();
@@ -8086,8 +8092,10 @@ async function handleProviderAuthRequest(
           message: t('trigger_user_auth.denied_platform_unavailable_retryable',
             { tool: provider, provider: t('trigger_user_auth.provider_lark', undefined, loc) }, loc) });
       }
-      const effective = recallProvenIdentityContent(config.session.dataDir, sessionId, publishedTurnId, provider as TriggerUserAuthTool)
-        ?.includes("BOTMUX_IDENTITY_MODE='user'");
+      const effective = isUsableProvenIdentity(
+        recallProvenIdentityContent(config.session.dataDir, sessionId, publishedTurnId, provider as TriggerUserAuthTool),
+        { tool: provider as TriggerUserAuthTool, openId, turnId: publishedTurnId },
+      );
       return jsonRes(res, 200, { ok: true, provider, status: 'ready',
         message: t(effective ? 'provider_auth.platform_ready_now' : 'provider_auth.platform_ready', undefined, loc) });
     }
@@ -8151,7 +8159,7 @@ async function handleProviderAuthRequest(
       currentPolicy: () => providerAuthorizationStillCurrent() ? currentPolicy() : undefined,
     }),
     deliver: (content, command) => authLinkDeliverer(ds, localBytecloudPolicyCurrent ? getBot(ds.larkAppId).config : cfg, openId,
-      provider as AuthProvider, published, providerAuthorizationStillCurrent)(content, command),
+      provider as AuthProvider, published, providerAuthorizationStillCurrent, false, publishedTurnId)(content, command),
     isCurrent: providerAuthorizationStillCurrent,
   });
   if (!providerAuthorizationStillCurrent()) {
@@ -8268,13 +8276,16 @@ export async function platformCardOutcome(
  */
 export function authLinkDeliverer(
   ds: DaemonSession, cfg: ReturnType<typeof getBot>['config'], openId: string, provider: AuthProvider | 'lark-cli',
-  published: PublishedIdentity, isCurrent?: () => boolean, directCard = false,
+  published: PublishedIdentity, isCurrent?: () => boolean, directCard = false, publishedTurnId?: string,
 ): (text: string, privateCommand: string) => Promise<AuthLinkDelivery> {
   const loc = localeForBot(ds.larkAppId);
   const privateChat = ds.chatType === 'p2p' && !directCard;
   const beforeWrite = () => { if (isCurrent?.() === false) throw new AuthLinkWriteCancelledError(); };
   return async (text, privateCommand) => {
-    const others = (await missingAuthorizationEntries(cfg, openId, { except: provider, ...(published ? { published } : {}) }).catch(() => []))
+    const others = (await missingAuthorizationEntries(cfg, openId, {
+      except: provider,
+      ...(published ? { published, ...(publishedTurnId ? { publishedTurnId } : {}) } : {}),
+    }).catch(() => []))
       .flatMap(({ provider: other, url }) => url
         ? [t('auth_link.also_needed', { capability: other === 'meego' ? 'meego' : capabilityOfTool(other), url }, loc)] : []);
     return deliverAuthLink({
@@ -8329,10 +8340,11 @@ function sharedLoginConsentOffer(
 async function deliverPlatformAuthorization(
   ds: DaemonSession, cfg: ReturnType<typeof getBot>['config'], openId: string, page: string,
   provider: AuthProvider | 'lark-cli', published?: PublishedIdentity, isCurrent?: () => boolean,
+  publishedTurnId?: string,
 ): Promise<ProviderAuthResult> {
   const locale = localeForBot(ds.larkAppId);
   return deliverProviderLink({ provider, openId, locale, chatId: ds.chatId }, platformAuthLink(page, locale), {
-    deliver: authLinkDeliverer(ds, cfg, openId, provider, published, isCurrent),
+    deliver: authLinkDeliverer(ds, cfg, openId, provider, published, isCurrent, false, publishedTurnId),
   });
 }
 
@@ -8961,7 +8973,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
               const page = platformAuthorizeUrl(platformBindingUrlForTransport(cfg.larkTransport));
               if (page) {
                 scopeFallbackOtherToolsMessage = (await deliverPlatformAuthorization(
-                  ds, cfg, callerOpenId, page, 'bytedcli', undefined, authorizationOriginStillCurrent,
+                  ds, cfg, callerOpenId, page, 'bytedcli', undefined, authorizationOriginStillCurrent, callerTurnId,
                 )).message;
               }
             }
@@ -9055,7 +9067,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
           }
           const page = platformRedirect.authorizeUrl;
           result = asked.kind !== 'legacy' ? await platformCardOutcome(ds, asked, authorizationOriginStillCurrent)
-            : page ? await deliverPlatformAuthorization(ds, cfg, callerOpenId, page, 'lark-cli', undefined, authorizationOriginStillCurrent) : undefined;
+            : page ? await deliverPlatformAuthorization(ds, cfg, callerOpenId, page, 'lark-cli', undefined, authorizationOriginStillCurrent, callerTurnId) : undefined;
         }
       }
       if (platformRedirect) return jsonRes(res, 409, {

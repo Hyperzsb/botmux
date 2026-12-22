@@ -31,6 +31,7 @@ import { sendEphemeralCard, sendUserMessage } from '../im/lark/client.js';
 import { directOrEphemeral } from './auth-link-delivery.js';
 import { meegoLoginCommand } from './provider-auth-request.js';
 import { hasReason, NOT_AUTHORIZED_REASONS } from './refusal-reasons.js';
+import { isUsableProvenIdentity } from './cli-identity.js';
 
 type SendDirect = (openId: string, text: string) => Promise<unknown>;
 
@@ -136,13 +137,15 @@ export async function missingAuthorizationEntries(botConfig: BotConfig, openId: 
   known?: { provider: UnattendedProvider; url?: string | null }; except?: UnattendedProvider;
   /** The identity this person's current turn already published, per tool; when given it replaces the local login check. */
   published?: (tool: TriggerUserAuthTool) => string | undefined;
+  /** Turn those published bodies were written for; checked together with the body. */
+  publishedTurnId?: string;
   /** Providers to omit before probing or minting login challenges (e.g. still inside creation cooldown). */
   skipProviders?: ReadonlySet<UnattendedProvider>;
   /** Schedule creation: let the platform perform its read-only-in-effect gap
    * check (POST creates a request only when something is missing). */
   probePlatform?: boolean;
 } = {}): Promise<AuthorizationEntry[]> {
-  const { known, except, published, skipProviders, probePlatform } = opts;
+  const { known, except, published, publishedTurnId, skipProviders, probePlatform } = opts;
   const policy = policyFromConfig(botConfig.triggerUserAuth);
   const entries: AuthorizationEntry[] = [];
   for (const tool of TRIGGER_USER_AUTH_TOOLS) {
@@ -152,7 +155,7 @@ export async function missingAuthorizationEntries(botConfig: BotConfig, openId: 
       // A successful identity published by this exact creating turn is already
       // positive coverage evidence. Everything else (including no publication
       // or an outage) needs the platform's definite ready/missing answer.
-      if (published?.(tool)?.includes("BOTMUX_IDENTITY_MODE='user'")) continue;
+      if (published && isUsableProvenIdentity(published(tool), { tool, openId, turnId: publishedTurnId })) continue;
       entries.push({ provider: tool, platform: true });
       continue;
     }
@@ -364,6 +367,8 @@ export async function offerAuthorizationAtCreation(args: {
   botConfig: BotConfig; openId: string; locale: Locale | undefined; sendDirect: SendDirect;
   /** Set when the person is the sender of the turn that creates the task: what that turn published for them. */
   published?: (tool: TriggerUserAuthTool) => string | undefined;
+  /** Turn the published bodies were written for. */
+  publishedTurnId?: string;
   /** Sends an interactive card privately: the shared-login consent card. */
   sendCard?: SendDirect;
   /** Live schedule-add context for a direct Bot's in-place precheck card. */
@@ -387,7 +392,7 @@ export async function offerAuthorizationAtCreation(args: {
     if (skipProviders.size === TRIGGER_USER_AUTH_TOOLS.length) return;
 
     const missing = await missingAuthorizationEntries(botConfig, openId, {
-      published: args.published, skipProviders, probePlatform: true,
+      published: args.published, publishedTurnId: args.publishedTurnId, skipProviders, probePlatform: true,
     });
     const now = Date.now();
     for (const [key, rec] of offeredAt) {

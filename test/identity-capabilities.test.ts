@@ -721,10 +721,12 @@ describe('unattended turns (scheduled and background)', () => {
       });
     });
     afterEach(() => { __setPlatformCredentialDepsForTest(null); platformRequest.mockRestore(); });
-    const offer = (published: (tool: string) => string | undefined) => offerAuthorizationAtCreation({
+    const futureJwt = (seconds = 3600) =>
+      `h.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + seconds })).toString('base64url')}.s`;
+    const offer = (published: (tool: string) => string | undefined, publishedTurnId = TURN) => offerAuthorizationAtCreation({
       botConfig: { larkAppId: 'cli_bot', larkAppSecret: 's', brand: 'feishu', larkToolBinding: true,
         triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, credentialSource: 'auto', capabilities: ['bytecloud'] }) } as any,
-      openId: ALICE, locale: 'zh', sendDirect: send, published,
+      openId: ALICE, locale: 'zh', sendDirect: send, published, publishedTurnId,
     });
 
     it('a sender whose turn was refused for want of the platform grant gets the platform card, not a link from botmux', async () => {
@@ -744,9 +746,38 @@ describe('unattended turns (scheduled and background)', () => {
     });
 
     it('an authorized sender gets nothing', async () => {
-      await offer(() => "BOTMUX_IDENTITY_MODE='user'");
+      await offer(tool => tool === 'bytedcli'
+        ? `# botmux trigger-user identity\nBOTMUX_IDENTITY_MODE='user'\nBYTEDCLI_USER_CLOUD_JWT='${futureJwt()}'\nBOTMUX_IDENTITY_TURN='${TURN}'\nBOTMUX_IDENTITY_OPEN_ID='${ALICE}'\n`
+        : undefined);
       expect(send).not.toHaveBeenCalled();
       expect(platformRequest).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { name: 'expired JWT', body: (tool: string) => tool === 'bytedcli'
+        ? `BOTMUX_IDENTITY_MODE='user'\nBYTEDCLI_USER_CLOUD_JWT='${futureJwt(-60)}'\nBOTMUX_IDENTITY_TURN='${TURN}'\nBOTMUX_IDENTITY_OPEN_ID='${ALICE}'\n`
+        : undefined },
+      { name: 'wrong person', body: (tool: string) => tool === 'bytedcli'
+        ? `BOTMUX_IDENTITY_MODE='user'\nBYTEDCLI_USER_CLOUD_JWT='${futureJwt()}'\nBOTMUX_IDENTITY_TURN='${TURN}'\nBOTMUX_IDENTITY_OPEN_ID='ou_other'\n`
+        : undefined },
+      { name: 'wrong turn', body: (tool: string) => tool === 'bytedcli'
+        ? `BOTMUX_IDENTITY_MODE='user'\nBYTEDCLI_USER_CLOUD_JWT='${futureJwt()}'\nBOTMUX_IDENTITY_TURN='om_other'\nBOTMUX_IDENTITY_OPEN_ID='${ALICE}'\n`
+        : undefined },
+      { name: 'a bare mode marker', body: (tool: string) => tool === 'bytedcli'
+        ? "BOTMUX_IDENTITY_MODE='user'" : undefined },
+      { name: 'no publication', body: () => undefined },
+    ])('$name is not positive coverage and probes the platform', async ({ body }) => {
+      await offer(body);
+      expect(platformRequest).toHaveBeenCalledTimes(1);
+      expect(platformRequest.mock.calls[0]![0]).toMatchObject({ tools: ['bytedcli'] });
+    });
+
+    it('a published multi-site bytedcli-user identity is positive coverage', async () => {
+      await offer(tool => tool === 'bytedcli'
+        ? `BOTMUX_IDENTITY_MODE='bytedcli-user'\nBYTECLOUD_AUTH_AS='user'\nBYTECLOUD_CLI_API_JWT_TOKEN_CN='${futureJwt()}'\nBOTMUX_IDENTITY_TURN='${TURN}'\nBOTMUX_IDENTITY_OPEN_ID='${ALICE}'\n`
+        : undefined);
+      expect(platformRequest).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
     });
 
     it('probes platform-backed capabilities at creation and delivers the direct in-place precheck card', async () => {

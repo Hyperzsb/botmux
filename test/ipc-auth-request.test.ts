@@ -2284,7 +2284,10 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
     it('auto: a login asked for by someone this turn already acts as is answered ready, and the platform is not asked', async () => {
       botWith();
       vi.spyOn(workerPool, 'identityStorageModelForDaemonSession').mockReturnValue('proven');
-      vi.spyOn(cliIdentity, 'recallProvenIdentityContent').mockReturnValue("BOTMUX_IDENTITY_MODE='user'\n");
+      vi.spyOn(cliIdentity, 'recallProvenIdentityContent').mockReturnValue(cliIdentity.renderIdentityEnv({
+        tool: 'bytedcli', cloudJwt: cloudJwt(Date.now() + 3_600_000),
+        openId: 'ou_sender', turnId: 'om_turn',
+      }));
       const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
       const body = await (await ask({ provider: 'bytedcli' })).json();
       expect(body).toMatchObject({ ok: true, status: 'ready' });

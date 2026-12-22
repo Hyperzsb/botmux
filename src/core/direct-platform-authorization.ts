@@ -11,7 +11,7 @@ import { sendEphemeralCard, sendUserMessage, updateMessage } from '../im/lark/cl
 import { buildPlatformAuthorizationCard } from '../im/lark/platform-authorization-card.js';
 import { localeForBot } from '../i18n/index.js';
 import { retryTransientTurnIdentity } from './turn-cli-identity.js';
-import { recallProvenIdentityContent } from './cli-identity.js';
+import { isUsableProvenIdentity, recallProvenIdentityContent } from './cli-identity.js';
 import {
   activePlatformCredentialBindingKey,
   platformBindingUrlForTransport,
@@ -165,7 +165,7 @@ async function refreshPlatformAuthorizationIdentity(
     const current = recallProvenIdentityContent(
       options.sessionDataDir, options.ds.session.sessionId, options.turnId, tool,
     );
-    if (!current?.includes("BOTMUX_IDENTITY_MODE='user'")) return false;
+    if (!isUsableProvenIdentity(current, { tool, openId: options.openId, turnId: options.turnId })) return false;
   }
   return true;
 }

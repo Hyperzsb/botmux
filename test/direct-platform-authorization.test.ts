@@ -75,6 +75,18 @@ describe('direct platform authorization card', () => {
     requestId: 'cr_direct', authorizeUrl: URL,
     tools: ['lark-cli', 'bytedcli'] as const,
   };
+  const futureJwt = (expiresInSeconds = 3600) =>
+    `h.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + expiresInSeconds })).toString('base64url')}.s`;
+  const usableIdentity = (tool: string, more: { openId?: string; turnId?: string; expired?: boolean; site?: boolean } = {}) => {
+    const openId = more.openId ?? 'ou_alice';
+    const turnId = more.turnId ?? TURN;
+    const jwt = futureJwt(more.expired ? -60 : 3600);
+    return tool === 'lark-cli'
+      ? cliIdentity.renderIdentityEnv({ tool: 'lark-cli', appId: APP, userAccessToken: 'u-token', openId, turnId })
+      : cliIdentity.renderIdentityEnv({
+        tool: 'bytedcli', ...(more.site ? { cloudJwts: { cn: jwt } } : { cloudJwt: jwt }), openId, turnId,
+      });
+  };
 
   it('sends a requester-only group card and a URL-free ephemeral completion card', async () => {
     await delivery()(request);
@@ -160,11 +172,42 @@ describe('direct platform authorization card', () => {
     ds.chatType = 'p2p';
     const { controller, continueAfter, getStatus } = realContinuation();
     vi.spyOn(turnCliIdentity, 'retryTransientTurnIdentity').mockResolvedValue(undefined);
-    vi.spyOn(cliIdentity, 'recallProvenIdentityContent').mockReturnValue("BOTMUX_IDENTITY_MODE='user'");
+    vi.spyOn(cliIdentity, 'recallProvenIdentityContent')
+      .mockImplementation((_dir, _session, _turn, tool) => usableIdentity(tool));
     await delivery({ continuation: controller, getStatus })(request);
     await vi.advanceTimersByTimeAsync(2_000);
     expect(update).toHaveBeenCalledOnce();
     expect(continueAfter).toHaveBeenCalledOnce();
+  });
+
+  it('accepts a valid multi-site bytedcli-user identity as usable', async () => {
+    ds.chatType = 'p2p';
+    const { controller, continueAfter, getStatus } = realContinuation();
+    vi.spyOn(turnCliIdentity, 'retryTransientTurnIdentity').mockResolvedValue(undefined);
+    vi.spyOn(cliIdentity, 'recallProvenIdentityContent').mockImplementation((_dir, _session, _turn, tool) =>
+      usableIdentity(tool, tool === 'bytedcli' ? { site: true } : {}));
+    await delivery({ continuation: controller, getStatus })(request);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(update).toHaveBeenCalledOnce();
+    expect(continueAfter).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { name: 'expired JWT', more: { expired: true } },
+    { name: 'wrong person', more: { openId: 'ou_other' } },
+    { name: 'wrong turn', more: { turnId: 'om_other' } },
+  ])('a published identity with $name never completes or continues', async ({ more }) => {
+    ds.chatType = 'p2p';
+    const { controller, continueAfter, getStatus } = realContinuation();
+    const retry = vi.spyOn(turnCliIdentity, 'retryTransientTurnIdentity').mockResolvedValue(undefined);
+    vi.spyOn(cliIdentity, 'recallProvenIdentityContent').mockImplementation((_dir, _session, _turn, tool) =>
+      usableIdentity(tool, tool === 'bytedcli' ? more : {}));
+    await delivery({ continuation: controller, getStatus })(request);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(retry).toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(continueAfter).not.toHaveBeenCalled();
+    expect(controller.size()).toBe(0);
   });
 
   it('disabling triggerUserAuth while waiting revokes the authorization wait', async () => {
