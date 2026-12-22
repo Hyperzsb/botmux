@@ -8840,7 +8840,15 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
       } catch { return false; }
     };
     const authorizationOriginStillCurrent = () => authorizationPolicyStillCurrent() && isCurrent();
-    const privateChat = ds.chatType === 'p2p' && !actingAsOwner;
+    // A 1:1 chat belongs to the person actually talking to the bot. `body.as`
+    // can select another speaker, and a delegated grant speaks for its target;
+    // a link minted for someone else must be delivered to them directly rather
+    // than embedded in this chat's inline card or auth-request response.
+    const privateChat = ds.chatType === 'p2p' && !actingAsOwner && !!callerOpenId && (
+      delegated ? callerOpenId === delegated.targetOpenId
+        : internalOrigin ? callerOpenId === internalOrigin.userOpenId
+        : callerOpenId === origin.callerOpenId
+    );
     const deliverPrivateGuidance = (text: string) => deliverAuthLink({
       privateChat: false,
       openId: callerOpenId,

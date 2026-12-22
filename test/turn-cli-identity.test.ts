@@ -2515,6 +2515,84 @@ describe('fixed-user credential sources', () => {
     expect(identityBody('bytedcli', 'frozen-baseline')).not.toContain('assignment-local');
     expect(published('larkdev', 'frozen-baseline')).toBe(false);
   });
+
+  const fixedLarkConfig = () => ({
+    ...botConfig({ enabled: false, credentialSource: 'local' }),
+    toolIdentity: {
+      user: { larkAppId: APP, openId: BOB, unionId: 'on_bob' },
+      tools: ['lark-cli'],
+      credentialSource: 'local',
+    },
+  });
+
+  it('never mints the fixed user\'s login link for another sender\'s private chat', async () => {
+    vi.mocked(beginLarkCliLogin).mockClear();
+    const outcomes = await publish(fixedLarkConfig(), ALICE, 'turn-fixed-other-login');
+    expect(outcomes.find(o => o.tool === 'lark-cli')?.state).toBe('needs-authorization');
+    const body = identityBody('lark-cli', 'turn-fixed-other-login');
+    expect(body).toContain("BOTMUX_IDENTITY_MODE='denied'");
+    expect(body).toContain('[reason=not_authorized]');
+    expect(body).toContain('/login');
+    expect(body).not.toMatch(/https?:\/\//);
+    expect(body).not.toContain('https://example.com/lark-device');
+    expect(body).not.toContain('user_code=');
+    expect(vi.mocked(beginLarkCliLogin)).not.toHaveBeenCalled();
+  });
+
+  it('does not start personal-app setup for the fixed user on another sender\'s private chat', async () => {
+    const begin = vi.mocked(beginLarkCliLogin);
+    begin.mockClear();
+    begin.mockResolvedValue({ authUrl: 'https://open.feishu.cn/page/cli?user_code=APP_SETUP_BOB', stage: 'app-setup' });
+    try {
+      const outcomes = await publish(fixedLarkConfig(), ALICE, 'turn-fixed-other-app-setup');
+      expect(outcomes.find(o => o.tool === 'lark-cli')?.state).toBe('needs-authorization');
+      const body = identityBody('lark-cli', 'turn-fixed-other-app-setup');
+      expect(body).toContain("BOTMUX_IDENTITY_MODE='denied'");
+      expect(body).not.toMatch(/https?:\/\//);
+      expect(body).not.toContain('APP_SETUP_BOB');
+      expect(body).not.toContain('user_code=');
+      expect(begin).not.toHaveBeenCalled();
+    } finally {
+      begin.mockResolvedValue({ authUrl: 'https://example.com/lark-device', stage: 'user-login' });
+    }
+  });
+
+  it('mints the fixed user\'s own login link in their private chat', async () => {
+    vi.mocked(beginLarkCliLogin).mockClear();
+    const outcomes = await publish(fixedLarkConfig(), BOB, 'turn-fixed-self-login');
+    expect(outcomes.find(o => o.tool === 'lark-cli')?.state).toBe('needs-authorization');
+    const body = identityBody('lark-cli', 'turn-fixed-self-login');
+    expect(body).toContain("BOTMUX_IDENTITY_MODE='denied'");
+    expect(body).toContain('https://example.com/lark-device');
+    expect(vi.mocked(beginLarkCliLogin)).toHaveBeenCalledWith(BOB);
+  });
+
+  it('embeds the fixed user\'s personal-app setup link in their own private chat', async () => {
+    vi.mocked(beginLarkCliLogin).mockClear();
+    vi.mocked(beginLarkCliLogin).mockResolvedValueOnce({
+      authUrl: 'https://open.feishu.cn/page/cli?user_code=PERSONAL_BOB',
+      stage: 'app-setup',
+    });
+    const outcomes = await publish(fixedLarkConfig(), BOB, 'turn-fixed-self-app-setup');
+    expect(outcomes.find(o => o.tool === 'lark-cli')?.state).toBe('needs-authorization');
+    const body = identityBody('lark-cli', 'turn-fixed-self-app-setup');
+    expect(body).toContain('https://open.feishu.cn/page/cli?user_code=PERSONAL_BOB');
+    expect(body).toContain('选择之前已经创建的应用');
+    expect(vi.mocked(beginLarkCliLogin)).toHaveBeenCalledWith(BOB);
+  });
+
+  it.each([ALICE, BOB])('never starts the fixed user\'s login in a group chat (sender %s)', async sender => {
+    vi.mocked(beginLarkCliLogin).mockClear();
+    const turnId = `turn-fixed-group-${sender}`;
+    const outcomes = await publish(fixedLarkConfig(), sender, turnId, false);
+    expect(outcomes.find(o => o.tool === 'lark-cli')?.state).toBe('needs-authorization');
+    const body = identityBody('lark-cli', turnId);
+    expect(body).toContain("BOTMUX_IDENTITY_MODE='denied'");
+    expect(body).toContain('[reason=not_authorized]');
+    expect(body).not.toMatch(/https?:\/\//);
+    expect(body).not.toContain('user_code=');
+    expect(vi.mocked(beginLarkCliLogin)).not.toHaveBeenCalled();
+  });
 });
 
 describe('awaitTurnIdentityPublication — waits out a whole platform grant', () => {

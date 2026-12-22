@@ -540,6 +540,10 @@ async function publishToolIdentity(
   const managedPrincipal = decision.mode === 'managed_user'
     ? (decision.source === 'sender' ? senderOpenId : decision.user.openId)
     : senderOpenId;
+  // Only the credential user's own 1:1 chat may carry a login link. A fixed
+  // user's link is useless to whoever else is talking to the bot, and relaying
+  // it into their conversation would expose another person's login flow.
+  const linkAllowed = privateChat && !!senderOpenId && managedPrincipal === senderOpenId;
   if (decision.mode === 'host') {
     // A session can keep sender-auth wrappers while its automatic opening
     // explicitly runs natively. Publish a turn-bound host record so an
@@ -569,7 +573,7 @@ async function publishToolIdentity(
     }
     if (decision.mode === 'denied') {
       return await withholdIdentity(
-        tool, botConfig, sessionDataDir, sessionId, undefined, locale, turnId, storageModel, privateChat, recordWrite, canWrite,
+        tool, botConfig, sessionDataDir, sessionId, undefined, locale, turnId, storageModel, linkAllowed, recordWrite, canWrite,
       );
     }
     if (tool === 'bytedcli' && turnId && isWebhookCredentialTurn(turnId)) {
@@ -587,7 +591,7 @@ async function publishToolIdentity(
       // human and the dispatch root, not a generic login prompt.
       if (!args.delegatedIdentity) {
         return await withholdIdentity(
-          tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, privateChat, recordWrite, canWrite,
+          tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, linkAllowed, recordWrite, canWrite,
         );
       }
       return await publishDelegated(
@@ -606,7 +610,7 @@ async function publishToolIdentity(
       storageModel,
       decision.credentialSource,
       decision.user?.unionId,
-      privateChat,
+      linkAllowed,
       effectivePolicy,
       args.validateBeforeWrite,
       recordWrite,
@@ -644,7 +648,7 @@ async function publishToolIdentity(
         && localCredentialSourceAllowed(effectivePolicy, tool, platformBindingUrlForTransport(botConfig.larkTransport))) {
         rememberTransientRefusal({
           source: 'local', botConfig, tool, sessionDataDir, sessionId, locale, turnId,
-          privateChat,
+          privateChat: linkAllowed,
           validateBeforeWrite: args.validateBeforeWrite, kind: 'unavailable',
           sessionSandbox: args.sessionSandbox,
           publishedTool: tool,
@@ -659,7 +663,7 @@ async function publishToolIdentity(
     return args.delegatedIdentity
       ? denyDelegated(tool, args, args.delegatedIdentity)
       : await withholdIdentity(
-        tool, botConfig, sessionDataDir, sessionId, managedPrincipal, locale, turnId, storageModel, privateChat, recordWrite, canWrite,
+        tool, botConfig, sessionDataDir, sessionId, managedPrincipal, locale, turnId, storageModel, linkAllowed, recordWrite, canWrite,
       );
   }
 }
@@ -904,7 +908,7 @@ async function publishOne(
   storageModel: IdentityStorageModel,
   source: TriggerUserAuthCredentialSource,
   unionId: string | undefined,
-  privateChat: boolean,
+  linkAllowed: boolean,
   policy: IdentityPolicy,
   validateBeforeWrite: (() => boolean) | undefined,
   recordWrite?: () => void,
@@ -912,7 +916,7 @@ async function publishOne(
   authorization?: PlatformPublicationAuthorization,
 ): Promise<ToolIdentityOutcome> {
   const withheld = async () =>
-    withholdIdentity(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, privateChat, recordWrite, canWrite);
+    withholdIdentity(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, linkAllowed, recordWrite, canWrite);
   const previousBody = readSessionIdentityBodyForInvalidation(sessionDataDir, sessionId, tool, turnId, storageModel);
   const retireSuperseded = (): ToolIdentityOutcome => {
     clearSessionIdentityIfUnchanged(sessionDataDir, sessionId, tool, turnId, storageModel, previousBody);
@@ -939,7 +943,7 @@ async function publishOne(
       ...(unionId ? { unionId } : {}),
       credentialSource: source,
       policy,
-      locale, privateChat,
+      locale, privateChat: linkAllowed,
       ...(validateBeforeWrite ? { validateBeforeWrite } : {}),
       ...(authorization ? { authorization } : {}),
       kind,
@@ -967,7 +971,7 @@ async function publishOne(
         ...(unionId ? { unionId } : {}),
         credentialSource: source,
         policy,
-        sessionDataDir, sessionId, locale, privateChat, turnId,
+        sessionDataDir, sessionId, locale, privateChat: linkAllowed, turnId,
         ...(validateBeforeWrite ? { validateBeforeWrite } : {}),
         ...(authorization ? { authorization } : {}),
       }, stamped);

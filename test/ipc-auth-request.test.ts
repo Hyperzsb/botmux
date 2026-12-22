@@ -759,6 +759,75 @@ describe('agent authorization in a group chat', () => {
   });
 });
 
+describe('private-chat authorization link isolation (N8)', () => {
+  function enableSpeakerSwitch(): void {
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      triggerUserAuth: { enabled: true, tools: ['lark-cli'], allowSpeakerSwitch: true },
+    } } as any);
+    session.managedTurnOrigin.speakers = [
+      { openId: 'ou_sender', turnId: 'om_turn' },
+      { openId: 'ou_b', turnId: 'om_other' },
+    ];
+  }
+
+  it('delivers another speaker\'s login link privately instead of inline into the current 1:1 chat', async () => {
+    enableSpeakerSwitch();
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const reply = vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_reply');
+    const response = await post('auth-request', { as: 'ou_b' });
+    expect(response.status).toBe(200);
+    const body = await response.json() as Record<string, unknown>;
+    expect(body).toMatchObject({ ok: true, delivery: 'dm', requestId: expect.any(String) });
+    expect(body).not.toHaveProperty('authUrl');
+    expect(JSON.stringify(body)).not.toContain(AUTH_URL);
+    expect(larkCliAuth.beginLarkCliLogin).toHaveBeenCalledWith('ou_b', ['im:chat:read']);
+    expect(dm).toHaveBeenCalledTimes(1);
+    expect(dm.mock.calls[0].slice(0, 2)).toEqual(['cli_test', 'ou_b']);
+    expect(String(dm.mock.calls[0][2])).toContain(AUTH_URL);
+    for (const call of reply.mock.calls) expect(JSON.stringify(call)).not.toContain(AUTH_URL);
+  });
+
+  it('does not return another speaker\'s app-setup link in the current 1:1 chat response', async () => {
+    enableSpeakerSwitch();
+    const appUrl = 'https://open.feishu.cn/page/cli?user_code=PERSONAL_B';
+    vi.mocked(larkCliAuth.beginLarkCliLogin).mockResolvedValueOnce({
+      authUrl: appUrl, stage: 'app-setup',
+    });
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const reply = vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_reply');
+    const response = await post('auth-request', { as: 'ou_b' });
+    expect(response.status).toBe(409);
+    const body = await response.json() as Record<string, unknown>;
+    expect(body).toMatchObject({ ok: false, error: 'personal_lark_app_required', delivery: 'dm' });
+    expect(body).not.toHaveProperty('authUrl');
+    expect(JSON.stringify(body)).not.toContain(appUrl);
+    expect(larkCliAuth.beginLarkCliLogin).toHaveBeenCalledWith('ou_b', ['im:chat:read']);
+    expect(dm).toHaveBeenCalledTimes(1);
+    expect(dm.mock.calls[0].slice(0, 2)).toEqual(['cli_test', 'ou_b']);
+    expect(String(dm.mock.calls[0][2])).toContain(appUrl);
+    for (const call of reply.mock.calls) expect(JSON.stringify(call)).not.toContain(appUrl);
+  });
+
+  it('refuses to start the fixed user\'s login from another sender\'s 1:1 chat', async () => {
+    vi.mocked(cliIdentity.sessionIdentityAllowsLarkUserAuthorization).mockImplementation(
+      (_dir, _sessionId, _turnId, principalOpenId) => principalOpenId === 'ou_b',
+    );
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const reply = vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_reply');
+    const response = await post();
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ ok: false, error: 'lark_user_auth_disabled' });
+    expect(cliIdentity.sessionIdentityAllowsLarkUserAuthorization).toHaveBeenCalledWith(
+      config.session.dataDir, 'auth-session', 'om_turn', 'ou_sender',
+      process.platform === 'linux' ? 'proven' : 'single',
+    );
+    expect(larkCliAuth.beginLarkCliLogin).not.toHaveBeenCalled();
+    expect(dm).not.toHaveBeenCalled();
+    expect(reply).not.toHaveBeenCalled();
+  });
+});
+
 describe('agent authorization', () => {
   function delegate(targetOpenId = 'ou_target_human', turnId = 'om_turn', overrides = {}) {
     session.managedTurnOrigin.callerOpenId = 'ou_dispatch_bot';
