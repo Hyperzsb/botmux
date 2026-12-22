@@ -90,7 +90,7 @@ function sanitizeInvocationRow<T extends Record<string, unknown>>(row: T): (T & 
   const mode = clean.executionMode;
   if (mode !== undefined && mode !== null) {
     if (typeof mode !== 'string') return null;
-    if (!executionModes.has(mode)) clean.executionMode = 'native';
+    if (!executionModes.has(mode)) clean.executionMode = 'mixed';
   }
   const identity = clean.executionIdentity;
   if (identity !== undefined && identity !== null) {

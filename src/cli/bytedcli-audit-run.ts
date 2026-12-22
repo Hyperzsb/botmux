@@ -5,6 +5,9 @@ import { appendBytedcliInvocation, type BytedcliInvocationIo, type BytedcliInvoc
 import { bytedcliAuditCommand } from '../core/bytedcli-audit-command.js';
 import { bytedcliAuditDataDirFromRoot } from '../core/bytedcli-audit-lock.js';
 
+const userExecutionModes = new Set(['user', 'bytedcli-user', 'user-home', 'larkdev-user']);
+const machineExecutionModes = new Set(['machine', 'host']);
+
 /** Observe a generated identity wrapper without taking over its identity decisions. */
 export async function runBytedcliAuditRunner(args: readonly string[], io?: BytedcliInvocationIo): Promise<number> {
   const [root, sessionId, botAppId, mode, executable, ...argv] = args;
@@ -32,8 +35,10 @@ export async function runBytedcliAuditRunner(args: readonly string[], io?: Byted
     const parts = marker.split('\n');
     if (parts.length < 4) return;
     selected = true;
-    if (parts[0] === 'user') { identity = 'actor'; actorOpenId = parts[1] || undefined; }
-    else if (parts[0] === 'machine') identity = 'machine';
+    const markerMode = parts[0];
+    if (userExecutionModes.has(markerMode)) { identity = 'actor'; actorOpenId = parts[1] || undefined; }
+    else if (machineExecutionModes.has(markerMode)) { identity = 'machine'; actorOpenId = undefined; }
+    else { identity = 'none'; actorOpenId = undefined; }
     turnId = parts[2] || undefined; dispatched = true;
   });
   const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;

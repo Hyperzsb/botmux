@@ -58,6 +58,48 @@ describe('actual session bytedcli invocation records', () => {
     expect(records.find(record => !record.success)).toMatchObject({ executionIdentity: 'none', dispatched: false, outcome: 'rejected' });
     expect(JSON.stringify(records)).not.toContain('private-fixture-jwt');
   });
+  it('records multi-site bytedcli-user executions as actor with the person and turn', async () => {
+    const path = root(), bin = join(path, 'bin'), data = join(path, 'data'); mkdirSync(bin); mkdirSync(data);
+    const real = join(bin, 'bytedcli'); writeFileSync(real, '#!/bin/sh\nprintf "ok\\n"\n', { mode: 0o755 });
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, SESSION_DATA_DIR: data, BOTMUX_SESSION_ID: 'session-A' };
+    prepareTriggerUserCliEnv(env, data, 'session-A', { enabled: true, tools: ['bytedcli'], capabilities: ['bytecloud'] }, () => {}, 'single', { appId: 'cli_fixture' });
+    const wrapper = join(data, 'cli-identity', 'session-A.bin', 'bytedcli');
+    writeSessionIdentity(data, 'session-A', { tool: 'bytedcli', cloudJwts: { cn: 'private-fixture-cn-jwt' }, turnId: 'turn-C', openId: 'ou_C' }, 'single');
+    publishActiveTurn(data, 'session-A', 'turn-C', undefined, 'ou_C');
+    const result = await run(resolve('src/bytedcli-audit-runner.ts'), [join(path, 'outer'), 'outer', '', 'native', wrapper, '--site', 'cn', 'auth', 'status'], env);
+    expect(result).toMatchObject({ code: 0, out: 'ok\n', err: '' });
+    const records = queryBytedcliInvocations([bytedcliInvocationRoot(data, 'session-A')]);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ executionIdentity: 'actor', actorOpenId: 'ou_C', turnId: 'turn-C',
+      command: ['--site', 'cn', 'auth', 'status'], dispatched: true, success: true });
+    expect(JSON.stringify(records)).not.toContain('private-fixture-cn-jwt');
+  });
+  it('records explicit host execution through the governed wrapper as machine identity', async () => {
+    const path = root(), bin = join(path, 'bin'), data = join(path, 'data'); mkdirSync(bin); mkdirSync(data);
+    const real = join(bin, 'bytedcli'); writeFileSync(real, '#!/bin/sh\nprintf "ok\\n"\n', { mode: 0o755 });
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, SESSION_DATA_DIR: data, BOTMUX_SESSION_ID: 'session-A' };
+    prepareTriggerUserCliEnv(env, data, 'session-A', { enabled: true, tools: ['bytedcli'], capabilities: ['bytecloud'] }, () => {}, 'single', { appId: 'cli_fixture' });
+    const wrapper = join(data, 'cli-identity', 'session-A.bin', 'bytedcli');
+    writeSessionIdentity(data, 'session-A', { tool: 'bytedcli', mode: 'host', turnId: 'turn-host' }, 'single');
+    publishActiveTurn(data, 'session-A', 'turn-host');
+    const result = await run(resolve('src/bytedcli-audit-runner.ts'), [join(path, 'outer'), 'outer', '', 'native', wrapper, 'codebase', 'repo', 'list'], env);
+    expect(result).toMatchObject({ code: 0, out: 'ok\n', err: '' });
+    const records = queryBytedcliInvocations([bytedcliInvocationRoot(data, 'session-A')]);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ executionIdentity: 'machine', turnId: 'turn-host',
+      command: ['codebase', 'repo', 'list'], dispatched: true, success: true });
+  });
+  it('never classifies an unknown identity marker as machine execution', async () => {
+    const path = root(), cli = join(path, 'cli');
+    writeFileSync(cli, `#!/bin/sh\nprintf 'mystery\\nou_A\\nturn-X\\n' >&3\nsleep 0.05\nprintf 'ran\\n'\n`, { mode: 0o755 });
+    const result = await run(resolve('src/bytedcli-audit-runner.ts'), [join(path, 'audit'), 'session-A', 'cli_fixture', 'native', cli, 'codebase', 'repo', 'list']);
+    expect(result).toMatchObject({ code: 0, out: 'ran\n', err: '' });
+    const records = queryBytedcliInvocations([join(path, 'audit')]);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ executionIdentity: 'none', turnId: 'turn-X', dispatched: true, success: true,
+      command: ['codebase', 'repo', 'list'] });
+    expect(records[0]?.actorOpenId).toBeUndefined();
+  });
   it('retains an intent as unknown when no result survives and ignores uncommitted files', () => {
     const path = root(); appendBytedcliInvocation(path, row);
     writeFileSync(join(path, 'records', 'deadbeef.pending'), JSON.stringify({ ...row, phase: 'result', success: true }));
@@ -100,6 +142,16 @@ describe('actual session bytedcli invocation records', () => {
     expect((rows[0] as any).exitCode).toBeUndefined();
     expect(rows[0].command).toEqual(['x']);
     expect(JSON.stringify(rows)).not.toContain('unexpected');
+
+    const unknownMode = root();
+    writeFileSync(join(unknownMode, 'audit.jsonl'), JSON.stringify({ ...row, executionMode: 'mystery' }) + '\n');
+    expect(queryBytedcliInvocations([unknownMode])).toEqual([]);
+    const legacyUnknownMode = root();
+    writeFileSync(join(legacyUnknownMode, 'audit.jsonl'), JSON.stringify({
+      phase: 'result', requestId: 'legacy-mode', botAppId: 'app', sessionId: 'session-A', timestamp: row.timestamp,
+      outcome: 'completed', executionMode: 'mystery', command: ['x'],
+    }) + '\n');
+    expect(queryBytedcliInvocations([legacyUnknownMode])[0]).toMatchObject({ executionMode: 'mixed' });
   });
   it('refuses unsafe audit storage before executing a command', async () => {
     const path = root(), other = root(), audit = join(path, 'audit'), executed = join(path, 'executed'), cli = join(path, 'cli');
