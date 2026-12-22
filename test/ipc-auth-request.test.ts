@@ -769,6 +769,11 @@ describe('private-chat authorization link isolation (N8)', () => {
       { openId: 'ou_sender', turnId: 'om_turn' },
       { openId: 'ou_b', turnId: 'om_other' },
     ];
+    vi.mocked(identities.getIdentity).mockImplementation((_appId, openId) => openId === 'ou_sender'
+      ? { openId: 'ou_sender', type: 'user', source: 'sender', updatedAt: 0 } as any
+      : undefined);
+    vi.mocked(identities.resolveVerifiedUserIdentity).mockImplementation(async (_appId, openId) =>
+      openId === 'ou_b' ? { openId, type: 'user' } as any : undefined);
   }
 
   it('delivers another speaker\'s login link privately instead of inline into the current 1:1 chat', async () => {

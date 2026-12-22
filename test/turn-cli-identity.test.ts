@@ -568,6 +568,8 @@ describe('publishTurnCliIdentity — an off policy touches nothing', () => {
   it('clears stale assignment credentials and publishes the excluded tool’s independent sender', async () => {
     larkHomes.set(ALICE, '/homes/alice');
     byteCloudJwts.set(ALICE, { cn: 'jwt-alice' });
+    const { buildAutomaticTurnDecision } = await import('../src/core/tool-identity-decision.js');
+    const { normalizeToolIdentityPolicy } = await import('../src/services/tool-identity-config.js');
     const config = botConfig({ enabled: true, tools: ['lark-cli', 'bytedcli'], fallback: 'none' });
     const args = {
       botConfig: config,
@@ -582,7 +584,10 @@ describe('publishTurnCliIdentity — an off policy touches nothing', () => {
     // A conflicting narrower scope for the SAME turn must not leave the older
     // bytedcli credential readable.
     byteCloudJwts.set(BOB, { cn: 'jwt-bob' });
-    await publishTurnCliIdentity({ ...args, tools: ['lark-cli'], senderOpenId: BOB });
+    const decision = buildAutomaticTurnDecision({
+      user: { openId: BOB }, source: 'task', tools: ['lark-cli'], policy: normalizeToolIdentityPolicy(config),
+    });
+    await publishTurnCliIdentity({ ...args, tools: ['lark-cli', 'bytedcli'], senderOpenId: BOB, decision });
     expect(identityBody('bytedcli', 'turn-scope')).toContain('jwt-bob');
     expect(identityBody('bytedcli', 'turn-scope')).not.toContain('jwt-alice');
   });
@@ -801,8 +806,45 @@ describe('queued identities stay separate from the executing task', () => {
 });
 
 describe('target daemon consumes signed message authority', () => {
+  // Parsing daemon.ts yields a large TypeScript AST (~50-60 MB). Extract the
+  // production snippets once per test file and let the AST go, instead of
+  // rebuilding and retaining it for every targetHarness() call.
+  let daemonSnippets: Promise<{ handlerCode: string; schedulerCallbackCode: string }> | undefined;
+  function loadDaemonSnippets(): Promise<{ handlerCode: string; schedulerCallbackCode: string }> {
+    daemonSnippets ??= (async () => {
+      const ts = (await import('typescript')).default;
+      const source = ts.createSourceFile('daemon.ts', readFileSync('src/daemon.ts', 'utf8'), ts.ScriptTarget.Latest, true);
+      const handlerCode = ['triggerUserAuthEnabledFor', 'prepareTurnCliIdentity', 'prepareNativeScheduledControlIdentity',
+        'dispatchUserForTurn', 'targetUserForDelegation', 'checkDelegationRecipient', 'delegatedScheduleRuntimeDeps',
+        'talkerScheduleRuntimeDeps', 'talkerSchedulePolicyFor',
+        'delegatedScheduleCliIdentity', 'prepareScheduledTurnCliIdentity', 'prepareDelegatedScheduledTurnIdentity',
+        'refreshTurnCliIdentity', 'assertTurnIdentitySession', 'identityPublicationConflicted', 'identityModelForPublication',
+        'handleIdentityDecisionFlip', 'observeAdmittedSubstituteTurn', 'noteTurnReceived'].map(name => {
+        const fn = source.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === name);
+        if (!fn) throw new Error('Missing production handler');
+        return ts.transpileModule(fn.getText(source).replace(/^export\s+/, ''), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+      }).join('\n');
+      let registration: import('typescript').CallExpression | undefined;
+      const find = (node: import('typescript').Node) => {
+        if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+          && node.expression.expression.getText(source) === 'scheduler'
+          && node.expression.name.text === 'setExecuteCallback') registration = node;
+        ts.forEachChild(node, find);
+      };
+      find(source);
+      if (!registration) throw new Error('Missing production scheduler callback');
+      const schedulerCallbackCode = ts.transpileModule(registration.getText(source), {
+        compilerOptions: { target: ts.ScriptTarget.ES2022 },
+      }).outputText;
+      return { handlerCode, schedulerCallbackCode };
+    })().catch(error => {
+      daemonSnippets = undefined;
+      throw error;
+    });
+    return daemonSnippets;
+  }
+
   async function targetHarness(options: { taskConsent?: boolean; botAccess?: boolean; mapping?: 'resolved' | 'transient' | 'definitive'; member?: boolean; memberError?: boolean; talk?: boolean; scope?: 'chat' | 'thread' } = {}) {
-    const ts = (await import('typescript')).default;
     const { configuredCliExecutionMode } = await import('../src/core/cli-execution-mode.js');
     const { resolveNativeScheduledControlActor } = await import('../src/core/scheduled-control-actor.js');
     const { deliverDispatchWithUser, resolveDispatchUser, dispatchCallerFromReply } = await import('../src/core/dispatch-user-delegation.js');
@@ -813,7 +855,7 @@ describe('target daemon consumes signed message authority', () => {
     const { buildUntilDoneRunPrompt, isAutoCompletedSchedule } = await import('../src/services/schedule-until-done.js');
     const { scheduleTimeZone } = await import('../src/utils/timezone.js');
     const { admitSubstituteRoute } = await import('../src/services/substitute-route-audit.js');
-    const source = ts.createSourceFile('daemon.ts', readFileSync('src/daemon.ts', 'utf8'), ts.ScriptTarget.Latest, true);
+    const { handlerCode: code, schedulerCallbackCode } = await loadDaemonSnippets();
     const { clearSessionIdentity, clearSingleIdentityArtifacts, forgetProvenIdentityContent, removeUngovernedIdentityWrappers } = await import('../src/core/cli-identity.js');
     const { rememberLarkToolDelegation, getLarkToolDelegation } = await import('../src/core/lark-tool-delegation.js');
     const { releaseActiveIdentityTurn } = await import('../src/core/active-identity-turns.js');
@@ -823,16 +865,6 @@ describe('target daemon consumes signed message authority', () => {
     const { normalizeToolIdentityPolicy, toolIdentityPublicationEnabled, assertToolIdentitySession, isInvalidToolIdentity } = await import('../src/services/tool-identity-config.js');
     const { selectToolCredential } = await import('../src/core/tool-identity-policy.js');
     const { isLarkToolBound } = await import('../src/core/lark-tool-binding.js');
-    const code = ['triggerUserAuthEnabledFor', 'prepareTurnCliIdentity', 'prepareNativeScheduledControlIdentity',
-      'dispatchUserForTurn', 'targetUserForDelegation', 'checkDelegationRecipient', 'delegatedScheduleRuntimeDeps',
-      'talkerScheduleRuntimeDeps', 'talkerSchedulePolicyFor',
-      'delegatedScheduleCliIdentity', 'prepareScheduledTurnCliIdentity', 'prepareDelegatedScheduledTurnIdentity',
-      'refreshTurnCliIdentity', 'assertTurnIdentitySession', 'identityPublicationConflicted', 'identityModelForPublication',
-      'handleIdentityDecisionFlip', 'observeAdmittedSubstituteTurn', 'noteTurnReceived'].map(name => {
-      const fn = source.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === name);
-      if (!fn) throw new Error('Missing production handler');
-      return ts.transpileModule(fn.getText(source).replace(/^export\s+/, ''), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-    }).join('\n');
     const secret = 'target-test-secret';
     await deliverDispatchWithUser({ dataDir: dir, secret, payload: {
       sourceAppId: 'cli_source', sourceSessionId: 'source', sourceTurnId: 'om_human',
@@ -977,19 +1009,7 @@ describe('target daemon consumes signed message authority', () => {
         : handlers.refreshTurnCliIdentity(ds, turnId),
       resolveTargetAppOpenId,
       installSchedulerCallback: (scope: Record<string, unknown>) => {
-        let registration: import('typescript').CallExpression | undefined;
-        const find = (node: import('typescript').Node) => {
-          if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
-            && node.expression.expression.getText(source) === 'scheduler'
-            && node.expression.name.text === 'setExecuteCallback') registration = node;
-          ts.forEachChild(node, find);
-        };
-        find(source);
-        if (!registration) throw new Error('Missing production scheduler callback');
-        const code = ts.transpileModule(registration.getText(source), {
-          compilerOptions: { target: ts.ScriptTarget.ES2022 },
-        }).outputText;
-        new Function('scope', 'with (scope) { ' + code + ' }')({
+        new Function('scope', 'with (scope) { ' + schedulerCallbackCode + ' }')({
           getAllBots: () => [],
           ...scopeValues, prepareTurnCliIdentity: handlers.prepareTurnCliIdentity, ...scope,
         });
@@ -2638,12 +2658,17 @@ describe('strict ByteCloud publication', () => {
 it('fences an old async mint and later legacy publications after live strict mode selection', async () => {
   const { mintByteCloudUserJwts } = await import('../src/services/bytedcli-auth.js');
   let release!: (value: any) => void;
-  vi.mocked(mintByteCloudUserJwts).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+  let markEntered!: () => void;
+  const entered = new Promise<void>(resolve => { markEntered = resolve; });
+  vi.mocked(mintByteCloudUserJwts).mockImplementationOnce(() => {
+    markEntered();
+    return new Promise(resolve => { release = resolve; });
+  });
   let current = { enabled: true, tools: ['bytedcli'] } as any;
   const args = { botConfig: botConfig(current), currentPolicy: () => current, sessionDataDir: dir,
     sessionId: SESSION, senderOpenId: ALICE, turnId: 'racing-mint', storageModel: 'proven' as const };
   const pending = publishTurnCliIdentity(args);
-  while (!release) await Promise.resolve();
+  await entered;
   current = { ...current, bytecloudExecution: 'read-machine-write-actor' };
   release({ cn: 'late-cloud' });
   await pending;
