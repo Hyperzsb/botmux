@@ -103,6 +103,7 @@ describe('scope fallback i18n', () => {
     'auth_link.scope_fallback_notice',
     'auth_link.scope_fallback_reused',
     'auth_link.scope_fallback_unavailable',
+    'auth_link.scope_fallback_personal_boundary',
   ])('%s renders in both locales with the rejected scope', key => {
     for (const locale of ['zh', 'en'] as const) {
       const rendered = t(key, { scopes: 'docx:document:readonly', detail: 'not configured', tool: 'bytedcli' }, locale);

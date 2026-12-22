@@ -281,7 +281,7 @@ describe('user authorization Card 2.0', () => {
     const replacement = authorization(NEXT_STATE, true);
     vi.mocked(reissueAuthorizationCodeWithLoopback).mockReturnValue(replacement);
     sessionAuthRequests.set('request-1', {
-      sessionId: 'session-1', appId: APP, callerOpenId: USER, identityTurnId: 'turn-1',
+      sessionId: 'session-1', appId: APP, callerOpenId: USER, identityTurnId: 'turn-1', scopes: [],
       authorization: original, isCurrent: () => true, isValid: () => true,
       status: 'pending', expiresAt: Date.now() + 60_000, poll: original.poll, dispose: vi.fn(),
     });
@@ -878,7 +878,7 @@ describe('user authorization card egress marker round-trip (P0 regression)', () 
     const replacement = authorization(NEXT_STATE, true);
     vi.mocked(reissueAuthorizationCodeWithLoopback).mockReturnValue(replacement);
     sessionAuthRequests.set('request-marker-1', {
-      sessionId: 'session-1', appId: APP, callerOpenId: USER, identityTurnId: 'turn-1',
+      sessionId: 'session-1', appId: APP, callerOpenId: USER, identityTurnId: 'turn-1', scopes: [],
       authorization: original, isCurrent: () => true, isValid: () => true,
       status: 'pending', expiresAt: Date.now() + 60_000, poll: original.poll, dispose: vi.fn(),
     });

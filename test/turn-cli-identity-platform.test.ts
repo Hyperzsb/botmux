@@ -620,7 +620,9 @@ describe('both tools from the platform', () => {
     const run = publish(botConfig({ enabled: true, tools: ['lark-cli', 'bytedcli'], credentialSource: 'platform' }), SENDER);
     await vi.waitFor(() => expect(grantCalls.map(c => c.tool).sort()).toEqual(['bytedcli', 'lark-cli']));
     pending.forEach(release => release());
-    expect((await run).map(o => o.state)).toEqual(['user', 'user']);
+    // larkdev is part of TRIGGER_USER_AUTH_TOOLS (V2 explicit opt-in) but not
+    // requested by this policy, so it settles off alongside the two governed tools.
+    expect((await run).map(o => o.state)).toEqual(['user', 'user', 'off']);
     expect(lookups).toEqual([SENDER]);
     expect(read('lark-cli')).toContain('platform-user-token');
     expect(read('bytedcli')).toContain('cloud-jwt');

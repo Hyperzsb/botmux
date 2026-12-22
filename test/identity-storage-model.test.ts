@@ -372,7 +372,7 @@ describe('daemon terminal GC retention set (mutation matrix)', () => {
     const ds = dsWith({});
     publish('turn-A');
     sessionAuthRequests.set('req-1', {
-      sessionId: SESSION, appId: 'cli_app', callerOpenId: 'ou-alice', identityTurnId: 'turn-A',
+      sessionId: SESSION, appId: 'cli_app', callerOpenId: 'ou-alice', identityTurnId: 'turn-A', scopes: [],
       isCurrent: () => false,
     } as any);
     releaseActiveIdentityTurn(dir, SESSION, 'turn-A');

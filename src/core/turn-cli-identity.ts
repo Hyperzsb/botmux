@@ -424,7 +424,7 @@ async function publishTurnCliIdentityNow(
   if (!personalIdentityAllowedAtStart || !publicationValid(args.validateBeforeWrite)) {
     args = { ...args, senderOpenId: undefined, delegatedIdentity: undefined };
   }
-  const { botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel } = args;
+  const { botConfig, sessionDataDir, sessionId, turnId } = args;
   const privateChat = args.privateChat === true;
   const identityPolicy = withDecisionBaseline(
     args.policy ?? normalizeToolIdentityPolicy(botConfig),

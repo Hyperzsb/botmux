@@ -7,6 +7,8 @@ import { parseAuthRequestArgs } from '../src/cli/auth-request.js';
 import { startIpcServer, setIpcAuthSecret, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { prepareLarkToolEnv, type LarkToolBinding } from '../src/core/lark-tool-binding.js';
 import { clearLarkToolDelegations } from '../src/core/lark-tool-delegation.js';
+import * as cliIdentity from '../src/core/cli-identity.js';
+import { __setPlatformCredentialDepsForTest } from '../src/core/platform-credential-source.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import * as bots from '../src/bot-registry.js';
 import * as identities from '../src/im/lark/identity-cache.js';
@@ -339,6 +341,7 @@ describe('POST /api/sessions/:sessionId/auth-check IPC route', () => {
     ipc = undefined;
     config.session.dataDir = previousDataDir;
     setIpcAuthSecret(null);
+    __setPlatformCredentialDepsForTest(null);
     vi.restoreAllMocks();
     rmSync(dir, { recursive: true, force: true });
   });
@@ -438,5 +441,57 @@ describe('POST /api/sessions/:sessionId/auth-check IPC route', () => {
     const unknown = await postCheck({ scopes: ['im:chat:raed'] });
     expect(unknown.status).toBe(400);
     expect((await unknown.json() as any).error).toBe('unknown_scopes');
+  });
+
+  it('reports personal-HOME scope checks as unavailable without reading the shared bot-app token store', async () => {
+    botConfig.larkToolBinding = false;
+    const scopeSpy = vi.spyOn(tokens, 'checkUserTokenScopes');
+    vi.spyOn(cliIdentity, 'sessionIdentityAllowsLarkUserAuthorization').mockReturnValue(true);
+    const res = await postCheck({
+      scopes: ['im:chat.members:write_only'],
+      originCapability: 'cap',
+      originTurnId: 'om_turn',
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      ok: true,
+      status: 'unavailable',
+      reason: 'personal_home_scopes_unverifiable',
+      credentialSource: 'local',
+      requestedScopes: ['im:chat.members:write_only'],
+      grantedScopes: [],
+      missingScopes: ['im:chat.members:write_only'],
+    });
+    expect(scopeSpy).not.toHaveBeenCalled();
+  });
+
+  it('reports an unbound prefer-bot-app bot as platform-unverifiable when a platform is bound', async () => {
+    botConfig.larkToolBinding = false;
+    botConfig.triggerUserAuth = parseTriggerUserAuthConfig({
+      enabled: true,
+      capabilities: ['lark-user'],
+      credentialSource: 'auto',
+    });
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
+    });
+    const scopeSpy = vi.spyOn(tokens, 'checkUserTokenScopes');
+    vi.spyOn(cliIdentity, 'sessionIdentityAllowsLarkUserAuthorization').mockReturnValue(true);
+    const res = await postCheck({
+      scopes: ['im:chat.members:write_only'],
+      originCapability: 'cap',
+      originTurnId: 'om_turn',
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      ok: true,
+      status: 'unavailable',
+      reason: 'no_local_grant_platform_unverifiable',
+      credentialSource: 'platform',
+      requestedScopes: ['im:chat.members:write_only'],
+      grantedScopes: [],
+      missingScopes: ['im:chat.members:write_only'],
+    });
+    expect(scopeSpy).not.toHaveBeenCalled();
   });
 });

@@ -205,40 +205,22 @@ async function deliverPlatformEntries(args: {
       : [];
     let platform: 'none' | 'sent' | 'ready' | 'failed' = other?.kind === 'sent' || other?.kind === 'ready'
       ? other.kind : other ? 'failed' : 'none';
-    if (credentialSourceOf(args.botConfig.triggerUserAuth, 'lark-user') === 'auto') {
-      if (larkToolBindingEnabled(args.botConfig)) {
-        if (botAppUserOAuthConfigured(args.botConfig)) {
-          try {
-            // This unattended entry needs the exact requested scopes, so use the
-            // existing Bot-app authorization-code flow rather than lark-cli's fixed
-            // scope device login. The non-Lark platform result remains independent.
-            const { authUrl, expiresAt } = generateAuthUrl(
-              args.botConfig.larkAppId, args.botConfig.larkAppSecret, normalizeBrand(args.botConfig.brand),
-              [...(args.scopes ?? [])], args.openId, args.botConfig.openApiBaseUrl, args.botConfig.clientAssertion,
-            );
-            logger.info(`[unattended-auth] using bot-app OAuth after platform rejected scopes: ${result.notEnabledScopes.join(' ')}`);
-            return { rest: [{ provider: 'lark-cli', url: authUrl, scopeFallback: true, expiresAt }, ...otherRest, ...rest], platform };
-          } catch (error) {
-            logger.warn(`[unattended-auth] local scope fallback unavailable: ${error instanceof Error ? error.message : String(error)}`);
-          }
-        }
-      } else {
-        try {
-          const brand = normalizeBrand(args.botConfig.brand);
-          const login = await beginLarkCliLogin(args.openId, [...(args.scopes ?? [])], brand);
-          if (login?.authUrl) {
-            logger.info(`[unattended-auth] using personal lark-cli app after platform rejected scopes: ${result.notEnabledScopes.join(' ')}`);
-            return {
-              rest: [{
-                provider: 'lark-cli', url: login.authUrl, scopeFallback: true, expiresAt: Date.now() + 9 * 60_000,
-              }, ...otherRest, ...rest],
-              platform,
-            };
-          }
-          logger.warn('[unattended-auth] personal lark-cli login link unavailable after platform rejected scopes');
-        } catch (error) {
-          logger.warn(`[unattended-auth] local scope fallback unavailable: ${error instanceof Error ? error.message : String(error)}`);
-        }
+    if (credentialSourceOf(args.botConfig.triggerUserAuth, 'lark-user') === 'auto'
+      && larkToolBindingEnabled(args.botConfig) && botAppUserOAuthConfigured(args.botConfig)) {
+      try {
+        // This unattended entry needs the exact requested scopes, so use the
+        // existing Bot-app authorization-code flow rather than lark-cli's fixed
+        // scope device login. The non-Lark platform result remains independent.
+        // Unbound personal-HOME sessions do not consume a shared bot-app grant,
+        // so they get an explicit refusal below instead of a fallback entry.
+        const { authUrl, expiresAt } = generateAuthUrl(
+          args.botConfig.larkAppId, args.botConfig.larkAppSecret, normalizeBrand(args.botConfig.brand),
+          [...(args.scopes ?? [])], args.openId, args.botConfig.openApiBaseUrl, args.botConfig.clientAssertion,
+        );
+        logger.info(`[unattended-auth] using bot-app OAuth after platform rejected scopes: ${result.notEnabledScopes.join(' ')}`);
+        return { rest: [{ provider: 'lark-cli', url: authUrl, scopeFallback: true, expiresAt }, ...otherRest, ...rest], platform };
+      } catch (error) {
+        logger.warn(`[unattended-auth] local scope fallback unavailable: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
     logger.warn(`[unattended-auth] platform app has not enabled scopes: ${result.notEnabledScopes.join(' ')}`);

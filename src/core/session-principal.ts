@@ -239,12 +239,14 @@ export async function resolveSessionPrincipalActor(sessionDataDir: string, sessi
 /** The session principal's Lark user token for a session bound to the lark tool; null when this session has no principal. */
 export async function resolveSessionPrincipalLarkUser(input: {
   sessionDataDir: string; sessionId: string; botAppToken: ResolveBoundLarkUserCredentialInput['botAppToken'];
+  botAppSnapshot?: ResolveBoundLarkUserCredentialInput['botAppSnapshot'];
 }): Promise<BoundLarkUserCredential | null> {
   const ctx = await sessionPrincipalContext(input.sessionDataDir, input.sessionId, undefined, 'lark-cli');
   if (!ctx) return null;
   const resolved = await resolveBoundLarkUserCredential({
     bot: ctx.botConfig, openId: ctx.openId, sessionId: input.sessionId, turnId: ctx.turnId, delegated: false,
     botAppToken: input.botAppToken,
+    ...(input.botAppSnapshot ? { botAppSnapshot: input.botAppSnapshot } : {}),
   });
   if (!await sessionPrincipalContextStillCurrent(input, ctx)) return null;
   if (!resolved.ok && resolved.reason === 'platform' && definitelyNotAuthorized(resolved.error)) {

@@ -790,7 +790,7 @@ export type BotDefaultsRow = {
   /** 飞书开放平台预判卡审批时草稿态自动二分跳过需审权限（默认开启；设为 false 关闭）。 */
   autoAvoidApproval?: boolean;
   /** 固定执行用户（plan §4.1）：某工具按人鉴权关闭时的普通会话执行身份 + 自动轮次低优先级默认。 */
-  toolIdentity?: { user: { larkAppId: string; openId: string; unionId: string; name?: string }; tools: string[]; credentialSource?: string; updatedAt?: string } | null;
+  toolIdentity?: import('../../services/tool-identity-config.js').ToolIdentityDefaultUserConfig | null;
   toolIdentityInvalid?: string | null;
   /** Opt-in policy, configured for future sessions; absence retains legacy behavior. */
   sandboxNetworkPolicy?: import('../../core/sandbox-network-policy.js').SandboxNetworkPolicy | null;

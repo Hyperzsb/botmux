@@ -27,9 +27,11 @@ import { platformAuthorizationContinuation } from '../src/core/platform-authoriz
 import { __resetPersonDirectoryForTest } from '../src/services/person-directory.js';
 import { __setPlatformCredentialDepsForTest } from '../src/core/platform-credential-source.js';
 import { __resetPlatformAuthorizationRequestForTest } from '../src/core/platform-authorization-request.js';
-import { activePlatformScopeFallback, __resetPlatformScopeFallbackForTest } from '../src/core/lark-scope-fallback.js';
+import {
+  PLATFORM_SCOPE_FALLBACK_TTL_MS, activePlatformScopeFallback, rememberPlatformScopeFallback,
+  __resetPlatformScopeFallbackForTest,
+} from '../src/core/lark-scope-fallback.js';
 import * as cliAuthEpoch from '../src/services/cli-auth-epoch.js';
-import * as personDirectory from '../src/services/person-directory.js';
 import type { CredentialGrantRequest, CredentialGrantResult } from '../src/platform/credential-grant-client.js';
 import { GRANT_WAIT_CAP_MS } from '../src/platform/credential-grant-budget.js';
 import * as credentialRequestClient from '../src/platform/credential-request-client.js';
@@ -73,13 +75,13 @@ function installPersonalLoginFixture(): void {
   vi.spyOn(larkCliAuth, 'materializeLarkCliHomeForSession').mockImplementation(async openId => `/session-homes/${openId}`);
 }
 
-function bindLarkToolSession(sessionId = 'auth-session'): void {
-  const bot = botRegistry.getBot('cli_test') as any;
+function bindLarkToolSession(sessionId = 'auth-session', appId = 'cli_test'): void {
+  const bot = botRegistry.getBot(appId) as any;
   bot.config.larkToolBinding = true;
   const path = larkToolBindingPath(config.session.dataDir, sessionId);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   writeFileSync(path, JSON.stringify({
-    version: 2, sessionId, appId: bot.config.larkAppId ?? 'cli_test', brand: 'feishu', defaultAs: 'bot',
+    version: 2, sessionId, appId: bot.config.larkAppId ?? appId, brand: 'feishu', defaultAs: 'bot',
     accessKey: BOUND_ACCESS_KEY, realBinary: '/usr/bin/true', configDir: '/tmp', dataDir: '/tmp',
   }), { mode: 0o600 });
   chmodSync(path, 0o600);
@@ -164,315 +166,409 @@ function promoteBotOwnerAuth(policy: TriggerUserAuthConfig): void {
   }, resolvedBlockedUsers: [] } as any);
 }
 
-describe('legacy auto scope revalidation', () => {
-  it('re-probes after memory loss and reuses a covering local grant without reauthorizing', async () => {
-    const required = 'im:chat:read';
-    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
-      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
-      triggerUserAuth: { enabled: true, tools: ['lark-cli'], credentialSource: 'auto' },
-    } } as any);
+describe('bound lark-tool scope fallback', () => {
+  const required = 'im:message.group_msg:get_as_user';
+  const PLATFORM_BINDING = {
+    platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1',
+  };
+
+  function boundConfig(credentialSource: 'auto' | 'local' | 'platform' = 'auto') {
+    return {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret', larkToolBinding: true,
+      triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, tools: ['lark-cli'], credentialSource }),
+    };
+  }
+
+  function mockBoundOAuth(scopes: string[] = [required]): void {
+    vi.mocked(tokens.requestUserAuthorization).mockResolvedValue({
+      authUrl: AUTH_URL, scopes, expiresIn: 600, flow: 'device_code' as const, poll,
+    });
+  }
+
+  function installBoundScopeFallback(credentialSource: 'auto' | 'local' | 'platform' = 'auto') {
+    const cfg = boundConfig(credentialSource);
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: cfg } as any);
+    bindLarkToolSession();
     __setPlatformCredentialDepsForTest({
-      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
+      readBinding: () => PLATFORM_BINDING,
       resolveUnionId: async () => 'on_sender',
     });
     const platformRequest = vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization')
       .mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] });
-    vi.spyOn(tokens, 'checkUserTokenScopes').mockReturnValue({
-      state: 'ready', grantedScopes: [required], missingScopes: [],
-    });
+    const snapshot = vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue(null);
+    vi.spyOn(tokens, 'resolveUserToken').mockResolvedValue(null);
+    mockBoundOAuth();
+    return { cfg, platformRequest, snapshot };
+  }
+
+  function installBoundLocalOAuth(scopes: string[] = [required]) {
+    const cfg = boundConfig();
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: cfg } as any);
+    bindLarkToolSession();
+    __setPlatformCredentialDepsForTest({ readBinding: () => null });
+    const snapshot = vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue(null);
+    vi.spyOn(tokens, 'resolveUserToken').mockResolvedValue(null);
+    mockBoundOAuth(scopes);
+    return { cfg, snapshot };
+  }
+
+  beforeEach(() => {
+    __resetPlatformAuthorizationRequestForTest();
+  });
+
+  afterEach(() => {
+    __resetPlatformAuthorizationRequestForTest();
+  });
+
+  it('reuses a covering local grant after the platform refuses the scopes', async () => {
+    const { platformRequest, snapshot } = installBoundScopeFallback();
+    snapshot.mockResolvedValue({ accessToken: 'local-covering-token', scopes: [required] });
+
     const response = await post('auth-request', { scopes: [required] });
     expect(response.status).toBe(200);
     const body = await response.json() as any;
     expect(body).toMatchObject({ ok: true, status: 'ready', credentialSource: 'local', missingScopes: [] });
-    expect(body.message).toContain(required);
+    expect(body.message).toBe(t('auth_link.scope_fallback_reused', { scopes: required }, 'zh'));
     expect(platformRequest).toHaveBeenCalledTimes(1);
     expect(platformRequest.mock.calls[0][0]).toMatchObject({
-      sessionId: 'auth-session', turnId: 'om_turn', scopes: [required],
+      sessionId: 'auth-session', turnId: 'om_turn', scopes: [required], appId: 'cli_test',
     });
+    expect(snapshot).toHaveBeenCalledTimes(1);
     expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
     expect(activePlatformScopeFallback({
-      platformUrl: 'https://platform.example.test', appId: 'cli_test', openId: 'ou_sender',
+      platformUrl: PLATFORM_BINDING.platformUrl, appId: 'cli_test', openId: 'ou_sender',
     })?.requestedScopes).toEqual([required]);
   });
 
-  it('adopts the covering local grant into the current turn snapshot before the immediate retry', async () => {
-    const required = 'im:message.group_msg:get_as_user';
-    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
-      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
-      triggerUserAuth: { enabled: true, tools: ['lark-cli'], credentialSource: 'auto' },
-    } } as any);
+  it('answers a follow-up turn from the covering local grant without re-asking the platform', async () => {
+    const { platformRequest, snapshot } = installBoundScopeFallback();
+    snapshot.mockResolvedValue({ accessToken: 'local-covering-token', scopes: [required] });
+    const first = await post('auth-request', { scopes: [required] });
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ ok: true, status: 'ready', credentialSource: 'local' });
+    expect(platformRequest).toHaveBeenCalledTimes(1);
+
+    snapshot.mockClear();
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue('local-covering-token');
+    session.managedTurnOrigin.turnId = 'om_next';
+    const secondResponse = await post('auth-request', { scopes: [required], originTurnId: 'om_next' });
+    expect(secondResponse.status).toBe(200);
+    const second = await secondResponse.json() as any;
+    expect(second).toMatchObject({ ok: true, status: 'ready', credentialSource: 'local', missingScopes: [] });
+    expect(second.message).toBe(t('auth_link.scope_fallback_reused', { scopes: required }, 'zh'));
+    expect(platformRequest).toHaveBeenCalledTimes(1);
+    expect(snapshot).toHaveBeenCalledTimes(1);
+    expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+  });
+
+  it('starts local OAuth with a notice when no covering grant exists, then reuses the completed grant', async () => {
+    const { platformRequest, snapshot } = installBoundScopeFallback();
+    const issued = await post('auth-request', { scopes: [required] });
+    expect(issued.status).toBe(200);
+    const issuedBody = await issued.json() as any;
+    expect(issuedBody).toMatchObject({ ok: true, delivery: 'inline', scopes: [required] });
+    expect(issuedBody.message).toContain(t('auth_link.scope_fallback_notice', { scopes: required }, 'zh'));
+    expect(issuedBody.message).toContain(t('auth_link.request_inline_agent', undefined, 'zh'));
+    expect(platformRequest).toHaveBeenCalledTimes(1);
+    expect(snapshot).toHaveBeenCalledTimes(1);
+    expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(1);
+    expect(tokens.requestUserAuthorization.mock.calls[0].slice(0, 5)).toEqual([
+      'cli_test', 'test-secret', 'feishu', [required], 'ou_sender',
+    ]);
+
+    snapshot.mockResolvedValue({ accessToken: 'completed-token', scopes: [required] });
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue('completed-token');
+    const retried = await post('auth-request', { scopes: [required] });
+    expect(retried.status).toBe(200);
+    const retriedBody = await retried.json() as any;
+    expect(retriedBody).toMatchObject({ ok: true, status: 'ready', credentialSource: 'local', missingScopes: [] });
+    expect(retriedBody.message).toBe(t('auth_link.scope_fallback_reused', { scopes: required }, 'zh'));
+    expect(platformRequest).toHaveBeenCalledTimes(1);
+    expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(1);
+  });
+
+  it('reuses the pending local request with the notice when the snapshot is still missing', async () => {
+    const { platformRequest, snapshot } = installBoundScopeFallback();
+    const first = await (await post('auth-request', { scopes: [required] })).json() as any;
+    expect(first).toMatchObject({ ok: true, delivery: 'inline' });
+    expect(snapshot).toHaveBeenCalledTimes(1);
+
+    const secondResponse = await post('auth-request', { scopes: [required] });
+    expect(secondResponse.status).toBe(200);
+    const second = await secondResponse.json() as any;
+    expect(second).toMatchObject({
+      ok: true, requestId: first.requestId, delivery: 'inline', autoCallback: true, scopes: [required],
+    });
+    expect(second.message).toContain(t('auth_link.scope_fallback_notice', { scopes: required }, 'zh'));
+    expect(platformRequest).toHaveBeenCalledTimes(2);
+    expect(snapshot).toHaveBeenCalledTimes(2);
+    expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(1);
+  });
+
+  it('re-probes the platform after the remembered refusal expires and reuses a covering grant', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { platformRequest, snapshot } = installBoundScopeFallback();
+    snapshot.mockResolvedValue({ accessToken: 'local-covering-token', scopes: [required] });
+    const first = await post('auth-request', { scopes: [required] });
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ ok: true, status: 'ready', credentialSource: 'local' });
+    expect(platformRequest).toHaveBeenCalledTimes(1);
+    expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+
+    vi.setSystemTime(Date.now() + PLATFORM_SCOPE_FALLBACK_TTL_MS + 1);
+    const second = await post('auth-request', { scopes: [required] });
+    expect(second.status).toBe(200);
+    const secondBody = await second.json() as any;
+    expect(secondBody).toMatchObject({ ok: true, status: 'ready', credentialSource: 'local' });
+    expect(secondBody.message).toBe(t('auth_link.scope_fallback_reused', { scopes: required }, 'zh'));
+    expect(platformRequest).toHaveBeenCalledTimes(2);
+    expect(snapshot).toHaveBeenCalledTimes(2);
+    expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+  });
+
+  it('keeps a platform write-unknown failure explicit instead of starting local fallback', async () => {
+    const { platformRequest, snapshot } = installBoundScopeFallback();
+    platformRequest.mockResolvedValue({ ok: false, reason: 'failed', detail: 'http 503', writeOutcomeUnknown: true });
+    const response = await post('auth-request', { scopes: [required] });
+    expect(response.status).toBe(409);
+    const body = await response.json() as any;
+    expect(body).toMatchObject({ ok: false, error: 'platform_authorization_required' });
+    expect(body.message).toContain(t('provider_auth.platform_unavailable', undefined, 'zh'));
+    expect(platformRequest).toHaveBeenCalledTimes(1);
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+  });
+
+  it('refuses explicitly for platform-only credentials instead of falling back locally', async () => {
+    const { platformRequest, snapshot } = installBoundScopeFallback('platform');
+    const response = await post('auth-request', { scopes: [required] });
+    expect(response.status).toBe(409);
+    const body = await response.json() as any;
+    expect(body).toMatchObject({ ok: false, error: 'platform_scope_not_enabled', notEnabledScopes: [required] });
+    expect(body.message).toBe(t('provider_auth.platform_scope_required', { scopes: required }, 'zh'));
+    expect(platformRequest).toHaveBeenCalledTimes(1);
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+  });
+
+  it('re-checks the platform under the newly bound application and never reuses another app’s fallback', async () => {
+    const { cfg, platformRequest, snapshot } = installBoundScopeFallback();
+    snapshot.mockResolvedValue({ accessToken: 'cli-test-token', scopes: [required] });
+    const first = await post('auth-request', { scopes: [required] });
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ ok: true, status: 'ready', credentialSource: 'local' });
+    expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+
+    const otherConfig = {
+      larkAppId: 'cli_other', larkAppSecret: 'other-secret', larkToolBinding: true,
+      triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' }),
+    };
+    vi.mocked(botRegistry.getBot).mockImplementation((appId: string) =>
+      appId === 'cli_other' ? { config: otherConfig } as any : { config: cfg } as any);
+    session.larkAppId = 'cli_other';
+    bindLarkToolSession('auth-session', 'cli_other');
+    snapshot.mockImplementation(async (appId: string) =>
+      appId === 'cli_other' ? null : { accessToken: 'cli-test-token', scopes: [required] });
+
+    const secondResponse = await post('auth-request', { scopes: [required] });
+    expect(secondResponse.status).toBe(200);
+    const second = await secondResponse.json() as any;
+    expect(second).toMatchObject({ ok: true, delivery: 'inline', scopes: [required] });
+    expect(second.message).toContain(t('auth_link.scope_fallback_notice', { scopes: required }, 'zh'));
+    expect(platformRequest).toHaveBeenCalledTimes(2);
+    expect(platformRequest.mock.calls[1][0]).toMatchObject({ appId: 'cli_other', scopes: [required] });
+    expect(snapshot).toHaveBeenCalledTimes(2);
+    expect(snapshot.mock.calls[1].slice(0, 4)).toEqual(['cli_other', 'other-secret', 'feishu', 'ou_sender']);
+    expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(1);
+    expect(tokens.requestUserAuthorization.mock.calls[0].slice(0, 5)).toEqual([
+      'cli_other', 'other-secret', 'feishu', [required], 'ou_sender',
+    ]);
+  });
+
+  it('does not extend one person’s platform refusal to another person', async () => {
+    const { platformRequest, snapshot } = installBoundScopeFallback();
+    snapshot.mockResolvedValue({ accessToken: 'local-covering-token', scopes: [required] });
+    const first = await post('auth-request', { scopes: [required] });
+    expect(first.status).toBe(200);
+    expect((await first.json() as any).message).toBe(t('auth_link.scope_fallback_reused', { scopes: required }, 'zh'));
+
+    session.managedTurnOrigin.callerOpenId = 'ou_other';
+    vi.mocked(identities.getIdentity).mockImplementation((_appId: string, openId: string) => ({
+      openId, type: 'user', source: 'sender', updatedAt: 0,
+    }) as any);
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue('local-covering-token');
+    const secondResponse = await post('auth-request', { scopes: [required] });
+    expect(secondResponse.status).toBe(200);
+    const second = await secondResponse.json() as any;
+    expect(second).toMatchObject({ ok: true, status: 'ready', credentialSource: 'local', missingScopes: [] });
+    expect(second).not.toHaveProperty('message');
+    expect(platformRequest).toHaveBeenCalledTimes(1);
+    expect(activePlatformScopeFallback({
+      platformUrl: PLATFORM_BINDING.platformUrl, appId: 'cli_test', openId: 'ou_other',
+    })).toBeUndefined();
+  });
+
+  it('refuses an unbound personal-HOME session instead of starting a shared bot-app fallback', async () => {
+    const cfg = {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret', larkToolBinding: false,
+      triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' }),
+    };
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: cfg } as any);
     __setPlatformCredentialDepsForTest({
-      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
+      readBinding: () => PLATFORM_BINDING,
       resolveUnionId: async () => 'on_sender',
     });
-    vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization')
+    const platformRequest = vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization')
       .mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] });
-    vi.spyOn(tokens, 'checkUserTokenScopes').mockReturnValue({
-      state: 'ready', grantedScopes: [required], missingScopes: [],
-    });
-    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
-      accessToken: 'local-covering-token', scopes: [required],
-    });
-    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
-    refresh.mockClear();
+    const snapshot = vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue(null);
+    vi.spyOn(tokens, 'resolveUserToken').mockResolvedValue(null);
+    rememberPlatformScopeFallback({
+      platformUrl: PLATFORM_BINDING.platformUrl, appId: 'cli_test', openId: 'ou_sender',
+    }, [required], [required]);
 
     const response = await post('auth-request', { scopes: [required] });
-    expect(response.status).toBe(200);
-    expect(refresh).toHaveBeenCalledTimes(1);
-    expect(refresh.mock.calls[0]?.[1]).toBe('auth-session');
-    expect(refresh.mock.calls[0]?.[2]).toMatchObject({
-      tool: 'lark-cli', appId: 'cli_test', userAccessToken: 'local-covering-token',
-      turnId: 'om_turn', openId: 'ou_sender',
-    });
-    expect(refresh.mock.calls[0]?.[3]).toBe(process.platform === 'linux' ? 'proven' : 'single');
+    expect(response.status).toBe(409);
+    const body = await response.json() as any;
+    expect(body).toMatchObject({ ok: false, error: 'platform_scope_not_enabled', notEnabledScopes: [required] });
+    expect(body.message).toBe(t('auth_link.scope_fallback_personal_boundary', { scopes: required }, 'zh'));
+    expect(platformRequest).toHaveBeenCalledTimes(1);
+    expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+    expect(larkCliAuth.beginLarkCliLogin).not.toHaveBeenCalled();
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(activePlatformScopeFallback({
+      platformUrl: PLATFORM_BINDING.platformUrl, appId: 'cli_test', openId: 'ou_sender',
+    })).toBeUndefined();
   });
 
-  const setupReuseReady = (required: string) => {
-    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
-      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
-      triggerUserAuth: { enabled: true, tools: ['lark-cli'], credentialSource: 'auto' },
-    } } as any);
-    __setPlatformCredentialDepsForTest({
-      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
-      resolveUnionId: async () => 'on_sender',
-    });
-    vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization')
-      .mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] });
-    vi.spyOn(tokens, 'checkUserTokenScopes').mockReturnValue({
-      state: 'ready', grantedScopes: [required], missingScopes: [],
-    });
-  };
+  it('reports ready from auth-status only after proving the stored grant covers the request scopes', async () => {
+    const { snapshot } = installBoundLocalOAuth();
+    const issued = await post('auth-request', { scopes: [required] });
+    expect(issued.status).toBe(200);
+    const { requestId } = await issued.json() as any;
+    expect(snapshot).toHaveBeenCalledTimes(1);
 
-  it('does not adopt a second snapshot whose scopes no longer cover the request', async () => {
-    const required = 'im:message.group_msg:get_as_user';
-    setupReuseReady(required);
-    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
-      accessToken: 'narrower-replacement-token', scopes: ['im:chat:read'],
-    });
-    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
-    refresh.mockClear();
+    snapshot.mockReset();
+    snapshot.mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ accessToken: 'narrower-token', scopes: ['im:chat:read'] })
+      .mockResolvedValueOnce({ accessToken: 'covering-token', scopes: [required] });
+    poll.mockResolvedValue({ status: 'ready', token: 'bound-user-token' });
 
-    const response = await post('auth-request', { scopes: [required] });
-    expect(response.status).toBe(200);
-    expect(refresh).not.toHaveBeenCalled();
+    const missing = await post('auth-status', { requestId });
+    expect(missing.status).toBe(409);
+    expect(await missing.json()).toEqual({ ok: false, error: 'auth_scope_not_covered' });
+
+    const narrower = await post('auth-status', { requestId });
+    expect(narrower.status).toBe(409);
+    expect(await narrower.json()).toEqual({ ok: false, error: 'auth_scope_not_covered' });
+
+    const covered = await post('auth-status', { requestId });
+    expect(covered.status).toBe(200);
+    expect(await covered.json()).toEqual({ ok: true, status: 'ready' });
+    expect(snapshot).toHaveBeenCalledTimes(3);
+    expect(cliIdentity.refreshSessionIdentity).not.toHaveBeenCalled();
   });
 
-  it('aborts the adoption write when the principal auth epoch advances during token resolution', async () => {
-    const required = 'im:chat:read';
-    setupReuseReady(required);
-    let revoked = false;
-    const epochSpy = vi.spyOn(cliAuthEpoch, 'readCliAuthEpoch')
-      .mockImplementation((openId: string) => (openId === 'ou_sender' && revoked ? 1 : 0));
-    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockImplementation(async () => {
-      revoked = true; // epoch advances while the async token read is in flight
-      return { accessToken: 'revoked-token', scopes: [required] };
-    });
-    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
-    refresh.mockClear();
+  it('fails closed when the bound grant snapshot cannot be read', async () => {
+    const { snapshot } = installBoundLocalOAuth();
+    const issued = await post('auth-request', { scopes: [required] });
+    expect(issued.status).toBe(200);
+    const { requestId } = await issued.json() as any;
+    snapshot.mockRejectedValue(new Error('token store unavailable'));
+    poll.mockResolvedValue({ status: 'ready', token: 'bound-user-token' });
 
-    try {
-      const response = await post('auth-request', { scopes: [required] });
-      expect(response.status).toBe(200);
-      expect(refresh).not.toHaveBeenCalled();
-    } finally {
-      epochSpy.mockRestore();
-    }
+    const response = await post('auth-status', { requestId });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ ok: false, error: 'auth_scope_not_covered' });
   });
 
-  it('passes a current-turn fence to the fallback republish and honors rotation', async () => {
-    const required = 'im:chat:read';
-    setupReuseReady(required);
-    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
-      accessToken: 'local-covering-token', scopes: [required],
-    });
-    vi.mocked(cliIdentity.refreshSessionIdentity).mockReturnValue(false);
-    const publish = vi.spyOn(turnCliIdentity, 'publishTurnCliIdentity').mockResolvedValue([] as any);
-
-    const response = await post('auth-request', { scopes: [required] });
-    expect(response.status).toBe(200);
-    expect(publish).toHaveBeenCalledTimes(1);
-    const args = publish.mock.calls[0]?.[0] as any;
-    expect(args?.turnId).toBe('om_turn');
-    expect(typeof args?.validateBeforeWrite).toBe('function');
-    expect(args.validateBeforeWrite()).toBe(true);
-    // A worker generation rotation moves the live turn away from this request.
-    session.workerGeneration = 99;
-    expect(args.validateBeforeWrite()).toBe(false);
-    session.workerGeneration = 4;
-    publish.mockRestore();
-  });
-
-  it('aborts the adoption write when only the union-id epoch advances', async () => {
-    const required = 'im:chat:read';
-    setupReuseReady(required);
-    const personSpy = vi.spyOn(personDirectory, 'personOf')
-      .mockReturnValue({ unionId: 'on_sender', appId: 'cli_test' } as any);
-    let revoked = false;
-    const epochSpy = vi.spyOn(cliAuthEpoch, 'readCliAuthEpoch')
-      .mockImplementation((id: string) => (id === 'on_sender' && revoked ? 1 : 0));
-    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockImplementation(async () => {
-      revoked = true;
-      return { accessToken: 'union-revoked-token', scopes: [required] };
-    });
-    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
-    refresh.mockClear();
-
-    try {
-      const response = await post('auth-request', { scopes: [required] });
-      expect(response.status).toBe(200);
-      expect(refresh).not.toHaveBeenCalled();
-    } finally {
-      epochSpy.mockRestore();
-      personSpy.mockRestore();
-    }
-  });
-
-  it('aborts the adoption write when the platform binding rotates during token resolution', async () => {
-    const required = 'im:chat:read';
+  it('refuses the local fallback when the platform binding rotates before the snapshot returns', async () => {
     let machineId = 'm-1';
-    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
-      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
-      triggerUserAuth: { enabled: true, tools: ['lark-cli'], credentialSource: 'auto' },
-    } } as any);
+    const cfg = boundConfig();
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: cfg } as any);
+    bindLarkToolSession();
     __setPlatformCredentialDepsForTest({
-      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId }),
+      readBinding: () => ({ platformUrl: PLATFORM_BINDING.platformUrl, machineToken: 'mt', machineId }),
       resolveUnionId: async () => 'on_sender',
     });
-    vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization')
+    const platformRequest = vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization')
       .mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] });
-    vi.spyOn(tokens, 'checkUserTokenScopes').mockReturnValue({
-      state: 'ready', grantedScopes: [required], missingScopes: [],
-    });
-    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockImplementation(async () => {
-      machineId = 'm-2'; // binding rotates while the async token read is in flight
+    const snapshot = vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockImplementation(async () => {
+      machineId = 'm-2';
       return { accessToken: 'old-binding-token', scopes: [required] };
     });
-    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
-    refresh.mockClear();
+    vi.spyOn(tokens, 'resolveUserToken').mockResolvedValue(null);
+    mockBoundOAuth();
 
     const response = await post('auth-request', { scopes: [required] });
-    expect(response.status).toBe(200);
-    expect(refresh).not.toHaveBeenCalled();
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ ok: false, error: 'auth_request_expired' });
+    expect(platformRequest).toHaveBeenCalledTimes(1);
+    expect(snapshot).toHaveBeenCalledTimes(1);
+    expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
   });
 
-  it('fences binding rotation inside the direct mixed-tool delivery before local fallback', async () => {
-    const required = 'im:chat:read';
-    let machineId = 'm-1';
-    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
-      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
-      triggerUserAuth: parseTriggerUserAuthConfig({
-        enabled: true, capabilities: ['lark-user', 'bytecloud'], credentialSource: 'auto',
-      }),
-    } } as any);
-    __setPlatformCredentialDepsForTest({
-      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId }),
-      resolveUnionId: async () => 'on_sender',
-    });
-    const requestSpy = vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization');
-    requestSpy
-      .mockResolvedValueOnce({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] } as any)
-      .mockResolvedValueOnce({ ok: true, status: 'sent', requestId: 'cr_byted', deduped: false } as any);
-    vi.spyOn(tokens, 'checkUserTokenScopes').mockReturnValue({
-      state: 'ready', grantedScopes: [required], missingScopes: [],
-    });
-    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
-      accessToken: 'local-covering-token', scopes: [required],
-    });
-    // The direct in-place bytedcli receipt is delivered as a private interactive
-    // card; rotate the binding inside that same awaited mixed-tool window.
-    const receiptSpy = vi.spyOn(larkClient, 'sendUserMessage').mockImplementation(async () => {
-      machineId = 'm-2';
-      return 'om_reply';
-    });
-    const rootBefore = session.session.rootMessageId;
-    session.session.rootMessageId = 'om_root';
-    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
-    refresh.mockClear();
-
-    try {
-      const response = await post('auth-request', { scopes: [required] });
-      // The direct mixed-tool delivery is where the rotation occurs; the combined
-      // request is refused before any local adoption can run.
-      expect(response.status).toBe(409);
-      expect(await response.clone().json()).toMatchObject({ ok: false, error: 'platform_authorization_required' });
-      expect(receiptSpy).toHaveBeenCalled();
-      // The platform request layer observes the m-2 rotation immediately after
-      // its direct delivery and never enters the local adoption fallback.
-      expect(refresh).not.toHaveBeenCalled();
-    } finally {
-      receiptSpy.mockRestore();
-      if (rootBefore === undefined) delete session.session.rootMessageId;
-      else session.session.rootMessageId = rootBefore;
-    }
-  });
-  it.each(['open', 'union', 'binding'] as const)('does not mint a new fallback card when %s authority changes during the mixed receipt', async kind => {
-    const required = 'im:chat:read';
-    setupReuseReady(required);
-    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
-      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
-      triggerUserAuth: parseTriggerUserAuthConfig({
-        enabled: true, capabilities: ['lark-user', 'bytecloud'], credentialSource: 'auto',
-      }),
-    } } as any);
-    let machineId = 'm-1';
-    __setPlatformCredentialDepsForTest({
-      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId }),
-      resolveUnionId: async () => 'on_sender',
-    });
-    vi.mocked(credentialRequestClient.requestCredentialAuthorization)
-      .mockResolvedValueOnce({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] })
-      .mockResolvedValueOnce({ ok: true, status: 'sent', requestId: 'cr_byted', deduped: false });
-    vi.mocked(tokens.checkUserTokenScopes).mockReturnValue({
-      state: 'needs_login', grantedScopes: [], missingScopes: [required],
-    });
+  it('refuses the local fallback when the person’s auth epoch advances before the snapshot returns', async () => {
     let revoked = false;
-    // Simulated revocation must not write a real epoch floor that leaks into
-    // unrelated CLI login tests which run later in this file.
-    const epochSpy = vi.spyOn(cliAuthEpoch, 'readCliAuthEpoch').mockImplementation((id: string) =>
-      revoked && ((kind === 'open' && id === 'ou_sender') || (kind === 'union' && id === 'on_sender')) ? 1 : 0);
-    vi.spyOn(larkClient, 'sendUserMessage').mockImplementation(async () => {
-      if (kind === 'open' || kind === 'union') revoked = true;
-      else machineId = 'm-2';
-      return 'om_reply';
-    });
-    vi.mocked(tokens.requestUserAuthorization).mockClear();
-
+    const epochSpy = vi.spyOn(cliAuthEpoch, 'readCliAuthEpoch')
+      .mockImplementation((key: string) => (key === 'ou_sender' && revoked ? 1 : 0));
     try {
+      const { platformRequest, snapshot } = installBoundScopeFallback();
+      snapshot.mockImplementation(async () => {
+        revoked = true;
+        return { accessToken: 'revoked-token', scopes: [required] };
+      });
       const response = await post('auth-request', { scopes: [required] });
       expect(response.status).toBe(409);
-      // Direct delivery moves the revocation observation into the platform
-      // request layer, which refuses before this route can mint a local fallback.
-      expect(await response.json()).toMatchObject({ ok: false, error: 'platform_authorization_required' });
+      expect(await response.json()).toEqual({ ok: false, error: 'auth_request_expired' });
+      expect(platformRequest).toHaveBeenCalledTimes(1);
+      expect(snapshot).toHaveBeenCalledTimes(1);
       expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
     } finally {
       epochSpy.mockRestore();
     }
   });
 
-  it('does not publish a completed fallback grant when binding rotates during the poll', async () => {
-    const required = 'im:chat:read';
-    setupReuseReady(required);
-    let machineId = 'm-1';
-    __setPlatformCredentialDepsForTest({
-      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId }),
-      resolveUnionId: async () => 'on_sender',
-    });
-    vi.mocked(tokens.checkUserTokenScopes).mockReturnValue({
-      state: 'needs_login', grantedScopes: [], missingScopes: [required],
-    });
-    const issued = await (await post('auth-request', { scopes: [required] })).json() as any;
-    expect(issued).toMatchObject({ ok: true, delivery: 'inline' });
-    poll.mockImplementation(async () => {
-      machineId = 'm-2';
-      return { status: 'ready', token: 'stale-binding-token' };
-    });
-    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
-    refresh.mockClear();
+  it('reports local_oauth_unavailable with the rejected scopes when local OAuth fails', async () => {
+    const { platformRequest, snapshot } = installBoundScopeFallback();
+    vi.mocked(tokens.requestUserAuthorization).mockRejectedValue(new Error('oauth endpoint down'));
+    const response = await post('auth-request', { scopes: [required] });
+    expect(response.status).toBe(502);
+    const body = await response.json() as any;
+    expect(body).toMatchObject({ ok: false, error: 'local_oauth_unavailable', notEnabledScopes: [required] });
+    expect(body.message).toBe(t('auth_link.scope_fallback_unavailable', {
+      scopes: required, detail: 'local authorization request failed',
+    }, 'zh'));
+    expect(platformRequest).toHaveBeenCalledTimes(1);
+    expect(snapshot).toHaveBeenCalledTimes(1);
+    expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(1);
+  });
 
-    const response = await post('auth-status', { requestId: issued.requestId });
-    expect(response.status).toBe(409);
-    expect(await response.json()).toMatchObject({ ok: false, error: 'auth_request_expired' });
-    expect(refresh).not.toHaveBeenCalled();
+  it('refuses auth-status from another caller or application while a bound request is pending', async () => {
+    const { cfg } = installBoundLocalOAuth();
+    const issued = await post('auth-request', { scopes: [required] });
+    expect(issued.status).toBe(200);
+    const { requestId } = await issued.json() as any;
+
+    session.managedTurnOrigin.callerOpenId = 'ou_other';
+    vi.mocked(identities.getIdentity).mockImplementation((_appId: string, openId: string) => ({
+      openId, type: 'user', source: 'sender', updatedAt: 0,
+    }) as any);
+    const otherCaller = await post('auth-status', { requestId });
+    expect(otherCaller.status).toBe(409);
+    expect(await otherCaller.json()).toEqual({ ok: false, error: 'auth_turn_changed' });
+
+    session.managedTurnOrigin.callerOpenId = 'ou_sender';
+    const otherConfig = {
+      larkAppId: 'cli_other', larkAppSecret: 'other-secret', larkToolBinding: true,
+      triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' }),
+    };
+    vi.mocked(botRegistry.getBot).mockImplementation((appId: string) =>
+      appId === 'cli_other' ? { config: otherConfig } as any : { config: cfg } as any);
+    session.larkAppId = 'cli_other';
+    bindLarkToolSession('auth-session', 'cli_other');
+    const otherApp = await post('auth-status', { requestId });
+    expect(otherApp.status).toBe(409);
+    expect(await otherApp.json()).toEqual({ ok: false, error: 'auth_request_expired' });
   });
 });
 
@@ -1306,6 +1402,9 @@ describe('agent authorization', () => {
       expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(2);
       session.managedTurnOrigin.callerOpenId = 'ou_sender';
 
+      vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
+        accessToken: 'next-state-token', scopes: ['im:chat:read'],
+      });
       nextPoll.mockResolvedValue({ status: 'ready', token: 'next-state-token' });
       expect(await (await post('auth-status', { requestId: restarted?.[0] })).json()).toEqual({ ok: true, status: 'ready' });
 

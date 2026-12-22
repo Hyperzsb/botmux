@@ -13,6 +13,13 @@ import {
   resolveBoundLarkUserCredential,
 } from '../src/core/lark-tool-platform-credential.js';
 import { __setPlatformCredentialDepsForTest, resolvePlatformIdentity } from '../src/core/platform-credential-source.js';
+import {
+  PLATFORM_SCOPE_FALLBACK_TTL_MS,
+  activePlatformScopeFallback,
+  rememberPlatformScopeFallback,
+  __resetPlatformScopeFallbackForTest,
+} from '../src/core/lark-scope-fallback.js';
+import * as cliAuthEpoch from '../src/services/cli-auth-epoch.js';
 import { parseTriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
 
 const BINDING = { platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' };
@@ -25,6 +32,7 @@ beforeEach(() => {
   bound = true;
   grantCalls = [];
   grantResponse = { ok: false, reason: 'not_authorized', error: 'credential_not_found', authorizeUrl: PAGE };
+  __resetPlatformScopeFallbackForTest();
   __setPlatformCredentialDepsForTest({
     readBinding: () => (bound ? BINDING : null),
     resolveUnionId: async () => 'on_person',
@@ -44,11 +52,19 @@ const granted = {
     variables: { LARKSUITE_CLI_APP_ID: 'cli_platform', LARKSUITE_CLI_USER_ACCESS_TOKEN: 'platform-user-token' },
   },
 };
-const resolve = (config: any, botAppToken: string | null, delegated = false) => {
+const resolve = (
+  config: any, botAppToken: string | null, delegated = false,
+  botAppSnapshot?: (openId: string) => Promise<{ accessToken: string; scopes?: string[] } | null>,
+) => {
   const tokenFn = vi.fn(async (_openId: string) => botAppToken);
+  const snapshotFn = botAppSnapshot ? vi.fn(botAppSnapshot) : undefined;
   return {
     tokenFn,
-    result: resolveBoundLarkUserCredential({ bot: config, openId: 'ou_person', sessionId: 's-1', turnId: 'om_t', delegated, botAppToken: tokenFn }),
+    snapshotFn,
+    result: resolveBoundLarkUserCredential({
+      bot: config, openId: 'ou_person', sessionId: 's-1', turnId: 'om_t', delegated, botAppToken: tokenFn,
+      ...(snapshotFn ? { botAppSnapshot: snapshotFn } : {}),
+    }),
   };
 };
 
@@ -216,6 +232,182 @@ describe('resolveBoundLarkUserCredential', () => {
     grantResponse = { ...granted, value: { ...granted.value, variables: { LARKSUITE_CLI_APP_ID: 'cli_platform' } } };
     const { result } = resolve(bot({ enabled: true, tools: ['lark-cli'] }), null);
     expect((await result).ok).toBe(false);
+  });
+});
+
+describe('scope fallback revalidation', () => {
+  const REQUIRED = 'docx:document:readonly';
+  const selector = { platformUrl: BINDING.platformUrl, appId: 'cli_bot', openId: 'ou_person' };
+  const remember = () => rememberPlatformScopeFallback(selector, [REQUIRED], [REQUIRED], Date.now());
+
+  it('auto reuses a covering bot-app snapshot while the exact scope refusal is active', async () => {
+    remember();
+    const { result, tokenFn, snapshotFn } = resolve(
+      bot({ enabled: true, tools: ['lark-cli'] }), null, false,
+      async () => ({ accessToken: 'local-covering', scopes: [REQUIRED] }),
+    );
+    expect(await result).toEqual({
+      ok: true, appId: 'cli_bot', credential: 'local-covering', grantedScopes: [REQUIRED],
+    });
+    expect(snapshotFn).toHaveBeenCalledExactlyOnceWith('ou_person');
+    expect(tokenFn).not.toHaveBeenCalled();
+    expect(grantCalls).toHaveLength(0);
+  });
+
+  it.each([
+    ['narrow', { accessToken: 'narrow', scopes: ['im:chat:read'] }],
+    ['metadata-less', { accessToken: 'no-scope-metadata' }],
+    ['missing', null],
+  ])('auto falls through to the platform when the snapshot is %s', async (_label, snapshot) => {
+    remember();
+    grantResponse = granted;
+    const { result, tokenFn, snapshotFn } = resolve(
+      bot({ enabled: true, tools: ['lark-cli'] }), null, false, async () => snapshot,
+    );
+    expect(await result).toMatchObject({
+      ok: true, appId: 'cli_platform', credential: 'platform-user-token', issuer: 'platform',
+    });
+    expect(snapshotFn).toHaveBeenCalledTimes(1);
+    expect(tokenFn).not.toHaveBeenCalled();
+    expect(grantCalls).toHaveLength(1);
+  });
+
+  it('platform-only never consults fallback memory or the local snapshot', async () => {
+    remember();
+    grantResponse = granted;
+    const { result, tokenFn, snapshotFn } = resolve(
+      bot({ enabled: true, tools: ['lark-cli'], credentialSource: 'platform' }), 'bot-app-token', false,
+      async () => ({ accessToken: 'local-covering', scopes: [REQUIRED] }),
+    );
+    expect(await result).toMatchObject({ ok: true, appId: 'cli_platform', issuer: 'platform' });
+    expect(snapshotFn).not.toHaveBeenCalled();
+    expect(tokenFn).not.toHaveBeenCalled();
+    expect(grantCalls).toHaveLength(1);
+  });
+
+  it('a platform failure without an active refusal never turns a covering snapshot into ready', async () => {
+    grantResponse = { ok: false, reason: 'unavailable', error: 'network' };
+    const { result, snapshotFn } = resolve(
+      bot({ enabled: true, tools: ['lark-cli'] }), null, false,
+      async () => ({ accessToken: 'local-covering', scopes: [REQUIRED] }),
+    );
+    const out = await result;
+    expect(out).toMatchObject({ ok: false, reason: 'platform' });
+    expect(out.ok === false && out.reason === 'platform' && out.error).toContain('temporarily unavailable');
+    expect(snapshotFn).not.toHaveBeenCalled();
+    expect(grantCalls).toHaveLength(1);
+  });
+
+  it('a platform failure with an active refusal and narrow snapshot stays a final refusal', async () => {
+    remember();
+    grantResponse = { ok: false, reason: 'unavailable', error: 'network' };
+    const { result, snapshotFn } = resolve(
+      bot({ enabled: true, tools: ['lark-cli'] }), null, false,
+      async () => ({ accessToken: 'narrow', scopes: ['im:chat:read'] }),
+    );
+    const out = await result;
+    expect(out).toMatchObject({ ok: false, reason: 'platform' });
+    expect(snapshotFn).toHaveBeenCalledTimes(1);
+    expect(grantCalls).toHaveLength(1);
+  });
+
+  it('a granted platform response that covers the refused scopes clears the memory', async () => {
+    remember();
+    grantResponse = { ...granted, value: { ...granted.value, grantedScopes: [REQUIRED] } };
+    const { result } = resolve(
+      bot({ enabled: true, tools: ['lark-cli'] }), null, false,
+      async () => ({ accessToken: 'narrow', scopes: ['im:chat:read'] }),
+    );
+    expect(await result).toMatchObject({ ok: true, issuer: 'platform', grantedScopes: [REQUIRED] });
+    expect(activePlatformScopeFallback(selector)).toBeUndefined();
+  });
+
+  it('after TTL expiry auto returns to its local-first bot-app grant', async () => {
+    const base = Date.now();
+    rememberPlatformScopeFallback(selector, [REQUIRED], [REQUIRED], base);
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(base + PLATFORM_SCOPE_FALLBACK_TTL_MS);
+    try {
+      const { result, snapshotFn } = resolve(
+        bot({ enabled: true, tools: ['lark-cli'] }), 'bot-app-token', false,
+        async () => ({ accessToken: 'local-covering', scopes: [REQUIRED] }),
+      );
+      expect(await result).toEqual({ ok: true, appId: 'cli_bot', credential: 'bot-app-token' });
+      expect(snapshotFn).not.toHaveBeenCalled();
+      expect(grantCalls).toHaveLength(0);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('after TTL expiry auto probes the platform again instead of trusting an old refusal', async () => {
+    const base = Date.now();
+    rememberPlatformScopeFallback(selector, [REQUIRED], [REQUIRED], base);
+    grantResponse = granted;
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(base + PLATFORM_SCOPE_FALLBACK_TTL_MS);
+    try {
+      const { result, snapshotFn } = resolve(
+        bot({ enabled: true, tools: ['lark-cli'] }), null, false,
+        async () => ({ accessToken: 'local-covering', scopes: [REQUIRED] }),
+      );
+      expect(await result).toMatchObject({ ok: true, issuer: 'platform' });
+      expect(snapshotFn).not.toHaveBeenCalled();
+      expect(grantCalls).toHaveLength(1);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('a revoked person epoch invalidates the refusal and stops local reuse', async () => {
+    remember();
+    const epochSpy = vi.spyOn(cliAuthEpoch, 'readCliAuthEpoch')
+      .mockImplementation((key: string) => (key === 'ou_person' ? 1 : 0));
+    grantResponse = granted;
+    try {
+      const { result, snapshotFn } = resolve(
+        bot({ enabled: true, tools: ['lark-cli'] }), null, false,
+        async () => ({ accessToken: 'local-covering', scopes: [REQUIRED] }),
+      );
+      expect(await result).toMatchObject({ ok: true, issuer: 'platform' });
+      expect(snapshotFn).not.toHaveBeenCalled();
+      expect(grantCalls).toHaveLength(1);
+    } finally {
+      epochSpy.mockRestore();
+    }
+  });
+
+  it('a machine binding rotation invalidates the refusal and stops local reuse', async () => {
+    let machineId = 'm-1';
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => ({ ...BINDING, machineId }),
+      resolveUnionId: async () => 'on_person',
+      requestGrant: async (req) => { grantCalls.push(req); return grantResponse; },
+    });
+    remember();
+    machineId = 'm-2';
+    grantResponse = granted;
+    const { result, snapshotFn } = resolve(
+      bot({ enabled: true, tools: ['lark-cli'] }), null, false,
+      async () => ({ accessToken: 'local-covering', scopes: [REQUIRED] }),
+    );
+    expect(await result).toMatchObject({ ok: true, issuer: 'platform' });
+    expect(snapshotFn).not.toHaveBeenCalled();
+    expect(grantCalls).toHaveLength(1);
+  });
+
+  it.each([
+    ['another person', { platformUrl: BINDING.platformUrl, appId: 'cli_bot', openId: 'ou_other' }],
+    ['another bot application', { platformUrl: BINDING.platformUrl, appId: 'cli_other', openId: 'ou_person' }],
+    ['another platform', { platformUrl: 'https://other.example.test', appId: 'cli_bot', openId: 'ou_person' }],
+  ])('a refusal remembered for %s does not authorize local reuse', async (_label, otherSelector) => {
+    rememberPlatformScopeFallback(otherSelector, [REQUIRED], [REQUIRED], Date.now());
+    grantResponse = granted;
+    const { result, snapshotFn } = resolve(
+      bot({ enabled: true, tools: ['lark-cli'] }), null, false,
+      async () => ({ accessToken: 'local-covering', scopes: [REQUIRED] }),
+    );
+    expect(await result).toMatchObject({ ok: true, issuer: 'platform' });
+    expect(snapshotFn).not.toHaveBeenCalled();
+    expect(grantCalls).toHaveLength(1);
   });
 });
 

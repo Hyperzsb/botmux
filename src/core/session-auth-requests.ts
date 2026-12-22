@@ -28,6 +28,9 @@ export interface SessionAuthRequest {
    *  even when the live turn rotates while the human is authorizing, the
    *  original turn's material must survive terminal GC until this settles. */
   identityTurnId: string;
+  /** Exact scopes this request was created for. A bound session proves the
+   *  persisted bot-app grant still covers them before reporting ready. */
+  scopes: string[];
   authorization: SessionAuthorization;
   /** Creating-turn closure: true only while the exact originating turn is live. */
   isCurrent: () => boolean;

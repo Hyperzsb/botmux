@@ -26,12 +26,20 @@ import type { BotConfig } from '../bot-registry.js';
 import { credentialSourceOf, triggerUserAuthApplies } from '../services/trigger-user-auth.js';
 import { isInvalidToolIdentity } from '../services/tool-identity-config.js';
 import {
+  activePlatformCredentialUrl,
   platformAuthorizeUrl,
+  platformBindingUrlForTransport,
   platformRefusalReason,
   reasonTag,
   resolvePlatformIdentity,
   type PlatformIdentityResolution,
 } from './platform-credential-source.js';
+import {
+  activePlatformScopeFallbacks,
+  forgetPlatformScopeFallback,
+  scopesCover,
+  type PlatformScopeFallbackSelector,
+} from './lark-scope-fallback.js';
 
 export type BoundLarkPlatformPolicy = 'off' | 'prefer-bot-app' | 'platform-only';
 
@@ -86,16 +94,50 @@ export interface ResolveBoundLarkUserCredentialInput {
    *  Called with {@link openId} so the check and the credential cannot drift
    *  to different people. */
   botAppToken: (openId: string) => Promise<string | null>;
+  /** Token + scope snapshot of that same bot-app grant. When the platform
+   *  recently refused scopes, only a snapshot proven to cover that exact
+   *  request may be served locally; a bare token cannot prove coverage. */
+  botAppSnapshot?: (openId: string) => Promise<{ accessToken: string; scopes?: string[] } | null>;
+}
+
+function scopeFallbackSelector(input: ResolveBoundLarkUserCredentialInput): PlatformScopeFallbackSelector {
+  return {
+    platformUrl: activePlatformCredentialUrl(platformBindingUrlForTransport(input.bot.larkTransport)),
+    appId: input.bot.larkAppId,
+    openId: input.openId,
+    ...(input.unionId !== undefined ? { unionId: input.unionId } : {}),
+  };
 }
 
 export async function resolveBoundLarkUserCredential(
   input: ResolveBoundLarkUserCredentialInput,
 ): Promise<BoundLarkUserCredential> {
   const policy = boundLarkPlatformPolicy(input.bot);
+  const selector = scopeFallbackSelector(input);
   if (policy !== 'platform-only') {
-    const token = await input.botAppToken(input.openId);
-    if (token) return { ok: true, appId: input.bot.larkAppId, credential: token };
-    if (policy === 'off') return { ok: false, reason: 'bot_app_missing' };
+    const fallbacks = policy === 'prefer-bot-app' ? activePlatformScopeFallbacks(selector) : [];
+    if (fallbacks.length > 0) {
+      // The platform just refused these exact scopes for this person: only a
+      // bot-app snapshot proven to cover one of those requests may answer
+      // locally. A missing or narrower grant falls through to the platform so
+      // the refusal (or a fresh grant) is not masked by an unusable token.
+      const snapshot = await input.botAppSnapshot?.(input.openId) ?? null;
+      if (snapshot?.accessToken) {
+        const stillActive = activePlatformScopeFallbacks(selector);
+        if (stillActive.some(fallback => scopesCover(fallback.requestedScopes, snapshot.scopes))) {
+          return {
+            ok: true,
+            appId: input.bot.larkAppId,
+            credential: snapshot.accessToken,
+            ...(snapshot.scopes !== undefined ? { grantedScopes: snapshot.scopes } : {}),
+          };
+        }
+      }
+    } else {
+      const token = await input.botAppToken(input.openId);
+      if (token) return { ok: true, appId: input.bot.larkAppId, credential: token };
+      if (policy === 'off') return { ok: false, reason: 'bot_app_missing' };
+    }
   }
   const platform = await resolvePlatformIdentity({
     botConfig: input.bot,
@@ -106,6 +148,13 @@ export async function resolveBoundLarkUserCredential(
   });
   if (platform.state === 'granted') {
     if (platform.identity.tool === 'lark-cli' && 'userAccessToken' in platform.identity && platform.identity.userAccessToken) {
+      if (policy === 'prefer-bot-app' && platform.grantedScopes !== undefined) {
+        for (const fallback of activePlatformScopeFallbacks(selector)) {
+          if (scopesCover(fallback.requestedScopes, platform.grantedScopes)) {
+            forgetPlatformScopeFallback(selector, fallback);
+          }
+        }
+      }
       return { ok: true, appId: platform.identity.appId, credential: platform.identity.userAccessToken, issuer: 'platform', ...(platform.grantedScopes!==undefined?{grantedScopes:platform.grantedScopes}:{}) };
     }
     // Not transient: retrying returns the same unusable shape.

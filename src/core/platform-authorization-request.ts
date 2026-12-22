@@ -16,7 +16,7 @@ import {
   type CredentialRequestReplyAnchor,
   type CredentialRequestResult,
 } from '../platform/credential-request-client.js';
-import { withHardTimeout, type HostedTurnGrantSource } from '../platform/credential-grant-client.js';
+import { withHardTimeout } from '../platform/credential-grant-client.js';
 import { TRIGGER_USER_AUTH_TOOLS, toolsForCapabilities, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { isInvalidToolIdentity } from '../services/tool-identity-config.js';
 import { logger } from '../utils/logger.js';

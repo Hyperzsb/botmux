@@ -476,6 +476,9 @@ describe('session application identity route', () => {
       'cli_bound', 'bound-secret', 'feishu', ['im:chat:read'], 'ou_target_human', expect.any(Function), undefined,
     );
     expect(vi.mocked(tokens.requestUserAuthorization).mock.calls[0][5]()).toBe(true);
+    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
+      accessToken: 'target-app-grant', scopes: ['im:chat:read'],
+    });
     expect(await (await auth('auth-status', { requestId: grant.requestId })).json()).toEqual({ ok: true, status: 'ready' });
     expect(await (await request('user')).json()).toMatchObject({ appId: 'cli_bound', mode: 'user', credential: 'target-app-grant' });
     expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human', undefined, undefined);
@@ -635,6 +638,7 @@ describe('session application identity route', () => {
       vi.mocked(bots.getBot).mockReturnValue({
         config: {
           larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', larkToolBinding: true,
+          allowedUsers,
           triggerUserAuth: bytecloudOnly(),
           toolIdentity: { user: fixedUser, tools: ['lark-cli'], credentialSource: 'local' },
           ...extra,
@@ -897,6 +901,9 @@ describe('session application identity route', () => {
     const request = await response.json() as { requestId: string };
     expect(tokens.requestUserAuthorization).toHaveBeenCalledWith('cli_bound', 'bound-secret', 'feishu',
       ['sheets:spreadsheet:read'], 'ou_sender', expect.any(Function), undefined);
+    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
+      accessToken: 'authorized-token', scopes: ['sheets:spreadsheet:read'],
+    });
     const ready = await post('auth-status', { requestId: request.requestId });
     expect(await ready.json()).toEqual({ ok: true, status: 'ready' });
   });
@@ -1673,6 +1680,9 @@ describe('platform-issued user credentials in a bound session', () => {
     expect(deviceFlow.mock.calls[0]?.slice(0, 5)).toEqual(['cli_bound', 'bound-secret', 'feishu', [required], 'ou_sender']);
     expect(platformRequest).toHaveBeenCalledTimes(1);
 
+    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
+      accessToken: 'local-scoped-token', scopes: [required],
+    });
     poll.mockResolvedValue({ status: 'ready', token: 'local-scoped-token' });
     const completed = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/auth-status`, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
@@ -1833,7 +1843,9 @@ describe('platform-issued user credentials in a bound session', () => {
       triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: ['lark-user', 'bytecloud'], credentialSource: 'auto' }),
     } } as any);
     vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
-    vi.spyOn(tokens, 'checkUserTokenScopes').mockReturnValue({ state: 'ready', grantedScopes: [required], missingScopes: [] });
+    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
+      accessToken: 'bound-user-token', scopes: [required],
+    });
     platformRequest
       .mockResolvedValueOnce({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] })
       .mockResolvedValueOnce({ ok: false, reason: 'failed', detail: 'http 503 store_unavailable', writeOutcomeUnknown: true });
@@ -2389,6 +2401,9 @@ describe('lark-cli --as user in a turn nobody started uses the bot owner (larkUs
     expect(dm).toHaveBeenCalledOnce();
     expect(dm.mock.calls[0].slice(0, 2)).toEqual(['cli_bound', OWNER]);
     expect(dm.mock.calls[0][2]).toContain('https://accounts.example/device?code=OWNER');
+    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
+      accessToken: 'owner-fresh-token', scopes: ['docx:document:readonly'],
+    });
     // botmux auth wait in the same turn completes for the owner.
     const waited = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/auth-status`, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },

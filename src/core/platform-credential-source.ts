@@ -316,9 +316,14 @@ function rememberPersonEmail(unionId: string, email: string): void {
 }
 
 /** The email in the person's own ByteCloud JWT, for a grant whose directory entry the platform could not read. */
-function cloudJwtEmail(identity: LarkCliIdentity | BytedCliIdentity): string | undefined {
-  if (!('cloudJwt' in identity)) return undefined;
-  const email = jwtClaims(identity.cloudJwt)?.email;
+function cloudJwtEmail(identity: LarkCliIdentity | BytedCliIdentity | LarkdevIdentity): string | undefined {
+  const jwt = 'cloudJwt' in identity && typeof identity.cloudJwt === 'string' && identity.cloudJwt
+    ? identity.cloudJwt
+    : 'cloudJwts' in identity
+      ? Object.values(identity.cloudJwts ?? {}).find((value): value is string => typeof value === 'string' && value.length > 0)
+      : undefined;
+  if (!jwt) return undefined;
+  const email = jwtClaims(jwt)?.email;
   if (typeof email !== 'string' || !email || /[\x00-\x1f\x7f]/.test(email)) return undefined;
   try { return normalizeActorEmail(email); } catch { return undefined; }
 }
