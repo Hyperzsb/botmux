@@ -59,6 +59,12 @@ Botmux 提供的短期 bot token。
 
 两个开关相互独立：`larkToolBinding` 不再从 `triggerUserAuth` 反向推导，开启按人授权也不会隐式关闭应用绑定，反之亦然。
 
+### 版本来源与默认行为分界
+
+- **O（旧 V2）**：未配置 `larkToolBinding` 时曾按 `triggerUserAuth` 反向隐式决定应用绑定；该隐式关系不恢复，已有显式配置原样保留。
+- **V（当前 V2 策略）**：`larkToolBinding` 仅显式 `true` 开启；`IdentityPolicy.tools` 与 `governedTriggerUserAuthTools` 继续承担按工具范围判定，显式 `capabilities` 优先于旧 `tools` 推导，ByteCloud 不自动开启 larkdev，包装器安装范围与显式能力分开计算，不互相反推扩权。
+- **T（上游 v3.83.0 机制）**：保留上游的 `sessionKeyProof`、命令注册、审计入口及按工具能力机制；上游默认开启 `larkToolBinding` 的配置习惯不沿用，依赖默认开启的存量 Bot 需显式设置 `larkToolBinding: true`。个人 HOME 不接收共享 Bot 应用凭据。
+
 自动任务（入群自动开工、未单独选择执行用户的定时任务与 Webhook）可以配置 Bot 级 `automationIdentity` 执行身份；该身份不要求 `triggerUserAuth.enabled`，由托管应用绑定执行 `--as user`。任务/连接器自己的 Run as 优先。详见 `docs/automation-execution-identity.md`。
 
 关闭所有个人能力并显式关闭应用绑定时，调度和已授权委派任务可以使用原生 CLI，继续核验控制人、群成员、任务状态及授予范围。`execution current --json --cli` 可核验实际启动模式；原生程序沿用其宿主登录和默认 profile，不代表按提问人隔离，也不改变文件沙箱约束。
