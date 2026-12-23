@@ -711,13 +711,15 @@ describe('transient local bytedcli refusal within a turn', () => {
   } as any;
 
   let mintByteCloudUserJwts: ReturnType<typeof vi.fn>;
+  let mintBytedcliJwts: ReturnType<typeof vi.fn>;
 
   beforeEach(async () => {
     const provider = await import('../src/services/bytedcli-auth.js');
     mintByteCloudUserJwts = vi.mocked(provider.mintByteCloudUserJwts);
     mintByteCloudUserJwts.mockReset();
-    vi.mocked(provider.mintBytedcliJwts).mockReset();
-    vi.mocked(provider.mintBytedcliJwts).mockResolvedValue({ codeJwt: 'local-code-jwt' });
+    mintBytedcliJwts = vi.mocked(provider.mintBytedcliJwts);
+    mintBytedcliJwts.mockReset();
+    mintBytedcliJwts.mockResolvedValue({ codeJwt: 'local-code-jwt' });
     localTrackRenewal.mockClear();
     __setPlatformCredentialDepsForTest({ readBinding: () => null });
   });

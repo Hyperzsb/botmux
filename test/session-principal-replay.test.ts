@@ -75,6 +75,13 @@ beforeEach(async () => {
     larkAppId: APP, larkAppSecret: 'secret', brand: 'feishu', larkToolBinding: true, backendType: 'pty',
     triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, tools: ['bytedcli', 'lark-cli'], credentialSource: 'platform' }),
   };
+  // The live-session fixture models an already-running managed worker: the
+  // daemon's identity admission gate requires its recorded wrapper scope.
+  ds.initConfig = {
+    triggerUserAuth: botConfig.triggerUserAuth,
+    identityTools: ['bytedcli', 'lark-cli'],
+    larkToolBinding: true,
+  };
   vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === SID ? ds : undefined);
   vi.spyOn(workerPool, 'identityModelRefusalReason').mockReturnValue(undefined);
   vi.spyOn(registry, 'getBot').mockImplementation(() => ({
