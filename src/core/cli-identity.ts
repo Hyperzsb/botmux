@@ -2226,6 +2226,28 @@ function bytedcliNativePassthrough(realBinaryPath: string, native: NativeBytedcl
   return [`if ${condition}; then ${refuseBotmuxAs('exit')}; ${native.auditObserved ? '__botmux_audit_mode=machine; __botmux_audit_open=; __botmux_audit_turn=; ' : ''}exec ${shellSingleQuote(realBinaryPath)} "$@"; fi`];
 }
 
+/**
+ * Link the machine HOME's installed bytedcli helper CLIs and their upgrade
+ * records into a persistent per-person HOME, so helper installs and upgrade
+ * schedules stay shared. `$HOME` must still be the machine HOME and
+ * `$__botmux_home` the person HOME.
+ */
+const BYTEDCLI_HELPER_LINK_LINES: readonly string[] = [
+  '  __botmux_bc_src="$HOME/.local/share/bytedcli"',
+  '  __botmux_bc_dst="$__botmux_home/.local/share/bytedcli"',
+  '  if [ -d "$__botmux_bc_src/dependency" ] && [ ! -e "$__botmux_bc_dst/dependency" ]; then',
+  // `-n` is required: two first-use execs can both pass the existence test.
+  // Without it the losing `ln -s` dereferences the winner's symlink-to-dir
+  // and creates a nested `dependency/dependency` INSIDE the shared machine
+  // tree. `-n` makes ln treat that symlink as the link itself, so the loser
+  // fails harmlessly (suppressed) and the winner's link stays correct.
+  '    (umask 077; mkdir -p "$__botmux_bc_dst/data") 2>/dev/null && ln -sn "$__botmux_bc_src/dependency" "$__botmux_bc_dst/dependency" 2>/dev/null',
+  '    for __botmux_bc_f in "$__botmux_bc_src"/data/*_version_check.json; do',
+  '      [ -f "$__botmux_bc_f" ] && ln -s "$__botmux_bc_f" "$__botmux_bc_dst/data/" 2>/dev/null',
+  '    done',
+  '  fi',
+];
+
 export function renderIdentityWrapper(
   tool: IdentityTool,
   realBinaryPath: string,
@@ -2825,6 +2847,12 @@ export function renderIdentityWrapper(
     // Multi-site local grants select the bytedcli-user branch. It must keep
     // the same Meego store/consent/login handling as the ordinary user branch.
     '    __botmux_home="$__botmux_bytedcli_home"',
+    // A persistent per-person HOME shares the machine HOME's installed helper
+    // CLIs and upgrade records, just like the ordinary user branch below. The
+    // disposable (no published HOME) case intentionally stays isolated.
+    '    if [ -z "$__botmux_bytedcli_ephemeral" ]; then',
+    ...BYTEDCLI_HELPER_LINK_LINES.map(line => `  ${line}`),
+    '    fi',
     ...(governsMeego ? bytedcliMeegoBlock(realBinaryPath) : []),
     `    unset ${UNATTENDED_VAR} ${MEEGO_HOME_VAR} ${MEEGO_CONSENT_VAR}`,
     '    exec 9<&0',
@@ -2979,21 +3007,7 @@ export function renderIdentityWrapper(
     // background when `data/*_version_check.json` is stale. Both are about npm
     // packages, not a person's state, so the person HOME links the machine
     // HOME's copies: one install, one upgrade schedule.
-    ...(tool === 'bytedcli' ? [
-      '  __botmux_bc_src="$HOME/.local/share/bytedcli"',
-      '  __botmux_bc_dst="$__botmux_home/.local/share/bytedcli"',
-      '  if [ -d "$__botmux_bc_src/dependency" ] && [ ! -e "$__botmux_bc_dst/dependency" ]; then',
-      // `-n` is required: two first-use execs can both pass the existence test.
-      // Without it the losing `ln -s` dereferences the winner's symlink-to-dir
-      // and creates a nested `dependency/dependency` INSIDE the shared machine
-      // tree. `-n` makes ln treat that symlink as the link itself, so the loser
-      // fails harmlessly (suppressed) and the winner's link stays correct.
-      '    (umask 077; mkdir -p "$__botmux_bc_dst/data") 2>/dev/null && ln -sn "$__botmux_bc_src/dependency" "$__botmux_bc_dst/dependency" 2>/dev/null',
-      '    for __botmux_bc_f in "$__botmux_bc_src"/data/*_version_check.json; do',
-      '      [ -f "$__botmux_bc_f" ] && ln -s "$__botmux_bc_f" "$__botmux_bc_dst/data/" 2>/dev/null',
-      '    done',
-      '  fi',
-    ] : []),
+    ...(tool === 'bytedcli' ? BYTEDCLI_HELPER_LINK_LINES : []),
     ...(governsMeego ? bytedcliMeegoBlock(realBinaryPath) : []),
     ...(tool === 'bytedcli' || tool === CODEBASE_COMPANION_TOOL ? [
       `  case "$${TURN_VAR}" in ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*)`,

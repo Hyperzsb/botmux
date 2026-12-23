@@ -141,7 +141,7 @@ describe('bytedcli per-person HOME', () => {
     expect(existsSync(join(bobHome, '.local/share/bytedcli/data/userinfo.json'))).toBe(true);
   });
 
-  it('the person HOME uses the machine HOME\'s installed bytedcli helper CLIs and their upgrade record', () => {
+  function expectMachineHelperLinkShared(identity: Parameters<typeof writeSessionIdentity>[2]): void {
     ensureSessionTempDir(dataDir(), SESSION);
     const machineShare = join(process.env.HOME!, '.local/share/bytedcli');
     mkdirSync(join(machineShare, 'dependency/slardar-app-cli'), { recursive: true });
@@ -158,11 +158,20 @@ describe('bytedcli per-person HOME', () => {
     chmodSync(stub, 0o755);
     const wrapperPath = join(dir, 'bytedcli-dep');
     writeFileSync(wrapperPath, renderIdentityWrapper('bytedcli', stub, 'single'));
-    writeSessionIdentity(dataDir(), SESSION, { tool: 'bytedcli', cloudJwt: 'jwt-a', openId: 'ou_alice' }, 'single');
+    writeSessionIdentity(dataDir(), SESSION, identity, 'single');
+    publishSingleTurn('turn-dep', 'ou_alice');
 
     expect(runWrapper(wrapperPath, ['slardar', 'app-cli'])).toBe('machine');
     expect(runWrapper(wrapperPath, ['slardar', 'app-cli'])).toBe('machine');
     expect(readFileSync(join(machineShare, 'data/slardar_app_cli_version_check.json'), 'utf8')).toBe('checked\n');
+  }
+
+  it('the person HOME uses the machine HOME\'s installed bytedcli helper CLIs and their upgrade record (platform grant)', () => {
+    expectMachineHelperLinkShared({ tool: 'bytedcli', cloudJwt: 'jwt-a', openId: 'ou_alice', turnId: 'turn-dep' });
+  });
+
+  it('the person HOME uses the machine HOME\'s installed bytedcli helper CLIs and their upgrade record (site-labelled grant)', () => {
+    expectMachineHelperLinkShared({ tool: 'bytedcli', cloudJwts: { cn: 'jwt-a' }, openId: 'ou_alice', turnId: 'turn-dep' });
   });
 
   it('two first-use linkers interleaved never nest a link inside the shared machine dependency tree', () => {

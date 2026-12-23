@@ -620,7 +620,7 @@ describe('real wrapper installation for partial capabilities and fixed-user extr
         if (askpass.status !== 77 || askpass.stdout !== '' || !askpass.stderr.includes('git_remote_unavailable_in_mixed_mode')) {
           throw new Error('askpass=' + askpass.status + ':' + askpass.stderr);
         }
-        if (bytecloudExportBlocked(root, 'sess-strict')) throw new Error('strict fence not persisted');
+        if (!bytecloudExportBlocked(root, 'sess-strict')) throw new Error('strict fence not persisted');
         process.stdout.write('strict-ok');
       } finally { rmSync(root, { recursive: true, force: true }); }
     `, { cwd: process.cwd(), encoding: 'utf8', timeout: 15_000 });

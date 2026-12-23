@@ -3,6 +3,13 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+
+const spawnState = vi.hoisted(() => ({ worker: undefined as any }));
+vi.mock('../src/core/self-spawn.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/core/self-spawn.js')>();
+  return { ...actual, spawnWorker: () => spawnState.worker };
+});
+
 import * as pool from '../src/core/worker-pool.js';
 import * as store from '../src/services/session-store.js';
 import { registerBot, __testOnly_resetBotRegistry } from '../src/bot-registry.js';
@@ -56,7 +63,7 @@ function fixture() {
     initConfig: { backendType: 'tmux', cliId: 'codex', promptInjection: 'default' },
   } as unknown as DaemonSession;
   const worker = fakeWorker();
-  pool.__testOnly_setWorkerSpawner(() => worker);
+  spawnState.worker = worker;
   return { row, ds, worker };
 }
 
@@ -88,14 +95,14 @@ beforeAll(() => {
 });
 
 afterEach(() => {
-  pool.__testOnly_setWorkerSpawner(undefined);
+  spawnState.worker = undefined;
   pool.setActiveSessionsRegistry(undefined);
 });
 
 afterAll(() => {
   config.session.dataDir = originalDir;
   rmSync(dataDir, { recursive: true, force: true });
-  pool.__testOnly_setWorkerSpawner(undefined);
+  spawnState.worker = undefined;
   pool.__testOnly_resetOrdinaryImDeliveries();
   __testOnly_resetBotRegistry();
 });

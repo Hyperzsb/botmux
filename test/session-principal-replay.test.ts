@@ -5,7 +5,7 @@
  * (the latest person a turn of this session ran as, else the bot owner).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startIpcServer, setIpcAuthSecret, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
@@ -45,6 +45,7 @@ const cloudJwt = (who: string, kind = 'cloud', email?: string) =>
   `e30.${Buffer.from(JSON.stringify({ region: 'cn', exp: CLOUD_JWT_EXP, who, kind, ...(email ? { email } : {}) })).toString('base64url')}.fixture`;
 
 let ipc: IpcServerHandle | undefined;
+let dataRoot: string;
 let dataDir: string;
 let previousDataDir: string;
 let ds: any;
@@ -67,7 +68,11 @@ function liveSession(): any {
 }
 
 beforeEach(async () => {
-  dataDir = mkdtempSync(join(tmpdir(), 'session-principal-replay-'));
+  dataRoot = mkdtempSync(join(tmpdir(), 'session-principal-replay-'));
+  // The dispatch-report binding secret enforces a strict 0700 parent; keep the
+  // state dir inside our private root instead of the shared system tmpdir.
+  dataDir = join(dataRoot, 'state');
+  mkdirSync(dataDir, { mode: 0o700 });
   previousDataDir = config.session.dataDir;
   config.session.dataDir = dataDir;
   ds = liveSession();
@@ -116,7 +121,7 @@ afterEach(async () => {
   __resetPlatformAuthorizationRequestForTest();
   config.session.dataDir = previousDataDir;
   vi.restoreAllMocks();
-  rmSync(dataDir, { recursive: true, force: true });
+  rmSync(dataRoot, { recursive: true, force: true });
 });
 
 /** The caller is a process the daemon cannot place inside the live turn. */

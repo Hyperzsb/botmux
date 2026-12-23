@@ -567,7 +567,6 @@ describe('publishTurnCliIdentity routes through the selector (production path)',
       senderOpenId: undefined,
       turnId: 'turn-2',
       storageModel: 'single',
-      tools: ['bytedcli'],
     });
     expect(outcomes.find(o => o.tool === 'bytedcli')?.state).toBe('needs-authorization');
     // lark-cli is out of the frozen scope: no material, native baseline.
