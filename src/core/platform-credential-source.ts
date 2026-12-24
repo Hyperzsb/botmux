@@ -25,6 +25,7 @@ import {
   type CredentialGrantRequest,
   type HostedTurnConsent,
 } from '../platform/credential-grant-client.js';
+import { BYTECLOUD_USER_SITE_JWT_REGION } from '../platform/bytedcli-grant-regions.js';
 import { resolveUnionIdFromOpenId } from '../im/lark/client.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
 import { BYTECLOUD_USER_JWT_ENV_BY_SITE, BYTECLOUD_USER_SITES, type ByteCloudUserSite } from '../utils/bytecloud-sites.js';
@@ -232,13 +233,7 @@ async function lookupUnionId(larkAppId: string, openId: string, key: string, gen
 
 /** The credential partition a site-labelled larkdev JWT must claim, mirroring
  *  the wrapper's site routing in `cli-identity.ts`. */
-const LARKDEV_SITE_JWT_REGION: Record<ByteCloudUserSite, BytedcliRegion> = {
-  cn: 'cn',
-  'i18n-tt': 'i18n',
-  'i18n-bd': 'i18nbd',
-  'eu-ttp': 'i18n',
-  'us-ttp': 'tx',
-};
+const LARKDEV_SITE_JWT_REGION = BYTECLOUD_USER_SITE_JWT_REGION;
 
 /** Expiry (ms) of a well-formed, unexpired site JWT that claims this site's
  *  partition; undefined when malformed, mislabelled, expired or without `exp`. */

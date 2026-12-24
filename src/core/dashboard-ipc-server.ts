@@ -7727,7 +7727,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
         // A request admitted as managed must not finish under a newly native or
         // capability-revoked policy. Re-evaluate both against the LIVE bot too.
         && !larkNativeDecisionFor(liveBot, identityTurn, liveReplySession?.replyTargets, !!liveDelegated)
-        && (!delegated || triggerUserAuthApplies(liveBot.triggerUserAuth, 'lark-cli'))
+        && (!delegated || larkToolBindingEnabled(liveBot) || triggerUserAuthApplies(liveBot.triggerUserAuth, 'lark-cli'))
         && (detachedForUser
           ? !!liveDetached && liveDetached.job.id === detachedForUser.job.id
             && targetMatches(liveDetached) && !liveDetached.session.headless
@@ -8657,7 +8657,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
           ? {openId:chosen,turnId:selected?.turnId??liveIdentityTurnId}:undefined;
       }
       if (grant.denialReason || !grant.targetOpenId || !grant.tools.includes('lark-cli')
-        || !triggerUserAuthApplies(getBot(ds.larkAppId).config.triggerUserAuth, 'lark-cli')) return undefined;
+        || (!boundTool && !triggerUserAuthApplies(getBot(ds.larkAppId).config.triggerUserAuth, 'lark-cli'))) return undefined;
       return {openId:grant.targetOpenId,turnId:liveIdentityTurnId};
     };
     const requestingUser = (): string | undefined => requestingSpeaker()?.openId;

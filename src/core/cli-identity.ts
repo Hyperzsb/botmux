@@ -43,7 +43,7 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
-import type { BytedcliGrantRegion, BytedcliPublishedRegionState, BytedcliPublishedRegionStates } from '../platform/bytedcli-grant-regions.js';
+import { BYTECLOUD_USER_SITE_JWT_REGION, type BytedcliGrantRegion, type BytedcliPublishedRegionState, type BytedcliPublishedRegionStates } from '../platform/bytedcli-grant-regions.js';
 import { clearLarkToolDelegations } from './lark-tool-delegation.js';
 import { GIT_CONFIG_PAIR_ENV_KEY, isCliIdentityPath, ONCALL_BYTEDCLI_TRACE_BIN_ENV } from '../utils/child-env.js';
 import { resolveEntrySpawn, isStandaloneBinary } from './self-spawn.js';
@@ -1296,13 +1296,7 @@ function usableJwt(
 }
 
 /** The credential partition a site-labelled token must claim. */
-const SITE_JWT_REGION: Record<ByteCloudUserSite, BytedcliRegion> = {
-  cn: 'cn',
-  'i18n-tt': 'i18n',
-  'i18n-bd': 'i18nbd',
-  'eu-ttp': 'i18n',
-  'us-ttp': 'tx',
-};
+const SITE_JWT_REGION = BYTECLOUD_USER_SITE_JWT_REGION;
 
 /** A user-home identity is usable when its HOME exists as a directory. */
 function usableLarkCliHome(home: string | undefined): boolean {

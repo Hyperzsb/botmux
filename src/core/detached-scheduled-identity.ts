@@ -140,7 +140,12 @@ export function resolveAuthorizedScheduledSession(
   }
   const rawSnapshot = replyTarget?.automationUser;
   const configuredDefault = botConfig.automationIdentity?.user ?? botConfig.toolIdentity?.user;
-  if ((authority.task.runAsUser || configuredDefault) && rawSnapshot === undefined) return null;
+  // A missing snapshot must stay fail-closed even after the live bot default
+  // is cleared: the frozen decision still records that admission expected one.
+  const frozenDefaultExpectation = frozenDecision?.source === 'bot_default'
+    || frozenDecision?.source === 'automatic_default'
+    || frozenDecision?.baseline?.fixedBotUser != null;
+  if ((authority.task.runAsUser || configuredDefault || frozenDefaultExpectation) && rawSnapshot === undefined) return null;
   const task = rawSnapshot !== undefined
     ? { ...authority.task, runAsUser: rawSnapshot ?? undefined }
     : authority.task;

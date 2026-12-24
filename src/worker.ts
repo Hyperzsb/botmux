@@ -2470,7 +2470,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     const boundLark = !!process.env.SESSION_DATA_DIR && usesLarkToolBinding(cfg, process.env.SESSION_DATA_DIR, workflowLarkBindingMode(cfg));
     if (!boundLark && process.env.SESSION_DATA_DIR) {
       cleanupLarkToolBinding(process.env.SESSION_DATA_DIR, cfg.sessionId, {
-        preserveDelegations: triggerUserAuthApplies(cfg.triggerUserAuth, 'lark-cli'),
+        preserveDelegations: larkToolBindingEnabled(cfg) || triggerUserAuthApplies(cfg.triggerUserAuth, 'lark-cli'),
       });
       delete engineEnv.BOTMUX_LARK_TOOL_BINDING;
     }
@@ -52563,7 +52563,7 @@ async function spawnCliBody(
   const boundLark = !!process.env.SESSION_DATA_DIR && usesLarkToolBinding(cfg, process.env.SESSION_DATA_DIR, workflowLarkBindingMode(cfg));
   if (!boundLark && process.env.SESSION_DATA_DIR) {
     cleanupLarkToolBinding(process.env.SESSION_DATA_DIR, cfg.sessionId, {
-        preserveDelegations: triggerUserAuthApplies(cfg.triggerUserAuth, 'lark-cli'),
+        preserveDelegations: larkToolBindingEnabled(cfg) || triggerUserAuthApplies(cfg.triggerUserAuth, 'lark-cli'),
       });
   }
   const identityPolicy = identityPolicyForSpawn(cfg, boundLark);

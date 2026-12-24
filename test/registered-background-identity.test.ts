@@ -47,7 +47,7 @@ function mockDependencies() {
     if (h.delay) await new Promise(resolve => setTimeout(resolve, h.delay));
     const env = args.decision?.mode === 'managed_user'
       ? `BOTMUX_IDENTITY_MODE='user'\nBOTMUX_IDENTITY_OPEN_ID='${args.senderOpenId}'\nBOTMUX_IDENTITY_TURN='${args.turnId}'\nBYTEDCLI_USER_CLOUD_JWT='${jwt(7200)}'\n`
-      : `BOTMUX_IDENTITY_MODE='local'\nBOTMUX_IDENTITY_OPEN_ID='${args.senderOpenId}'\n`;
+      : `BOTMUX_IDENTITY_MODE='host'\nBOTMUX_IDENTITY_TURN='${args.turnId}'\n`;
     for (const tool of ['bytedcli', 'codebase', 'lark-cli'] as const) {
       rememberProvenIdentityContent(args.sessionDataDir, args.sessionId, args.turnId!, tool, env);
     }
@@ -149,6 +149,20 @@ describe.skipIf(process.platform !== 'linux')('registered scheduled identity', (
     delete h.bot.automationIdentity;
     expect(resolveAuthorizedScheduledSession(h.root, 's-bg', turn)?.runIdentity)
       .toMatchObject({ ok: true, openId: 'ou_bg0001', source: 'creator' });
+  });
+  it('keeps refusing a missing snapshot after the live default is cleared when admission froze a default', () => {
+    h.session.replyTargets = { [turn]: {
+      toolIdentityDecision: { v: 1, authority: 'automatic', mode: 'managed_user', source: 'bot_default',
+        user: { larkAppId: app, openId: 'ou_runner', unionId: 'on_runner' }, tools: ['bytedcli'],
+        frozenAt: new Date(0).toISOString() },
+    } };
+    h.bot.automationIdentity = {
+      user: { larkAppId: app, openId: 'ou_runner', unionId: 'on_runner' },
+      tools: ['bytedcli'], credentialSource: 'local',
+    };
+    expect(resolveAuthorizedScheduledSession(h.root, 's-bg', turn)).toBeNull();
+    delete h.bot.automationIdentity;
+    expect(resolveAuthorizedScheduledSession(h.root, 's-bg', turn)).toBeNull();
   });
   it('refuses an explicit task run-as when the turn has no frozen snapshot', () => {
     h.store.updateTask(app, 'abcd1234', (task: any) => ({
@@ -291,7 +305,8 @@ describe.skipIf(process.platform !== 'linux')('registered scheduled identity', (
     writeFileSync(join(dir, 'identity-layout'), 'proven-v1');
     const result = await resolveDetachedScheduledExecutionIdentity(input());
     expect(result?.identityTurnId).toBe(turn);
-    expect(result?.env).toContain("BOTMUX_IDENTITY_OPEN_ID='ou_bg0001'");
+    expect(result?.env).toContain("BOTMUX_IDENTITY_MODE='host'");
+    expect(result?.env).toContain(`BOTMUX_IDENTITY_TURN='background:${job.id}'`);
     expect(h.publishes).toBe(1);
   });
   it.each(['pause', 'revoke', 'operator', 'claim', 'auth-epoch', 'close', 'expiry', 'policy'] as const)(
@@ -335,8 +350,22 @@ describe.skipIf(process.platform !== 'linux')('registered scheduled identity', (
       `BOTMUX_IDENTITY_MODE='user'\nBOTMUX_IDENTITY_OPEN_ID='ou_bg0001'\nBOTMUX_IDENTITY_TURN='background:${job.id}'\nBYTEDCLI_USER_CLOUD_JWT='${jwt(7200)}'\n`);
     const result = await resolveDetachedScheduledExecutionIdentity(input());
     expect(h.publishes).toBe(1);
-    expect(result?.env).toContain("BOTMUX_IDENTITY_MODE='local'");
+    expect(result?.env).toContain("BOTMUX_IDENTITY_MODE='host'");
     expect(result?.env).not.toContain("BOTMUX_IDENTITY_MODE='user'");
+  });
+  it('accepts an exact host body and rejects a host body for another turn', async () => {
+    const job = registerScheduledBackgroundExecution(input())!; h.ds.managedTurnOrigin = undefined;
+    const exact = `BOTMUX_IDENTITY_MODE='host'\nBOTMUX_IDENTITY_TURN='background:${job.id}'\n`;
+    rememberProvenIdentityContent(h.root, 's-bg', `background:${job.id}`, 'bytedcli', exact);
+    const accepted = await resolveDetachedScheduledExecutionIdentity(input());
+    expect(h.publishes).toBe(0);
+    expect(accepted?.env).toBe(exact);
+
+    rememberProvenIdentityContent(h.root, 's-bg', `background:${job.id}`, 'bytedcli',
+      `BOTMUX_IDENTITY_MODE='host'\nBOTMUX_IDENTITY_TURN='background:stale'\n`);
+    const refreshed = await resolveDetachedScheduledExecutionIdentity(input());
+    expect(h.publishes).toBe(1);
+    expect(refreshed?.env).toBe(exact);
   });
   it('retires an active background job whose bot credential policy changed before fallback', () => {
     const job = registerScheduledBackgroundExecution(input())!; h.ds.managedTurnOrigin = undefined;

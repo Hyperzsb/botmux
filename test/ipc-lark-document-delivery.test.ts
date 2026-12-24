@@ -14,6 +14,7 @@ import { prepareLarkToolEnv, type LarkToolBinding } from '../src/core/lark-tool-
 import { parseTriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
 import * as scheduler from '../src/core/scheduler.js';
 import { rememberLarkToolDelegation, clearLarkToolDelegations } from '../src/core/lark-tool-delegation.js';
+import { publishTurnCliIdentity } from '../src/core/turn-cli-identity.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 let dir: string, previousDataDir: string, ipc: IpcServerHandle, session: any, binding: LarkToolBinding, bot: any;
 beforeEach(async () => {
@@ -111,6 +112,20 @@ describe('attested managed document delivery IPC', () => {
     session.managedTurnOrigin.callerOpenId = 'ou_bot';
     session.managedTurnOrigin.trustedCaller = { senderType: 'bot', requestUserOpenId: 'ou_bot' };
     rememberLarkToolDelegation(dir, 'doc-session', 'om_identity', { targetOpenId: 'ou_delegate', credentialOpenId: 'ou_source', unionId: 'on_delegate', tools: ['lark-cli'], dispatchRoot: 'root' });
+    expect((await create()).status).toBe(200);
+    expect(recipients.resolveLarkDocumentRecipient).toHaveBeenCalledWith(expect.objectContaining({ personOpenId: 'ou_delegate' }));
+  });
+  it('publishes and retains delegated lark-cli through real turn publication under mixed capability policy', async () => {
+    session.managedTurnOrigin.callerOpenId = 'ou_bot';
+    session.managedTurnOrigin.trustedCaller = { senderType: 'bot', requestUserOpenId: 'ou_bot' };
+    await publishTurnCliIdentity({
+      botConfig: bot, sessionDataDir: dir, sessionId: 'doc-session', senderOpenId: 'ou_bot',
+      turnId: 'om_identity', storageModel: 'proven', tools: ['lark-cli'],
+      delegatedIdentity: {
+        credentialOpenId: 'ou_source', targetOpenId: 'ou_delegate', unionId: 'on_delegate',
+        tools: ['lark-cli'], dispatchRoot: 'root',
+      },
+    });
     expect((await create()).status).toBe(200);
     expect(recipients.resolveLarkDocumentRecipient).toHaveBeenCalledWith(expect.objectContaining({ personOpenId: 'ou_delegate' }));
   });

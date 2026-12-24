@@ -2729,3 +2729,69 @@ describe('publishTurnCliIdentity — partial publication scope (N1)', () => {
     expect(identityBody('lark-cli', 'turn-rollback')).toContain('/homes/alice');
   });
 });
+
+describe('publishTurnCliIdentity — delegation rollback on failed publication', () => {
+  const prior = {
+    targetOpenId: 'ou_prior_target', credentialOpenId: ALICE,
+    tools: ['lark-cli'] as ('lark-cli' | 'bytedcli')[], dispatchRoot: 'om_prior',
+  };
+  const next = {
+    targetOpenId: 'ou_next_target', credentialOpenId: BOB,
+    tools: ['lark-cli'] as ('lark-cli' | 'bytedcli')[], dispatchRoot: 'om_next',
+  };
+
+  it('restores the prior delegation when afterPublication throws', async () => {
+    larkHomes.set(BOB, '/homes/bob');
+    rememberLarkToolDelegation(dir, SESSION, 'turn-delegation-after', prior);
+    await expect(publishTurnCliIdentity({
+      botConfig: botConfig({ enabled: true, tools: ['lark-cli'] }),
+      sessionDataDir: dir, sessionId: SESSION, senderOpenId: 'ou_source_bot',
+      turnId: 'turn-delegation-after', storageModel: 'proven', tools: ['lark-cli'],
+      delegatedIdentity: next,
+      afterPublication: () => { throw new Error('post-publication failure'); },
+    })).rejects.toThrow('post-publication failure');
+    expect(getLarkToolDelegation(dir, SESSION, 'turn-delegation-after')).toMatchObject({
+      targetOpenId: 'ou_prior_target', credentialOpenId: ALICE, dispatchRoot: 'om_prior',
+    });
+  });
+
+  it('clears a newly recorded delegation when a sibling publication rejects', async () => {
+    await expect(publishTurnCliIdentity({
+      botConfig: botConfig({ enabled: true, tools: ['lark-cli'] }),
+      sessionDataDir: dir, sessionId: SESSION, senderOpenId: 'ou_source_bot',
+      turnId: 'turn-delegation-sibling', storageModel: 'proven', tools: ['lark-cli'],
+      delegatedIdentity: next,
+      currentPolicy: () => { throw new Error('sibling publication failure'); },
+    })).rejects.toThrow('sibling publication failure');
+    expect(getLarkToolDelegation(dir, SESSION, 'turn-delegation-sibling')).toBeUndefined();
+  });
+
+  it('restores the prior delegation when a sibling publication rejects', async () => {
+    rememberLarkToolDelegation(dir, SESSION, 'turn-delegation-sibling-prior', prior);
+    await expect(publishTurnCliIdentity({
+      botConfig: botConfig({ enabled: true, tools: ['lark-cli'] }),
+      sessionDataDir: dir, sessionId: SESSION, senderOpenId: 'ou_source_bot',
+      turnId: 'turn-delegation-sibling-prior', storageModel: 'proven', tools: ['lark-cli'],
+      delegatedIdentity: next,
+      currentPolicy: () => { throw new Error('sibling publication failure'); },
+    })).rejects.toThrow('sibling publication failure');
+    expect(getLarkToolDelegation(dir, SESSION, 'turn-delegation-sibling-prior')).toMatchObject({
+      targetOpenId: 'ou_prior_target', credentialOpenId: ALICE, dispatchRoot: 'om_prior',
+    });
+  });
+
+  it('clears the remembered delegation when validation is revoked before rollback', async () => {
+    larkHomes.set(BOB, '/homes/bob');
+    rememberLarkToolDelegation(dir, SESSION, 'turn-delegation-invalidated', prior);
+    let calls = 0;
+    const outcomes = await publishTurnCliIdentity({
+      botConfig: botConfig({ enabled: true, tools: ['lark-cli'] }),
+      sessionDataDir: dir, sessionId: SESSION, senderOpenId: 'ou_source_bot',
+      turnId: 'turn-delegation-invalidated', storageModel: 'proven', tools: ['lark-cli'],
+      delegatedIdentity: next,
+      validateBeforeWrite: () => ++calls === 1,
+    });
+    expect(outcomes).toEqual([{ tool: 'lark-cli', state: 'off' }]);
+    expect(getLarkToolDelegation(dir, SESSION, 'turn-delegation-invalidated')).toBeUndefined();
+  });
+});

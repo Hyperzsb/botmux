@@ -416,6 +416,28 @@ describe('session application identity route', () => {
     expect(tokens.resolveUserToken).toHaveBeenCalledExactlyOnceWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human', undefined, undefined);
     expect(identities.resolveVerifiedUserIdentity).not.toHaveBeenCalled();
   });
+  it('keeps delegated lark-cli reachable when the bot policy governs only ByteCloud capabilities', async () => {
+    session.managedTurnOrigin.callerOpenId = 'ou_dispatch_bot';
+    const botConfig = {
+      larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', larkToolBinding: true,
+      triggerUserAuth: parseTriggerUserAuthConfig({
+        enabled: true, capabilities: ['bytecloud'], bytecloudExecution: 'read-machine-write-actor',
+      }),
+    } as any;
+    vi.mocked(bots.getBot).mockReturnValue({ config: botConfig } as any);
+    await publishTurnCliIdentity({
+      botConfig, sessionDataDir: dir, sessionId: 'tool-session', senderOpenId: 'ou_dispatch_bot',
+      turnId: 'om_turn', storageModel: 'proven', tools: ['lark-cli'],
+      delegatedIdentity: {
+        credentialOpenId: 'ou_source_human', targetOpenId: 'ou_target_human', unionId: 'on_source_human',
+        tools: ['lark-cli'], dispatchRoot: 'om_dispatch_root',
+      },
+    });
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue('target-grant');
+    const response = await request('user');
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ appId: 'cli_bound', mode: 'user', credential: 'target-grant' });
+  });
   it.each([
     { tools: ['bytedcli'] as ('lark-cli' | 'bytedcli')[] },
     { denialReason: 'target_access_denied' as const },

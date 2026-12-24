@@ -35,6 +35,7 @@ import { rememberLarkToolDelegation, getLarkToolDelegation } from './lark-tool-d
 import { registerActiveIdentityTurn, releaseActiveIdentityTurn } from './active-identity-turns.js';
 import {
   TRIGGER_USER_AUTH_TOOLS,
+  larkToolBindingEnabled,
   type TriggerUserAuthConfig,
   type TriggerUserAuthCredentialSource,
   type TriggerUserAuthTool,
@@ -304,6 +305,15 @@ function writePublicationIdentity(
   return true;
 }
 
+function restoreRememberedDelegation(
+  args: PublicationArgs, delegation: DelegatedCliIdentity | undefined,
+): void {
+  const { sessionDataDir, sessionId, turnId } = args;
+  if (!turnId) return;
+  if (activeTurnPublicationOwners.get(activeTurnOwnerKey(sessionDataDir, sessionId, turnId)) !== args.publicationOwner.id) return;
+  rememberLarkToolDelegation(sessionDataDir, sessionId, turnId, delegation);
+}
+
 function rollbackOwnedPublication(args: PublicationArgs): void {
   const { sessionDataDir, sessionId, turnId } = args;
   for (const [tool, body] of args.publicationOwner.written) {
@@ -422,7 +432,8 @@ async function publishTurnCliIdentityNow(
   args: PublicationArgs,
 ): Promise<ToolIdentityOutcome[]> {
   const personalIdentityAllowedAtStart = allowsPersonalIdentityForTurn(args.turnId, args.botConfig.triggerUserAuth);
-  if (!personalIdentityAllowedAtStart || !publicationValid(args.validateBeforeWrite)) {
+  const admissionInvalidAtStart = !personalIdentityAllowedAtStart || !publicationValid(args.validateBeforeWrite);
+  if (admissionInvalidAtStart) {
     args = { ...args, senderOpenId: undefined, delegatedIdentity: undefined };
   }
   const { botConfig, sessionDataDir, sessionId, turnId } = args;
@@ -442,11 +453,14 @@ async function publishTurnCliIdentityNow(
   // receiver's per-turn governance is intersected NOW as an admission fact:
   // the managed Lark route must not re-read a Dashboard policy edit mid-turn
   // and thereby expand or revoke this already-frozen delegation.
+  const priorDelegation = turnId ? getLarkToolDelegation(sessionDataDir, sessionId, turnId) : undefined;
   const rememberedDelegation = args.delegatedIdentity
     ? {
         ...args.delegatedIdentity,
         tools: args.delegatedIdentity.tools.filter(tool =>
-          tool !== 'lark-cli' || identityPolicy.perTurnTools.includes('lark-cli')),
+          tool !== 'lark-cli'
+          || identityPolicy.perTurnTools.includes('lark-cli')
+          || larkToolBindingEnabled(botConfig)),
       }
     : undefined;
   rememberLarkToolDelegation(sessionDataDir, sessionId, turnId, rememberedDelegation);
@@ -471,6 +485,7 @@ async function publishTurnCliIdentityNow(
   // Only an initially eligible personal publication is revoked here. A turn
   // that started with owner credentials disabled keeps its ordinary denial.
   if (personalIdentityAllowedAtStart && args.validateBeforeWrite && !publicationValid(args.validateBeforeWrite)) {
+    restoreRememberedDelegation(args, undefined);
     rollbackOwnedPublication(args);
     args.afterPublication?.([], true);
     return publicationTools.map(tool => ({ tool, state: 'off' as const }));
@@ -480,6 +495,7 @@ async function publishTurnCliIdentityNow(
     // A parallel tool's failure must not leave sibling writes or the active
     // turn pin behind: undo only this publication's own writes, run the
     // caller's failure hook, then surface the original error.
+    restoreRememberedDelegation(args, admissionInvalidAtStart ? undefined : priorDelegation);
     rollbackOwnedPublication(args);
     args.afterPublication?.([], true);
     throw rejected.reason;
@@ -490,6 +506,7 @@ async function publishTurnCliIdentityNow(
   try {
     args.afterPublication?.(outcomes, false);
   } catch (error) {
+    restoreRememberedDelegation(args, admissionInvalidAtStart ? undefined : priorDelegation);
     rollbackOwnedPublication(args);
     throw error;
   }

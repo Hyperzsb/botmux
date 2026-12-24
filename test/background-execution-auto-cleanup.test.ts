@@ -45,7 +45,7 @@ beforeEach(async () => {
   config.session.dataDir = root;
   vi.stubEnv('BOTMUX_COORDINATION_MODE', 'disabled');
   vi.spyOn(globalConfig, 'readGlobalConfig').mockReturnValue({ sessionCleanup: { enabled: true, olderThanHours: 24 } });
-  vi.spyOn(registry, 'getBot').mockReturnValue({config:{larkAppId:app,backendType:'pty'}} as any);
+  vi.spyOn(registry, 'getBot').mockReturnValue({config:{larkAppId:app,backendType:'pty',triggerUserAuth:{enabled:true,tools:['bytedcli']}}} as any);
   vi.spyOn(access, 'canOperate').mockReturnValue(true);
   vi.spyOn(platformCredentials, 'noteSenderUnionId').mockImplementation(() => {});
   sessionStore.init(app);

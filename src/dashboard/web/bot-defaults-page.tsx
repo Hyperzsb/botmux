@@ -108,6 +108,7 @@ import type { ProviderRecoveryConfig } from '../../services/provider-recovery-po
 import {
   capabilitiesOf,
   credentialSourceOf,
+  toolsForCapabilities,
   type TriggerUserAuthCredentialSource,
   type TriggerUserAuthCredentialSourceCapability,
 } from '../../services/trigger-user-auth.js';
@@ -9757,12 +9758,18 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
   } | null>(null);
 
   const documentDelivery = bot.larkBotDocumentDelivery === true;
+  // Match the parser: when an explicit capability list is active it derives
+  // the governed tools, so a stale stored `tools` array cannot claim lark-cli
+  // (or hide it) during the UI eligibility preview.
+  const documentDeliveryTools = policy && !policy.legacyCapabilities && policy.capabilities
+    ? toolsForCapabilities(policy.capabilities)
+    : policy?.tools ?? ['lark-cli', 'bytedcli'];
   const documentDeliveryEligible = larkBotDocumentDeliveryEnabled({
     larkBotDocumentDelivery: true,
     larkToolBinding: bot.larkToolBinding,
     triggerUserAuth: policy ? {
       enabled: policy.enabled,
-      tools: policy.tools ?? ['lark-cli', 'bytedcli'],
+      tools: documentDeliveryTools,
       capabilities: policy.legacyCapabilities ? undefined : policy.capabilities,
       bytecloudExecution: policy.bytecloudExecution,
     } : undefined,
