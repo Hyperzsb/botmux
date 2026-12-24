@@ -918,7 +918,7 @@ import { readPluginBytedcliOperationPresets } from './plugins/bytedcli-operation
 import { BytedcliCommandDiscoveryError } from './bytedcli-command-discovery.js';
 import { applyPluginBytedcliOperationPreset } from '../services/bytedcli-operation-preset-store.js';
 import { revokeTriggerUserAuth } from '../services/revoke-trigger-user-auth.js';
-import { tokenStoreProtection, triggerUserAuthApplies, credentialSourceOf, larkUserNative, larkToolBindingEnabled, capabilityOn, capabilitiesOf, IDENTITY_ROUTE_TOOLS, TRIGGER_USER_AUTH_TOOLS, type IdentityRouteTool, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
+import { tokenStoreProtection, triggerUserAuthApplies, credentialSourceOf, larkUserNative, larkToolBindingEnabled, delegatedLarkCliAllowed, capabilityOn, capabilitiesOf, IDENTITY_ROUTE_TOOLS, TRIGGER_USER_AUTH_TOOLS, type IdentityRouteTool, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { platformCredentialsUrl } from '../platform/credential-grant-client.js';
 import { scanCredentialBearingMcpServers, credentialBearingMcpAdvisory } from '../services/credential-bearing-mcp.js';
 import { clampSessionTagName, defaultSessionTagName } from '../services/feed-group-tagger.js';
@@ -7727,7 +7727,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
         // A request admitted as managed must not finish under a newly native or
         // capability-revoked policy. Re-evaluate both against the LIVE bot too.
         && !larkNativeDecisionFor(liveBot, identityTurn, liveReplySession?.replyTargets, !!liveDelegated)
-        && (!delegated || larkToolBindingEnabled(liveBot) || triggerUserAuthApplies(liveBot.triggerUserAuth, 'lark-cli'))
+        && (!delegated || delegatedLarkCliAllowed(liveBot))
         && (detachedForUser
           ? !!liveDetached && liveDetached.job.id === detachedForUser.job.id
             && targetMatches(liveDetached) && !liveDetached.session.headless
@@ -8657,7 +8657,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
           ? {openId:chosen,turnId:selected?.turnId??liveIdentityTurnId}:undefined;
       }
       if (grant.denialReason || !grant.targetOpenId || !grant.tools.includes('lark-cli')
-        || (!boundTool && !triggerUserAuthApplies(getBot(ds.larkAppId).config.triggerUserAuth, 'lark-cli'))) return undefined;
+        || !delegatedLarkCliAllowed(getBot(ds.larkAppId).config)) return undefined;
       return {openId:grant.targetOpenId,turnId:liveIdentityTurnId};
     };
     const requestingUser = (): string | undefined => requestingSpeaker()?.openId;

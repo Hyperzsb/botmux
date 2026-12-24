@@ -140,7 +140,7 @@ import { workerCliExecutionReport } from './core/cli-execution-mode.js';
 import { prepareLarkToolEnv, usesLarkToolBinding, cleanupLarkToolBinding, larkToolBindingPath, resolveLarkToolDataDir, resolveIdentityStorageModel, larkToolLoopbackService, type WorkflowLarkBindingMode } from './core/lark-tool-binding.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { protectedResultProfileAvailable } from './services/protected-result-delivery.js';
-import { larkToolBindingEnabled, tokenStoreProtection, triggerUserAuthApplies, capabilityOn, capabilitiesOf, governedTriggerUserAuthTools } from './services/trigger-user-auth.js';
+import { larkToolBindingEnabled, tokenStoreProtection, delegatedLarkCliAllowed, capabilityOn, capabilitiesOf, governedTriggerUserAuthTools } from './services/trigger-user-auth.js';
 import { larkUserNativeEffective } from './services/tool-identity-config.js';
 import { installAidenCodexShim, writeAidenCodexShellConfigs } from './services/aiden-codex-shim.js';
 import { scanCredentialBearingMcpServers, credentialBearingMcpAdvisory } from './services/credential-bearing-mcp.js';
@@ -2470,7 +2470,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     const boundLark = !!process.env.SESSION_DATA_DIR && usesLarkToolBinding(cfg, process.env.SESSION_DATA_DIR, workflowLarkBindingMode(cfg));
     if (!boundLark && process.env.SESSION_DATA_DIR) {
       cleanupLarkToolBinding(process.env.SESSION_DATA_DIR, cfg.sessionId, {
-        preserveDelegations: larkToolBindingEnabled(cfg) || triggerUserAuthApplies(cfg.triggerUserAuth, 'lark-cli'),
+        preserveDelegations: delegatedLarkCliAllowed(cfg),
       });
       delete engineEnv.BOTMUX_LARK_TOOL_BINDING;
     }
@@ -52563,7 +52563,7 @@ async function spawnCliBody(
   const boundLark = !!process.env.SESSION_DATA_DIR && usesLarkToolBinding(cfg, process.env.SESSION_DATA_DIR, workflowLarkBindingMode(cfg));
   if (!boundLark && process.env.SESSION_DATA_DIR) {
     cleanupLarkToolBinding(process.env.SESSION_DATA_DIR, cfg.sessionId, {
-        preserveDelegations: larkToolBindingEnabled(cfg) || triggerUserAuthApplies(cfg.triggerUserAuth, 'lark-cli'),
+        preserveDelegations: delegatedLarkCliAllowed(cfg),
       });
   }
   const identityPolicy = identityPolicyForSpawn(cfg, boundLark);

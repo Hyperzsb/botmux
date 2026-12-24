@@ -458,7 +458,7 @@ export function capabilityOn(
  * login: an explicit `capabilities` list without `lark-user`. A config that only names `tools`
  * (legacy) keeps its upstream behaviour.
  */
-export function larkUserNative(config: Pick<TriggerUserAuthConfig, 'enabled' | 'tools' | 'capabilities'> | null | undefined): boolean {
+export function larkUserNative(config: Partial<Pick<TriggerUserAuthConfig, 'enabled' | 'tools' | 'capabilities'>> | null | undefined): boolean {
   return config?.enabled === true && config.capabilities !== undefined && !capabilityOn(config, 'lark-user');
 }
 
@@ -552,4 +552,21 @@ export function larkToolBindingEnabled(config: {
   larkToolBinding?: boolean;
 } | undefined): boolean {
   return config?.larkToolBinding === true;
+}
+
+/**
+ * Whether a delegated `lark-cli` grant may still be served under this live
+ * bot config. A per-turn policy that governs `lark-cli` keeps serving it; an
+ * explicit capability policy that leaves `lark-cli` native does too while the
+ * managed app binding is installed (the delegated grant, not the host login,
+ * owns the delegated turn). Disabling per-person auth revokes the grant even
+ * when the binding switch stays on.
+ */
+export function delegatedLarkCliAllowed(config: {
+  larkToolBinding?: boolean;
+  triggerUserAuth?: Partial<Pick<TriggerUserAuthConfig, 'enabled' | 'tools' | 'capabilities'>> | null;
+} | null | undefined): boolean {
+  if (!config) return false;
+  return governedTriggerUserAuthTools(config.triggerUserAuth).includes('lark-cli')
+    || (larkToolBindingEnabled(config) && larkUserNative(config.triggerUserAuth));
 }

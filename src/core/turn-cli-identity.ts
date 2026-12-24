@@ -35,7 +35,7 @@ import { rememberLarkToolDelegation, getLarkToolDelegation } from './lark-tool-d
 import { registerActiveIdentityTurn, releaseActiveIdentityTurn } from './active-identity-turns.js';
 import {
   TRIGGER_USER_AUTH_TOOLS,
-  larkToolBindingEnabled,
+  delegatedLarkCliAllowed,
   type TriggerUserAuthConfig,
   type TriggerUserAuthCredentialSource,
   type TriggerUserAuthTool,
@@ -460,7 +460,7 @@ async function publishTurnCliIdentityNow(
         tools: args.delegatedIdentity.tools.filter(tool =>
           tool !== 'lark-cli'
           || identityPolicy.perTurnTools.includes('lark-cli')
-          || larkToolBindingEnabled(botConfig)),
+          || delegatedLarkCliAllowed(botConfig)),
       }
     : undefined;
   rememberLarkToolDelegation(sessionDataDir, sessionId, turnId, rememberedDelegation);
