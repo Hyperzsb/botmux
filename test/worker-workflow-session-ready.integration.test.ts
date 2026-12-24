@@ -111,6 +111,10 @@ async function startWorker(opts: { runHook: boolean; earlyComposer?: boolean; ba
       // What the v3 ephemeral pool sets for its workers.
       BOTMUX_WORKFLOW: '1',
       BOTMUX_WORKFLOW_PTY_LOG_PATH: join(root, 'pty.log'),
+      // Under full-suite CPU contention the Node+tsx SessionStart hook can take
+      // >15s to start; the default 15s first-prompt timeout then fires before
+      // the hook signals, which is not what this readiness test exercises.
+      BOTMUX_TEST_FIRST_PROMPT_TIMEOUT_MS: '120000',
     }),
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   };

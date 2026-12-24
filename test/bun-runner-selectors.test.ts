@@ -219,7 +219,10 @@ describe('no test file may use a vitest-only `expect.poll`', () => {
       visit(sf);
     }
     expect(offenders).toEqual([]);
-  });
+    // Whole-suite AST scan of 500+ files; under full-suite CPU contention it can
+    // exceed the unit project's 30s default (observed timing out at 30s while
+    // passing targeted), so give it explicit headroom without weakening the scan.
+  }, 120_000);
 });
 
 describe('no test file may use a bare empty-array each row', () => {
@@ -303,5 +306,6 @@ describe('no test file may use a bare empty-array each row', () => {
       visit(sf);
     }
     expect(offenders).toEqual([]);
-  });
+    // Same whole-suite AST scan budget as the `expect.poll` guard above.
+  }, 120_000);
 });
