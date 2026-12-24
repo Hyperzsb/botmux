@@ -602,7 +602,7 @@ describe('multi-site local grants (bytedcli-user) keep the Meego login behavior'
     const retry = run(first, 'sess-ms-first', ['-j', 'meego', 'user', 'me'], { env: { STUB_SITE_LOG: siteLog } });
     expect(retry.code).toBe(0);
     expect(retry.stdout).toContain('alice-multi');
-    expect(run(second, 'sess-ms-second', ['-j', 'meego', 'user', 'me']).stdout).toContain('alice-multi');
+    expect(run(second, 'sess-ms-second', ['-j', 'meego', 'user', 'me'], { env: { STUB_SITE_LOG: siteLog } }).stdout).toContain('alice-multi');
 
     const home = bytedcliTurnHome(dataDir(), 'sess-ms-first', { openId: ALICE });
     expect(cliCalls().at(-2)?.home).toBe(home);
@@ -623,11 +623,11 @@ describe('multi-site local grants (bytedcli-user) keep the Meego login behavior'
     const refused = run(wrapper, 'sess-ms-overseas', ['auth', 'userinfo']);
     expect(refused.code).toBe(77);
     expect(refused.stderr).toContain('没有站点 cn 的 ByteCloud 凭证');
-    expect(cliCalls().map(c => c.args)).toEqual(['meego user me']);
+    expect(cliCalls().map(c => c.args)).toEqual(['-j meego user me']);
 
     const selected = run(wrapper, 'sess-ms-overseas', ['auth', 'userinfo'], { env: { BYTEDCLI_CLOUD_SITE: 'i18n-tt' } });
     expect(selected.code).toBe(0);
-    expect(cliCalls().map(c => c.args)).toEqual(['meego user me', 'auth userinfo']);
+    expect(cliCalls().map(c => c.args)).toEqual(['-j meego user me', 'auth userinfo']);
   });
 
   it('keeps the shared-store consent gate for reads and mutations', () => {

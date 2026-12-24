@@ -11,8 +11,10 @@ import { rememberProvenIdentityContent, recallProvenIdentityContent, sessionIden
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { bumpCliAuthEpoch } from '../src/services/cli-auth-epoch.js';
 import { recordPerson } from '../src/services/person-directory.js';
-import { registerScheduledBackgroundExecution, resolveDetachedScheduledExecutionIdentity,
-  resolveRegisteredBackgroundContext, revokeScheduledBackgroundExecution } from '../src/core/detached-scheduled-identity.js';
+import { registerScheduledBackgroundExecution, resolveAuthorizedScheduledSession,
+  resolveDetachedScheduledExecutionIdentity, resolveRegisteredBackgroundContext, revokeScheduledBackgroundExecution,
+  peerMatchesRetiredBackgroundExecution }
+  from '../src/core/detached-scheduled-identity.js';
 
 import * as registry from '../src/bot-registry.js';
 import * as i18n from '../src/i18n/index.js';
@@ -36,13 +38,16 @@ function mockDependencies() {
   vi.spyOn(scheduler, 'getScheduleAuthorityRecord').mockImplementation((id, app) => h.store.getRecord(app, id));
   vi.spyOn(scheduler, 'registerBackgroundExecution').mockImplementation(job => h.store.registerBackgroundExecution(job));
   vi.spyOn(scheduler, 'backgroundExecutions').mockImplementation((app, session) => h.jobs ?? h.store.backgroundExecutions(app, session));
+  vi.spyOn(scheduler, 'backgroundExecutionsIncludingRetired').mockImplementation((app, session) => h.store.backgroundExecutionsIncludingRetired(app, session));
   vi.spyOn(scheduler, 'revokeBackgroundExecution').mockImplementation(id => h.store.revokeBackgroundExecution(id));
   vi.spyOn(platformCredentials, 'noteSenderUnionId').mockImplementation(() => {});
   vi.spyOn(publication, 'publishTurnCliIdentity').mockImplementation(async args => {
     if (h.realPublish) return realPublishTurnCliIdentity(args);
     h.publishes++;
     if (h.delay) await new Promise(resolve => setTimeout(resolve, h.delay));
-    const env = `BOTMUX_IDENTITY_MODE='local'\nBOTMUX_IDENTITY_OPEN_ID='${args.senderOpenId}'\n`;
+    const env = args.decision?.mode === 'managed_user'
+      ? `BOTMUX_IDENTITY_MODE='user'\nBOTMUX_IDENTITY_OPEN_ID='${args.senderOpenId}'\nBOTMUX_IDENTITY_TURN='${args.turnId}'\nBYTEDCLI_USER_CLOUD_JWT='${jwt(7200)}'\n`
+      : `BOTMUX_IDENTITY_MODE='local'\nBOTMUX_IDENTITY_OPEN_ID='${args.senderOpenId}'\n`;
     for (const tool of ['bytedcli', 'codebase', 'lark-cli'] as const) {
       rememberProvenIdentityContent(args.sessionDataDir, args.sessionId, args.turnId!, tool, env);
     }
@@ -112,6 +117,13 @@ describe.skipIf(process.platform !== 'linux')('registered scheduled identity', (
       runAsUser: { larkAppId: app, openId: 'ou_runner', unionId: 'on_runner' },
     }));
     h.ds.managedTurnOrigin.callerOpenId = 'ou_runner';
+    h.session.replyTargets = { [turn]: {
+      automationUser: { larkAppId: app, openId: 'ou_runner', unionId: 'on_runner' },
+      automationIdentitySource: 'task',
+      automationIdentityTools: ['bytedcli'],
+    } };
+    expect(resolveAuthorizedScheduledSession(h.root, 's-bg', turn)?.runIdentity)
+      .toMatchObject({ ok: true, openId: 'ou_runner', unionId: 'on_runner', source: 'frozen' });
     const job = registerScheduledBackgroundExecution(input());
     expect(job).toMatchObject({ openId: 'ou_runner', unionId: 'on_runner' });
 
@@ -123,6 +135,30 @@ describe.skipIf(process.platform !== 'linux')('registered scheduled identity', (
     writeFileSync(join(identityDir, 'identity-layout'), 'proven-v1');
     const resolved = await resolveDetachedScheduledExecutionIdentity(input());
     expect(resolved?.env).toContain("BOTMUX_IDENTITY_OPEN_ID='ou_runner'");
+  });
+  it('refuses a configured bot default when the turn has no frozen snapshot', () => {
+    h.session.replyTargets = { [turn]: {
+      toolIdentityDecision: { v: 1, authority: 'automatic', mode: 'host', source: 'none', tools: ['bytedcli'],
+        frozenAt: new Date(0).toISOString() },
+    } };
+    h.bot.automationIdentity = {
+      user: { larkAppId: app, openId: 'ou_runner', unionId: 'on_runner' },
+      tools: ['bytedcli'], credentialSource: 'local',
+    };
+    expect(resolveAuthorizedScheduledSession(h.root, 's-bg', turn)).toBeNull();
+    delete h.bot.automationIdentity;
+    expect(resolveAuthorizedScheduledSession(h.root, 's-bg', turn)?.runIdentity)
+      .toMatchObject({ ok: true, openId: 'ou_bg0001', source: 'creator' });
+  });
+  it('refuses an explicit task run-as when the turn has no frozen snapshot', () => {
+    h.store.updateTask(app, 'abcd1234', (task: any) => ({
+      ...task,
+      ownerUnionId: undefined,
+      runAsUser: { larkAppId: app, openId: 'ou_runner', unionId: 'on_runner' },
+    }));
+    expect(resolveAuthorizedScheduledSession(h.root, 's-bg', turn)).toBeNull();
+    expect(registerScheduledBackgroundExecution(input())).toBeNull();
+    expect(h.store.backgroundExecutions(app, 's-bg')).toEqual([]);
   });
   it('refuses persistent engine roots and a process already present before the turn', () => {
     expect(registerScheduledBackgroundExecution({ ...input(), peer: { pid: process.pid,
@@ -292,6 +328,22 @@ describe.skipIf(process.platform !== 'linux')('registered scheduled identity', (
     expect(await first).toEqual(await next); expect(h.publishes).toBe(1);
     expect(recallProvenIdentityContent(h.root, 's-bg', turn, 'bytedcli')).toBeUndefined();
     expect(recallProvenIdentityContent(h.root, 's-bg', `background:${job.id}`, 'bytedcli')).toBeDefined();
+  });
+  it('rejects a cached user-mode body when the turn now expects host execution', async () => {
+    const job = registerScheduledBackgroundExecution(input())!; h.ds.managedTurnOrigin = undefined;
+    rememberProvenIdentityContent(h.root, 's-bg', `background:${job.id}`, 'bytedcli',
+      `BOTMUX_IDENTITY_MODE='user'\nBOTMUX_IDENTITY_OPEN_ID='ou_bg0001'\nBOTMUX_IDENTITY_TURN='background:${job.id}'\nBYTEDCLI_USER_CLOUD_JWT='${jwt(7200)}'\n`);
+    const result = await resolveDetachedScheduledExecutionIdentity(input());
+    expect(h.publishes).toBe(1);
+    expect(result?.env).toContain("BOTMUX_IDENTITY_MODE='local'");
+    expect(result?.env).not.toContain("BOTMUX_IDENTITY_MODE='user'");
+  });
+  it('retires an active background job whose bot credential policy changed before fallback', () => {
+    const job = registerScheduledBackgroundExecution(input())!; h.ds.managedTurnOrigin = undefined;
+    expect(peerMatchesRetiredBackgroundExecution({ ...input() })).toBe(false);
+    h.bot.triggerUserAuth = { credentialSource: 'platform', enabled: true };
+    expect(peerMatchesRetiredBackgroundExecution({ ...input() })).toBe(true);
+    expect(h.store.backgroundExecutions(app, 's-bg')).toEqual([]);
   });
   it('does not advertise regional retries that the detached background route cannot perform', async () => {
     const { parseTriggerUserAuthConfig } = await import('../src/services/trigger-user-auth.js');

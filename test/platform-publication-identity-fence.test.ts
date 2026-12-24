@@ -152,7 +152,7 @@ beforeEach(() => {
   now = Date.now();
   binding = BINDING;
   vi.spyOn(Date, 'now').mockImplementation(() => now);
-  requestGrant = vi.fn();
+  requestGrant = vi.fn(async () => bytedcliGrant(jwt('cn', 7200, 'initial'), now + 3_600_000, { regions: ['cn'] }));
   __setPlatformCredentialDepsForTest({
     readBinding: () => binding,
     resolveUnionId: async () => FIXED_UNION,

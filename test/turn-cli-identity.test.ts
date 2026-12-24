@@ -643,7 +643,7 @@ describe('verified cross-bot delegation', () => {
     expect(await delegated()).toEqual([
       { tool: 'lark-cli', state: 'user' },
       { tool: 'bytedcli', state: 'user' },
-      { tool: 'larkdev', state: 'off' },
+      { tool: 'larkdev', state: 'needs-authorization' },
     ]);
     expect(identityBody('lark-cli', 'om_delegated')).toContain('/isolated/alice');
     const env = identityBody('bytedcli', 'om_delegated');
@@ -693,7 +693,7 @@ describe('verified cross-bot delegation', () => {
     expect(await delegated('om_narrow', ['bytedcli'])).toEqual([
       { tool: 'lark-cli', state: 'needs-authorization' },
       { tool: 'bytedcli', state: 'user' },
-      { tool: 'larkdev', state: 'off' },
+      { tool: 'larkdev', state: 'needs-authorization' },
     ]);
     expect(identityBody('lark-cli', 'om_narrow')).not.toContain('/isolated/alice');
   });
@@ -1707,7 +1707,7 @@ describe('target daemon consumes signed message authority', () => {
     const h = await targetHarness({ member: false, taskConsent: true });
     const expiringJwt = [
       Buffer.from('{"alg":"none"}').toString('base64url'),
-      Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 60 })).toString('base64url'),
+      Buffer.from(JSON.stringify({ region: 'cn', exp: Math.floor(Date.now() / 1000) + 60 })).toString('base64url'),
       'sig',
     ].join('.');
     byteCloudJwts.set(ALICE, { cn: expiringJwt });

@@ -4,26 +4,57 @@ import { bytecloudExportBlocked } from './bytedcli-strict-session.js';
 import { randomUUID } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { sandboxBoolValue } from '../adapters/cli/sandbox-mode.js';
-import type { IdentityRouteTool } from '../services/trigger-user-auth.js';
-import { getBot, type BotConfig } from '../bot-registry.js';
+import {
+  TRIGGER_USER_AUTH_TOOLS,
+  type IdentityRouteTool,
+} from '../services/trigger-user-auth.js';
+import { getBot, getOwnerOpenId, type BotConfig } from '../bot-registry.js';
 import { localeForBot } from '../i18n/index.js';
 import { canOperate } from '../im/lark/event-dispatcher.js';
 import type { ScheduleAuthorityRecord } from '../services/schedule-authority-store.js';
 import { isAutoCompletedSchedule } from '../services/schedule-until-done.js';
 import * as sessionStore from '../services/session-store.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
-import { assertAutomationUserAllowed, type AutomationUser } from '../services/automation-identity.js';
+import {
+  assertAutomationUserAllowed,
+  type AutomationUser,
+} from '../services/automation-identity.js';
+import {
+  normalizeToolIdentityPolicy,
+  type NormalizedToolIdentityPolicy,
+} from '../services/tool-identity-config.js';
 import { readLinuxBootIdentity, readProcessStartIdentity } from '../utils/process-identity.js';
 import { cleanupBackgroundJobHome } from '../services/bytedcli-home.js';
 import { coordinationModeIsPrimary } from '../services/durable-coordination-runtime.js';
-import type { Session } from '../types.js';
-import { readIdentityLayout, recallProvenIdentityContent, forgetProvenIdentityContent } from './cli-identity.js';
+import type { ScheduledTask, Session } from '../types.js';
+import {
+  forgetProvenIdentityContent,
+  isHostProvenIdentity,
+  isKnownDeniedProvenIdentity,
+  isUsableProvenIdentity,
+  parseProvenIdentityEnv,
+  readIdentityLayout,
+  recallProvenIdentityContent,
+} from './cli-identity.js';
 import { attestCurrentExecutionLoopbackPeer, type ProcessIdentity } from './current-actor-attestation.js';
 import { backgroundAuthorityKey, backgroundCredentialPolicyKey, backgroundPeerBelongsToJob, type BackgroundExecutionRegistration } from './background-execution-policy.js';
 import { noteSenderUnionId } from './platform-credential-source.js';
-import { resolveScheduledRunIdentity, type ScheduledRunIdentity } from './schedule-identity-claim.js';
-import { parseScheduledTurnId } from './scheduled-turn-provenance.js';
+import { resolveScheduledRunIdentity, scheduledTurnNeedsCreatorProvenance, type ScheduledRunIdentity } from './schedule-identity-claim.js';
+import { isManualScheduledTurn, parseScheduledTurnId } from './scheduled-turn-provenance.js';
+import { isTalkerScheduledTask } from './schedule-talker.js';
 import { bytedcliSessionWasStrict } from './bytedcli-broker-containment.js';
+import { isLarkToolBound } from './lark-tool-binding.js';
+import {
+  platformToolCredentialDecision,
+  withDecisionBaseline,
+} from './platform-publication-auth.js';
+import {
+  toolIdentityDecisionFromReplyTarget,
+  type ToolIdentityDecisionRecord,
+} from './tool-identity-decision.js';
+import { selectToolCredential, type ToolCredentialDecision } from './tool-identity-policy.js';
+import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
+import { BYTECLOUD_USER_JWT_ENV_BY_SITE } from '../utils/bytecloud-sites.js';
 import * as scheduler from './scheduler.js';
 import { publishTurnCliIdentity } from './turn-cli-identity.js';
 import { clearRestoredLapses } from './capability-authorization.js';
@@ -36,6 +67,11 @@ export type DetachedIdentityRouteTool = IdentityRouteTool;
 export interface AuthorizedScheduledSessionContext {
   ds?: DaemonSession; session: Session; larkAppId: string; chatId: string; botConfig: BotConfig;
   scheduledTurnId: string; taskId: string; authority: ScheduleAuthorityRecord;
+  task: ScheduledTask;
+  publicationPolicy: NormalizedToolIdentityPolicy;
+  frozenDecision?: ToolIdentityDecisionRecord;
+  publicationSenderOpenId?: string;
+  ownerFallback?: string;
   runIdentity: ScheduledRunIdentity | {
     ok: true;
     openId: string;
@@ -71,12 +107,54 @@ export function resolveAuthorizedScheduledSession(
   const taskId = parseScheduledTurnId(scheduledTurnId);
   if (!taskId) return null;
   const authority = scheduler.getScheduleAuthorityRecord(taskId, larkAppId);
-  if (!authority || authority.kind !== 'direct'
-    || (authority.state !== 'active' && !(authority.state === 'completed' && isAutoCompletedSchedule(authority.task)))) return null;
-  if ((authority.task.larkAppId && authority.task.larkAppId !== larkAppId)
-    || !scheduledTaskExecutionChatMatches(authority.task, chatId, scheduledTurnId, session)) return null;
+  if (!authority || authority.kind !== 'direct') return null;
+  const replyTarget = session.replyTargets?.[scheduledTurnId];
+  const frozenDecision = toolIdentityDecisionFromReplyTarget(replyTarget);
+  const publicationPolicy = withDecisionBaseline(
+    normalizeToolIdentityPolicy(botConfig), frozenDecision?.baseline,
+  );
+  try {
+    for (const tool of TRIGGER_USER_AUTH_TOOLS) {
+      const decision = selectToolCredential({
+        larkAppId,
+        tool,
+        policy: publicationPolicy,
+        bindingInstalled: tool === 'lark-cli'
+          && isLarkToolBound(botConfig, sessionDataDir, sessionId),
+        authority: frozenDecision?.authority ?? 'human',
+        turn: frozenDecision ? {
+          user: frozenDecision.user,
+          source: frozenDecision.source === 'sender' ? 'provenance' : frozenDecision.source,
+          tools: frozenDecision.tools,
+          failure: frozenDecision.failure,
+        } : undefined,
+      });
+      if (decision.mode === 'denied' && decision.reason !== 'missing_provenance') return null;
+      if (decision.mode === 'managed_user' && decision.source !== 'sender') {
+        assertAutomationUserAllowed(decision.user as AutomationUser, larkAppId, chatId);
+        noteSenderUnionId(larkAppId, decision.user.openId, decision.user.unionId);
+      }
+    }
+  } catch {
+    return null;
+  }
+  const rawSnapshot = replyTarget?.automationUser;
+  const configuredDefault = botConfig.automationIdentity?.user ?? botConfig.toolIdentity?.user;
+  if ((authority.task.runAsUser || configuredDefault) && rawSnapshot === undefined) return null;
+  const task = rawSnapshot !== undefined
+    ? { ...authority.task, runAsUser: rawSnapshot ?? undefined }
+    : authority.task;
+  const completedOnce = authority.state === 'completed' && isAutoCompletedSchedule(task);
+  if (authority.state !== 'active' && !completedOnce
+    && !(authority.state === 'paused' && isManualScheduledTurn(task, scheduledTurnId))) return null;
+  if ((task.larkAppId && task.larkAppId !== larkAppId)
+    || !scheduledTaskExecutionChatMatches(task, chatId, scheduledTurnId, session)) return null;
   if (ds?.reportedIdentityModel ? identityStorageModelForDaemonSession(ds) !== 'proven'
     : !automaticallyClosed && readIdentityLayout(sessionDataDir, sessionId) !== 'proven') return null;
+  // Talker tasks need an async group-membership re-admission before their
+  // creator's credentials can be published. A detached job cannot await that
+  // boundary, so it fails closed instead of borrowing the session principal.
+  if (isTalkerScheduledTask(task)) return null;
   const explicitIdentity = (
     user: AutomationUser,
     source: 'frozen' | 'task',
@@ -88,17 +166,54 @@ export function resolveAuthorizedScheduledSession(
       return { ok: false, reason: 'creator_revoked', lapsedOpenId: user.openId };
     }
   };
-  const frozenUser = session.replyTargets?.[scheduledTurnId]?.automationUser;
-  const runIdentity = frozenUser !== undefined
-    ? frozenUser
-      ? explicitIdentity(frozenUser, 'frozen')
-      : { ok: false as const, reason: 'no_creator' as const }
-    : authority.task.runAsUser
-      ? explicitIdentity(authority.task.runAsUser, 'task')
-      : resolveScheduledRunIdentity(authority.task, larkAppId,
-          (openId, unionId) => canOperate(larkAppId, chatId, openId, unionId));
-  return { ds, session, larkAppId, chatId, botConfig, scheduledTurnId, taskId, authority,
-    runIdentity };
+  const frozenUser = frozenDecision?.user;
+  if (task.runAsUser) {
+    try {
+      assertAutomationUserAllowed(task.runAsUser, larkAppId, chatId);
+    } catch {
+      return null;
+    }
+    noteSenderUnionId(larkAppId, task.runAsUser.openId, task.runAsUser.unionId);
+  } else if (frozenUser?.unionId) {
+    noteSenderUnionId(larkAppId, frozenUser.openId, frozenUser.unionId);
+  }
+  const creatorProvenanceRequired = scheduledTurnNeedsCreatorProvenance({
+    runAsUser: task.runAsUser,
+    frozenUser,
+    frozenSource: frozenDecision?.source,
+    perTurnTools: publicationPolicy.perTurnTools,
+  });
+  let publicationSenderOpenId = task.runAsUser?.openId ?? frozenUser?.openId;
+  let ownerFallback: string | undefined;
+  if (creatorProvenanceRequired) {
+    const identity = resolveScheduledRunIdentity(task, larkAppId,
+      (openId, unionId) => canOperate(larkAppId, chatId, openId, unionId));
+    publicationSenderOpenId = identity.ok ? identity.openId : undefined;
+    if (identity.ok) noteSenderUnionId(larkAppId, identity.openId, identity.unionId);
+    const principalFallback = !identity.ok && identity.reason === 'no_creator';
+    const ownerOpenId = principalFallback ? getOwnerOpenId(larkAppId) : undefined;
+    ownerFallback = ownerOpenId && canOperate(larkAppId, chatId, ownerOpenId) ? ownerOpenId : undefined;
+    if (!identity.ok && ownerFallback) publicationSenderOpenId = ownerFallback;
+  }
+  const runIdentity: AuthorizedScheduledSessionContext['runIdentity'] =
+    rawSnapshot !== undefined
+      ? (rawSnapshot
+          ? explicitIdentity(rawSnapshot, 'frozen')
+          : { ok: false as const, reason: 'no_creator' as const })
+      : task.runAsUser
+        ? explicitIdentity(task.runAsUser, 'task')
+        : frozenUser
+          ? explicitIdentity(frozenUser as AutomationUser, 'frozen')
+          : resolveScheduledRunIdentity(task, larkAppId,
+              (openId, unionId) => canOperate(larkAppId, chatId, openId, unionId));
+  return {
+    ds, session, larkAppId, chatId, botConfig, scheduledTurnId, taskId, authority,
+    task, publicationPolicy,
+    ...(frozenDecision ? { frozenDecision } : {}),
+    ...(publicationSenderOpenId ? { publicationSenderOpenId } : {}),
+    ...(ownerFallback ? { ownerFallback } : {}),
+    runIdentity,
+  };
 }
 
 /** The new supervisor registers itself before its verified launcher exits. */
@@ -188,29 +303,83 @@ export function revokeScheduledBackgroundExecution(input: {
   return true;
 }
 
-function unquoteEnvAssignment(body: string, key: string): string | undefined {
-  for (const line of body.split('\n')) {
-    if (!line.startsWith(`${key}=`)) continue;
-    const quoted = line.slice(key.length + 1);
-    if (!quoted.startsWith("'") || !quoted.endsWith("'")) return undefined;
-    return quoted.slice(1, -1).replaceAll("'\\''", "'");
-  }
-  return undefined;
+function appIdForSession(sessionId: string): string | undefined {
+  return findActiveBySessionId(sessionId)?.larkAppId
+    ?? sessionStore.getOwnedSession(sessionId)?.larkAppId;
 }
 
+/** Whether `peer` is a live process rooted in a background job that was
+ *  retired (revoked, expired, or whose job state no longer matches). The IPC
+ *  route uses this to refuse falling back to the session principal. */
+export function peerMatchesRetiredBackgroundExecution(input: {
+  sessionId: string; peer: ProcessIdentity; procRoot?: string;
+  sessionDataDir?: string;
+}): boolean {
+  const appId = appIdForSession(input.sessionId);
+  if (!appId) return false;
+  const matching = scheduler.backgroundExecutionsIncludingRetired(appId, input.sessionId)
+    .filter(({ job }) => backgroundPeerBelongsToJob(
+      { ...job, expiresAt: Number.POSITIVE_INFINITY }, input.peer, input.procRoot,
+    ));
+  if (matching.length === 0) return false;
+  if (matching.some(row => row.retired)) return true;
+  // A still-active row can still be invalid for the current bot policy, task
+  // authority, or auth epoch. Resolve the full context so the same mismatch
+  // retires it here before an IPC route can fall back to the session principal.
+  if (!input.sessionDataDir) return false;
+  return !resolveRegisteredBackgroundContext({
+    sessionDataDir: input.sessionDataDir,
+    sessionId: input.sessionId,
+    peer: input.peer,
+    ...(input.procRoot ? { procRoot: input.procRoot } : {}),
+  });
+}
+
+/** Whether `peer` belongs to any registered background job for the session. */
+export function peerMatchesBackgroundExecution(input: {
+  sessionId: string; peer: ProcessIdentity; procRoot?: string;
+}): boolean {
+  const appId = appIdForSession(input.sessionId);
+  if (!appId) return false;
+  return scheduler.backgroundExecutionsIncludingRetired(appId, input.sessionId)
+    .some(({ job }) =>
+      backgroundPeerBelongsToJob({ ...job, expiresAt: Number.POSITIVE_INFINITY }, input.peer, input.procRoot));
+}
+
+/** A cached identity is stale unless it is a well-formed body for the same
+ *  principal and every JWT it carries is still comfortably unexpired. */
 export function cachedIdentityNeedsRefresh(env: string | undefined, openId: string): boolean {
-  if (!env || unquoteEnvAssignment(env, 'BOTMUX_IDENTITY_MODE') === 'denied'
-    || unquoteEnvAssignment(env, 'BOTMUX_IDENTITY_OPEN_ID') !== openId) return true;
-  // Inspect every actual regional field, including i18nbd and tx.
-  for (const line of env.split('\n')) {
-    const key = line.slice(0, line.indexOf('='));
-    if (key !== 'BYTEDCLI_USER_CLOUD_JWT' && key !== 'BYTEDCLI_USER_CODE_JWT'
-      && !key.startsWith('BOTMUX_IDENTITY_CLOUD_JWT_')) continue;
-    const token = unquoteEnvAssignment(env, key);
-    try {
-      const exp = JSON.parse(Buffer.from(token?.split('.')[1] ?? '', 'base64url').toString('utf8'))?.exp;
-      if (typeof exp !== 'number' || !Number.isFinite(exp) || exp * 1000 - Date.now() <= 40 * 60_000) return true;
-    } catch { return true; }
+  if (!env) return true;
+  const parsed = parseProvenIdentityEnv(env);
+  if (!parsed) return true;
+  const mode = parsed.BOTMUX_IDENTITY_MODE;
+  // `local` is the legacy/cached publisher marker kept for bodies written
+  // before the host/user modes became explicit; it still must name the exact
+  // principal and carry unexpired tokens.
+  if (mode !== 'host' && mode !== 'user' && mode !== 'bytedcli-user'
+    && mode !== 'larkdev-user' && mode !== 'user-home' && mode !== 'local') return true;
+  if (mode === 'host') {
+    if (parsed.BOTMUX_IDENTITY_OPEN_ID !== undefined) return true;
+  } else if (parsed.BOTMUX_IDENTITY_OPEN_ID !== openId) {
+    return true;
+  }
+  const jwtKeys = new Set<string>([
+    'BYTEDCLI_USER_CLOUD_JWT',
+    'BYTEDCLI_USER_CODE_JWT',
+    'CODEBASE_CLI_USER_JWT',
+    'AIME_USER_CLOUD_JWT',
+    'CLOUD_JWT',
+    ...Object.values(BYTECLOUD_USER_JWT_ENV_BY_SITE),
+  ]);
+  for (const key of Object.keys(parsed)) {
+    if (key.startsWith('BOTMUX_IDENTITY_CLOUD_JWT_')) jwtKeys.add(key);
+  }
+  const now = Date.now();
+  for (const key of jwtKeys) {
+    const jwt = parsed[key];
+    if (jwt === undefined) continue;
+    const exp = jwtClaims(jwt)?.exp;
+    if (typeof exp !== 'number' || !Number.isFinite(exp) || exp * 1000 - now <= 40 * 60_000) return true;
   }
   return false;
 }
@@ -222,19 +391,87 @@ export async function resolveDetachedScheduledExecutionIdentity(input: {
   const ctx = resolveRegisteredBackgroundContext(input);
   if (!ctx) return null;
   const strict = () => {
-    const ds=findActiveBySessionId(input.sessionId);
-    const row=ds?.session ?? sessionStore.getOwnedSession(input.sessionId);
-    let live:BotConfig|undefined;
-    try { live=getBot(ctx.larkAppId).config; } catch { return true; }
-    return bytecloudExportBlocked(input.sessionDataDir, input.sessionId, live.triggerUserAuth) || !!row?.bytecloudBrokerStrict || !!(ds && bytedcliSessionWasStrict(ds));
+    const ds = findActiveBySessionId(input.sessionId);
+    const row = ds?.session ?? sessionStore.getOwnedSession(input.sessionId);
+    let live: BotConfig | undefined;
+    try { live = getBot(ctx.larkAppId).config; } catch { return true; }
+    return bytecloudExportBlocked(input.sessionDataDir, input.sessionId, live.triggerUserAuth)
+      || !!row?.bytecloudBrokerStrict
+      || !!(ds && bytedcliSessionWasStrict(ds));
   };
-  if(input.tool!=='lark-cli' && strict())return null;
+  if (input.tool !== 'lark-cli' && strict()) return null;
   const turnId = `background:${ctx.job.id}`;
   const referenceTool = input.tool === 'codebase' || input.tool === 'bitscli' ? 'bytedcli' : input.tool;
-  const current = () => recallProvenIdentityContent(input.sessionDataDir, input.sessionId, turnId, input.tool);
+  const current = (tool: DetachedIdentityRouteTool = input.tool) =>
+    recallProvenIdentityContent(input.sessionDataDir, input.sessionId, turnId, tool);
+  const safeConfig = (): BotConfig => strict()
+    ? {
+        ...ctx.botConfig,
+        triggerUserAuth: {
+          ...ctx.botConfig.triggerUserAuth,
+          enabled: true,
+          tools: ['lark-cli' as const],
+          capabilities: ['lark-user' as const],
+        },
+      }
+    : ctx.botConfig;
+  const expectedFor = (tool: DetachedIdentityRouteTool): ToolCredentialDecision => {
+    const config = safeConfig();
+    const policy = strict() ? normalizeToolIdentityPolicy(config) : ctx.publicationPolicy;
+    const decision = strict() ? undefined : ctx.frozenDecision;
+    const senderOpenId = strict() ? ctx.job.openId : (ctx.publicationSenderOpenId ?? ctx.job.openId);
+    return platformToolCredentialDecision({
+      larkAppId: ctx.larkAppId,
+      tool: tool === 'codebase' || tool === 'bitscli' ? 'bytedcli' : tool,
+      policy,
+      ...(decision ? { decisionRecord: decision } : {}),
+      ...(senderOpenId ? { senderOpenId } : {}),
+      bindingInstalled: tool === 'lark-cli'
+        && isLarkToolBound(config, input.sessionDataDir, input.sessionId),
+    });
+  };
+  const expectedReference = expectedFor(referenceTool);
+  const expectedRequested = input.tool === referenceTool ? expectedReference : expectedFor(input.tool);
+  for (const expected of [expectedReference, expectedRequested]) {
+    if (expected.mode === 'bound_app' || expected.mode === 'delegated') return null;
+  }
+  const expectedPrincipalOpenId = strict()
+    ? ctx.job.openId
+    : (ctx.publicationSenderOpenId ?? ctx.job.openId);
+  const bodyMatches = (
+    body: string | undefined,
+    requestedTool: DetachedIdentityRouteTool,
+    expected: ToolCredentialDecision,
+  ): boolean => {
+    if (expected.mode === 'host') {
+      if (isHostProvenIdentity(body, { turnId })) return true;
+      // Legacy/cached local bodies carry the principal but not the explicit
+      // host mode; accept them only for the exact principal and turn.
+      const env = body ? parseProvenIdentityEnv(body) : undefined;
+      if (!env || env.BOTMUX_IDENTITY_MODE !== 'local') return false;
+      if (env.BOTMUX_IDENTITY_OPEN_ID !== expectedPrincipalOpenId) return false;
+      return env.BOTMUX_IDENTITY_TURN === undefined || env.BOTMUX_IDENTITY_TURN === turnId;
+    }
+    if (expected.mode === 'managed_user') {
+      return isUsableProvenIdentity(body, { tool: requestedTool, openId: expected.user.openId, turnId })
+        || isKnownDeniedProvenIdentity(body, { openId: expected.user.openId, turnId })
+        || isKnownDeniedProvenIdentity(body, { turnId, allowAnonymous: true });
+    }
+    if (expected.mode === 'denied') return isKnownDeniedProvenIdentity(body, { turnId, allowAnonymous: true });
+    return false;
+  };
+  const usable = (
+    body: string | undefined,
+    requestedTool: DetachedIdentityRouteTool,
+    expected: ToolCredentialDecision,
+  ): boolean => bodyMatches(body, requestedTool, expected)
+    && !cachedIdentityNeedsRefresh(
+      body, expected.mode === 'managed_user' ? expected.user.openId : expectedPrincipalOpenId,
+    );
   // Legacy Lark UATs are opaque (no exp claim); ask the provider each time.
-  if (referenceTool === 'lark-cli' || !current() || cachedIdentityNeedsRefresh(
-    recallProvenIdentityContent(input.sessionDataDir, input.sessionId, turnId, referenceTool), ctx.job.openId)) {
+  if (referenceTool === 'lark-cli'
+    || !usable(current(input.tool), input.tool, expectedRequested)
+    || !usable(current(referenceTool), referenceTool, expectedReference)) {
     const flightKey = JSON.stringify([input.sessionDataDir, ctx.job.id]);
     let pending = inFlightPublishes.get(flightKey);
     if (!pending) {
@@ -242,12 +479,31 @@ export async function resolveDetachedScheduledExecutionIdentity(input: {
         if (!backgroundContextStillValid(input, ctx)) return;
         noteSenderUnionId(ctx.larkAppId, ctx.job.openId, ctx.job.unionId);
         try {
-          const safeConfig = strict() ? {...ctx.botConfig,triggerUserAuth:{...ctx.botConfig.triggerUserAuth,
-            enabled:true,tools:['lark-cli' as const],capabilities:['lark-user' as const]}} : ctx.botConfig;
-          if(input.tool!=='lark-cli' && strict())return;
-          const outcomes = await publishTurnCliIdentity({ currentPolicy: () => getBot(ctx.larkAppId).config.triggerUserAuth, botConfig: safeConfig, sessionDataDir: input.sessionDataDir,
-            sessionId: input.sessionId, senderOpenId: ctx.job.openId,
-            locale: localeForBot(ctx.larkAppId), turnId, storageModel: 'proven' });
+          const config = safeConfig();
+          if (input.tool !== 'lark-cli' && strict()) return;
+          const policy = strict() ? normalizeToolIdentityPolicy(config) : ctx.publicationPolicy;
+          const decision = strict() ? undefined : ctx.frozenDecision;
+          const senderOpenId = strict() ? ctx.job.openId : (ctx.publicationSenderOpenId ?? ctx.job.openId);
+          const outcomes = await publishTurnCliIdentity({
+            currentPolicy: () => getBot(ctx.larkAppId).config.triggerUserAuth,
+            botConfig: config,
+            policy,
+            ...(decision ? { decision } : {}),
+            sessionSandbox: ctx.session.sandbox,
+            sessionDataDir: input.sessionDataDir,
+            sessionId: input.sessionId,
+            senderOpenId,
+            locale: localeForBot(ctx.larkAppId),
+            turnId,
+            storageModel: 'proven',
+            privateChat: ctx.ds?.chatType === 'p2p',
+            ...(ctx.ownerFallback ? {
+              validateBeforeWrite: () =>
+                getOwnerOpenId(ctx.larkAppId) === ctx.ownerFallback
+                && canOperate(ctx.larkAppId, ctx.chatId, ctx.ownerFallback!)
+                && backgroundContextStillValid(input, ctx),
+            } : {}),
+          });
           clearRestoredLapses({ appId: ctx.larkAppId, taskId: ctx.taskId, openId: ctx.job.openId, outcomes });
         } finally {
           // This cache is disposable, never an admitted ordinary message turn.
@@ -276,7 +532,10 @@ export async function resolveDetachedScheduledExecutionIdentity(input: {
     cleanupBackgroundJobHome(ctx.job.id);
     return null;
   }
-  if(input.tool!=='lark-cli' && strict())return null;
-  const env = current();
-  return env ? { larkAppId: ctx.larkAppId, identityTurnId: ctx.job.turnId, env } : null;
+  if (input.tool !== 'lark-cli' && strict()) return null;
+  const env = current(input.tool);
+  if (!env
+    || !usable(current(input.tool), input.tool, expectedRequested)
+    || !usable(current(referenceTool), referenceTool, expectedReference)) return null;
+  return { larkAppId: ctx.larkAppId, identityTurnId: ctx.job.turnId, env };
 }

@@ -56971,27 +56971,30 @@ async function spawnCliBody(
     const previousCliPid = observed.cliPid;
     const previousBridgeCliPid = bridgeCliPid;
     log(`${label}: resolved real CLI pid ${realPid} under launcher ${launcherPid} (cliId=${cfg.cliId}); rewiring session discovery + bridge`);
-    let published = false;
-    const mismatched = () => !!expectedProcStart && readProcessStartIdentity(realPid) !== expectedProcStart;
     applyAttestedRuntimeIdentityRefinement(() => {
       observed.cliPid = realPid;
       // Per-tick maybeFollowSessionRotationViaPid (bridge 1s poller) reads the
       // module-level bridgeCliPid and re-points to the real CLI's jsonl.
       bridgeCliPid = realPid;
-      published = !publishAttestation ? true
-        : expectedProcStart || statuslineReattach || nativeStatusRelayWitness
-          ? publishLocalProcessAttestation(realPid, undefined, { expectedCliProcStart: expectedProcStart, statuslineReattach, nativeStatusRelayWitness })
-          : publishLocalProcessAttestation(realPid);
-      if (mismatched()) {
-        // The publisher refuses to substitute a replacement's birth. Roll back
-        // the numeric PID rewiring as well; the daemon can retain only the old,
-        // now-mismatched token and therefore fails closed for the replacement.
+    });
+    // Publish the refined binding before the attestation so the daemon never
+    // sees a local_process_attestation stamped with the predecessor's scope.
+    if (typeof refreshActiveRuntimeContract === 'function') refreshActiveRuntimeContract();
+    const published = !publishAttestation ? true
+      : expectedProcStart || statuslineReattach || nativeStatusRelayWitness
+        ? publishLocalProcessAttestation(realPid, undefined, { expectedCliProcStart: expectedProcStart, statuslineReattach, nativeStatusRelayWitness })
+        : publishLocalProcessAttestation(realPid);
+    if (expectedProcStart && readExpectedProcStart(realPid) !== expectedProcStart) {
+      // The publisher refuses to substitute a replacement's birth. Roll back
+      // the numeric PID rewiring as well; the daemon can retain only the old,
+      // now-mismatched token and therefore fails closed for the replacement.
+      applyAttestedRuntimeIdentityRefinement(() => {
         observed.cliPid = previousCliPid;
         bridgeCliPid = previousBridgeCliPid;
-      }
-    });
-    if (typeof refreshActiveRuntimeContract === 'function') refreshActiveRuntimeContract();
-    if (mismatched()) return false;
+      });
+      if (typeof refreshActiveRuntimeContract === 'function') refreshActiveRuntimeContract();
+      return false;
+    }
     // Attest the process that actually runs TRAE, not a launcher layer that
     // may exit before the CLI does.
     return published;
@@ -57545,9 +57548,9 @@ async function spawnCliBody(
           // Same pair applyResolvedCliPid keeps in step: a launch-payload binding
           // may already have pointed the bridge pid at a layer above this leaf.
           bridgeCliPid = realPid;
-          publishLocalProcessAttestation(realPid);
         });
         if (typeof refreshActiveRuntimeContract === 'function') refreshActiveRuntimeContract();
+        publishLocalProcessAttestation(realPid);
       },
       schedule: (fn, ms) => { setTimeout(fn, ms); },
     });
@@ -57582,9 +57585,9 @@ async function spawnCliBody(
           (backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend).cliPid = realPid;
           (backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend).cliCwd = cfg.workingDir;
           bridgeCliPid = realPid;
-          codexOwnershipAttestationPending = !publishLocalProcessAttestation(realPid);
         });
         if (typeof refreshActiveRuntimeContract === 'function') refreshActiveRuntimeContract();
+        codexOwnershipAttestationPending = !publishLocalProcessAttestation(realPid);
       },
       schedule: (fn, ms) => { setTimeout(fn, ms); },
     });

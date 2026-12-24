@@ -722,7 +722,7 @@ describe('unattended turns (scheduled and background)', () => {
     });
     afterEach(() => { __setPlatformCredentialDepsForTest(null); platformRequest.mockRestore(); });
     const futureJwt = (seconds = 3600) =>
-      `h.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + seconds })).toString('base64url')}.s`;
+      `h.${Buffer.from(JSON.stringify({ region: 'cn', exp: Math.floor(Date.now() / 1000) + seconds })).toString('base64url')}.s`;
     const offer = (published: (tool: string) => string | undefined, publishedTurnId = TURN) => offerAuthorizationAtCreation({
       botConfig: { larkAppId: 'cli_bot', larkAppSecret: 's', brand: 'feishu', larkToolBinding: true,
         triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, credentialSource: 'auto', capabilities: ['bytecloud'] }) } as any,

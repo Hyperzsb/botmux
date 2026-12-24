@@ -48479,7 +48479,7 @@ function forkAdoptWorkerUnmetered(
     executionCapacityReceipt.token, workerGeneration, executionCapacityReceipt.ownerEpoch);
   let worker: ChildProcess;
   try {
-    worker = spawnWorker({
+    worker = (workerSpawnerImpl ?? spawnWorker)({
     distDir: join(__dirname, '..'),
     cwd: adoptCwd,
     execArgv: workerForkExecArgv(),

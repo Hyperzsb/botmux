@@ -299,13 +299,13 @@ export function selectToolCredential(input: ToolCredentialInput): ToolCredential
     };
   }
 
-  const governed = policy.perTurnTools.includes(tool);
-  if (input.authority === 'delegated' && governed) {
+  // Delegated turns are scoped by the signed grant for EVERY tool, governed
+  // or not (plan §3.2 rule 4, U6). An ungoverned tool is not an invitation to
+  // fall back to the fixed bot user, the session principal, or host: exclusion
+  // from the grant is a delegated denial. The managed binding transport for
+  // lark-cli was already resolved above and re-checks the grant itself.
+  if (input.authority === 'delegated') {
     const grant = input.delegatedGrant;
-    // A governed tool excluded from the grant is delegated-denied (grant
-    // exclusion means denial, never host — plan §3.2 rule 4). An UNGOVERNED
-    // tool is not claimed by the delegation at all: it keeps its independent
-    // baseline, exactly as the per-tool evaluation requires.
     if (!grant) return { mode: 'denied', reason: 'missing_provenance', source: 'delegated' };
     return {
       mode: 'delegated',
@@ -316,9 +316,8 @@ export function selectToolCredential(input: ToolCredentialInput): ToolCredential
     };
   }
 
-  // Exclusion skips this ordinary assignment only. Delegated grant scope is
-  // handled above and remains a denial; independent sender/fixed policies
-  // still apply below.
+  // Exclusion skips this ordinary assignment only. Independent sender/fixed
+  // policies still apply below.
   if (assignmentApplies && input.turn?.user) {
     const source = input.turn.source;
     return {

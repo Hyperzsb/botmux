@@ -389,6 +389,7 @@ describe("crash-loop diagnostic terminal (daemon 'claude_exit' handler)", () => 
       replyDelivery: 'send',
       triggerUserAuth: null,
       codexRpcInput: false, traexAutoModel: null, startupCommands: null, launchShell: null,
+      identityTools: null,
       statuslineLaunchGen: expect.any(String),
     });
     expect(worker.send).toHaveBeenCalledWith({ type: 'park_diagnostic' });

@@ -13038,11 +13038,11 @@ describe('forkWorker session.workingDir back-fill (cross-bot inherit enabler)', 
 describe('ordinary-turn recovery admission (scheduled turns, type-ahead)', () => {
   const SCHEDULED_TURN = 'schedule:abcdef12:11111111-2222-3333-4444-555555555555';
 
-  async function bootClaudeSession(prepareRawInputTurn?: () => Promise<void>) {
+  async function bootClaudeSession(prepareRawInputTurnOverride?: () => Promise<void>) {
     vi.useFakeTimers();
     vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'claude-code', providerRecovery: { enabled: true } }));
     const sessionReply = vi.fn(async () => 'om_card');
-    const prepareRawInputTurn = vi.fn(async () => undefined);
+    const prepareRawInputTurn = vi.fn(prepareRawInputTurnOverride ?? (async () => undefined));
     initWorkerPool({
       sessionReply,
       getSessionWorkingDir: () => REPO,

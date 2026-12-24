@@ -124,6 +124,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   getActiveSessionsRegistry: vi.fn(() => activeRegistryMock),
   isRelayableRealSession: vi.fn((ds: any) => !!ds?.worker || !!ds?.session?.cliId || !!ds?.session?.lastCliInput),
   isDisposableCommandScratch: vi.fn(() => true),
+  codexAppCleanInputAcceptedForSession: vi.fn(() => false),
   closeSession: (...a: any[]) => closeWorkerSessionMock(...a),
   promoteQueuedActivationTail: vi.fn(() => false),
   withActiveSessionKeyLock: vi.fn(async (_map: Map<string, any>, _key: string, action: () => any) => action()),

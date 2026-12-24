@@ -27,6 +27,7 @@ import {
 } from '../platform/credential-grant-client.js';
 import { resolveUnionIdFromOpenId } from '../im/lark/client.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
+import { BYTECLOUD_USER_JWT_ENV_BY_SITE, BYTECLOUD_USER_SITES, type ByteCloudUserSite } from '../utils/bytecloud-sites.js';
 import { logger } from '../utils/logger.js';
 import { recordIdentity } from '../im/lark/identity-cache.js';
 import { recordPerson, personOf } from '../services/person-directory.js';
@@ -229,6 +230,33 @@ async function lookupUnionId(larkAppId: string, openId: string, key: string, gen
   return null;
 }
 
+/** The credential partition a site-labelled larkdev JWT must claim, mirroring
+ *  the wrapper's site routing in `cli-identity.ts`. */
+const LARKDEV_SITE_JWT_REGION: Record<ByteCloudUserSite, BytedcliRegion> = {
+  cn: 'cn',
+  'i18n-tt': 'i18n',
+  'i18n-bd': 'i18nbd',
+  'eu-ttp': 'i18n',
+  'us-ttp': 'tx',
+};
+
+/** Expiry (ms) of a well-formed, unexpired site JWT that claims this site's
+ *  partition; undefined when malformed, mislabelled, expired or without `exp`. */
+export function larkdevSiteJwtExpiry(
+  site: ByteCloudUserSite,
+  jwt: string | undefined,
+  now: number,
+): number | undefined {
+  if (!jwt) return undefined;
+  const parts = jwt.split('.');
+  if (parts.length !== 3 || !parts.every(part => part.length > 0 && /^[A-Za-z0-9_-]+$/.test(part))) return undefined;
+  const claims = jwtClaims(jwt);
+  if (!claims || claims.region !== LARKDEV_SITE_JWT_REGION[site]) return undefined;
+  if (typeof claims.exp !== 'number' || !Number.isFinite(claims.exp)) return undefined;
+  const expiresAt = claims.exp * 1_000;
+  return expiresAt > now ? expiresAt : undefined;
+}
+
 /**
  * Grant variables → identity. The client already enforces the per-tool
  * allow-list, but the identity file is the last stop before a wrapper execs a
@@ -260,15 +288,15 @@ function toIdentity(
   }
   if (tool === 'larkdev') {
     const cloudJwts: LarkdevIdentity['cloudJwts'] = {};
-    const keys = {
-      cn: 'BYTECLOUD_CLI_API_JWT_TOKEN_CN',
-      'i18n-tt': 'BYTECLOUD_CLI_API_JWT_TOKEN_I18N_TT',
-      'i18n-bd': 'BYTECLOUD_CLI_API_JWT_TOKEN_I18N_BD',
-      'eu-ttp': 'BYTECLOUD_CLI_API_JWT_TOKEN_EU_TTP',
-      'us-ttp': 'BYTECLOUD_CLI_API_JWT_TOKEN_US_TTP',
-    } as const;
-    for (const site of Object.keys(keys) as Array<keyof typeof keys>) {
-      if (nonEmpty(variables[keys[site]])) cloudJwts[site] = variables[keys[site]];
+    for (const site of BYTECLOUD_USER_SITES) {
+      const key = BYTECLOUD_USER_JWT_ENV_BY_SITE[site];
+      const jwt = variables[key];
+      if (!nonEmpty(jwt)) continue;
+      if (larkdevSiteJwtExpiry(site, jwt, now) === undefined) {
+        logger.warn(`[trigger-user-auth] platform larkdev grant: ${key} is not a live ${site} JWT; dropped`);
+        continue;
+      }
+      cloudJwts[site] = jwt;
     }
     return Object.keys(cloudJwts).length ? { tool, cloudJwts } : null;
   }

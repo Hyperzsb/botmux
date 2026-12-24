@@ -29,15 +29,31 @@ describe('Bot document delivery eligibility', () => {
     expect(enabled({ triggerUserAuth: mixed, larkBotDocumentDelivery: true, larkToolBinding: true })).toBe(true);
   });
 
-  it('stays dormant when a fixed, invalid, delegated or frozen decision claims lark-cli (R1)', () => {
-    const bot = { triggerUserAuth: mixed, larkBotDocumentDelivery: true, larkToolBinding: true };
+  it('rejects static and frozen claims that own lark-cli (R1) while preserving delegated-human delivery', () => {
+    const bot: any = { triggerUserAuth: mixed, larkBotDocumentDelivery: true, larkToolBinding: true };
     const fixed = { larkAppId: 'cli_bot', openId: 'ou_fixed', unionId: 'on_fixed' };
+    // Static fixed user or invalid assignment claiming lark-cli must not fall
+    // back to host-side bot document delivery; a fixed user scoped elsewhere is fine.
     expect(enabled({ ...bot, toolIdentity: { user: fixed, tools: ['lark-cli'], credentialSource: 'local' } })).toBe(false);
     expect(enabled({ ...bot, toolIdentity: { user: fixed, tools: ['bytedcli'], credentialSource: 'local' } })).toBe(true);
     expect(enabled({ ...bot, toolIdentityInvalid: 'foreign_app' })).toBe(false);
-    expect(enabled(bot, { delegated: true })).toBe(false);
-    expect(enabled(bot, { frozenDecision: { mode: 'managed_user', source: 'sender', user: { openId: 'ou_sender' }, tools: ['lark-cli'] } })).toBe(false);
-    expect(enabled(bot, { frozenDecision: { mode: 'host', source: 'none', tools: ['lark-cli', 'bytedcli'] } })).toBe(true);
+    // Frozen non-host decisions that claim lark-cli are rejected.
+    expect(enabled(bot, {
+      frozenDecision: { mode: 'managed_user', source: 'sender', tools: ['lark-cli'], user: { openId: 'ou_requester' } },
+    })).toBe(false);
+    // A frozen host choice for lark-cli keeps native delivery available.
+    expect(enabled(bot, {
+      frozenDecision: { mode: 'host', source: 'none', tools: ['lark-cli'] },
+    })).toBe(true);
+    // Delegated-human delivery stays available, and a frozen delegated record
+    // is honoured only while the live delegation is present.
+    expect(enabled(bot, { delegated: true })).toBe(true);
+    const delegated = { mode: 'delegated', source: 'none', tools: ['lark-cli'] } as const;
+    expect(enabled(bot, { delegated: true, frozenDecision: delegated })).toBe(true);
+    expect(enabled(bot, { delegated: false, frozenDecision: delegated })).toBe(false);
+    expect(enabled(bot, {
+      delegated: true, frozenDecision: { mode: 'managed_user', source: 'sender', tools: ['lark-cli'], user: { openId: 'ou_x' } },
+    })).toBe(false);
     expect(enabled({ ...bot, larkBotDocumentDelivery: false }, { delegated: true })).toBe(false);
   });
 });

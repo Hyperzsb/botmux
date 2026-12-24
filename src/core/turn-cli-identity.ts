@@ -85,6 +85,7 @@ import { allowsPersonalIdentityForTurn, isUnattendedIdentityTurnId, isWebhookCre
 export { withDecisionBaseline };
 import { trackBytedcliIdentityRenewal } from './bytedcli-identity-renewal.js';
 import { writeProvenPlatformLarkIdentity } from './platform-lark-identity-renewal.js';
+import { writeProvenPlatformLarkdevIdentity } from './platform-larkdev-identity-renewal.js';
 import { GRANT_WAIT_CAP_MS } from '../platform/credential-grant-budget.js';
 import { BYTEDCLI_OVERSEAS_REGIONS, type BytedcliGrantRegion, type BytedcliIdentityRegion, type BytedcliOverseasRegion } from '../platform/bytedcli-grant-regions.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
@@ -474,9 +475,17 @@ async function publishTurnCliIdentityNow(
     args.afterPublication?.([], true);
     return publicationTools.map(tool => ({ tool, state: 'off' as const }));
   }
+  const rejected = settled.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+  if (rejected) {
+    // A parallel tool's failure must not leave sibling writes or the active
+    // turn pin behind: undo only this publication's own writes, run the
+    // caller's failure hook, then surface the original error.
+    rollbackOwnedPublication(args);
+    args.afterPublication?.([], true);
+    throw rejected.reason;
+  }
   for (const result of settled) {
-    if (result.status === 'rejected') throw result.reason;
-    outcomes.push(result.value);
+    if (result.status === 'fulfilled') outcomes.push(result.value);
   }
   try {
     args.afterPublication?.(outcomes, false);
@@ -844,7 +853,7 @@ async function publishDelegated(tool: TriggerUserAuthTool, args: PublishTurnIden
       principalOpenId: targetOpenId,
       credentialOpenId: user.credentialOpenId,
       unionId: user.unionId,
-      credentialSource: source,
+      credentialSource: platformGrant ? 'platform' : 'local',
       delegated: user,
       policy,
       sessionDataDir,
@@ -969,7 +978,7 @@ async function publishOne(
         botConfig, sessionSandbox, tool,
         principalOpenId: senderOpenId, credentialOpenId: senderOpenId,
         ...(unionId ? { unionId } : {}),
-        credentialSource: source,
+        credentialSource: platformGrant ? 'platform' : 'local',
         policy,
         sessionDataDir, sessionId, locale, privateChat: linkAllowed, turnId,
         ...(validateBeforeWrite ? { validateBeforeWrite } : {}),
@@ -1104,6 +1113,10 @@ function writeProvenPlatformIdentity(
   const { sessionDataDir, sessionId, turnId, senderOpenId } = context;
   if (identity.tool === 'lark-cli' && !('mode' in identity) && !isUnattendedIdentityTurnId(turnId)) {
     writeProvenPlatformLarkIdentity(context, identity, grant);
+    return;
+  }
+  if (identity.tool === 'larkdev' && !('mode' in identity) && !isUnattendedIdentityTurnId(turnId)) {
+    writeProvenPlatformLarkdevIdentity(context, identity, grant);
     return;
   }
   if (identity.tool !== 'bytedcli' || 'mode' in identity
@@ -1785,7 +1798,7 @@ async function runLocalTransientRetry(
         principalOpenId: entry.principalOpenId,
         credentialOpenId: entry.credentialOpenId,
         ...(entry.unionId ? { unionId: entry.unionId } : {}),
-        credentialSource: entry.credentialSource,
+        credentialSource: 'local',
         ...(entry.delegated ? { delegated: entry.delegated } : {}),
         policy: entry.policy,
         sessionDataDir: entry.sessionDataDir,
@@ -1897,7 +1910,7 @@ async function runTransientRetry(
         principalOpenId: entry.principalOpenId,
         credentialOpenId: entry.credentialOpenId,
         ...(entry.unionId ? { unionId: entry.unionId } : {}),
-        credentialSource: entry.credentialSource,
+        credentialSource: 'platform',
         ...(entry.delegated ? { delegated: entry.delegated } : {}),
         policy: entry.policy,
         sessionDataDir: entry.sessionDataDir,

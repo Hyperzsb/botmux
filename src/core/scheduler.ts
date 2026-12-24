@@ -701,6 +701,14 @@ export function backgroundExecutions(appId: string, sessionId: string): import('
   return authorityStore.backgroundExecutions(appId, sessionId);
 }
 
+export function backgroundExecutionsIncludingRetired(
+  appId: string,
+  sessionId: string,
+): Array<{ job: import('./background-execution-policy.js').BackgroundExecutionRegistration; retired: boolean }> {
+  if (authorityUnavailable || !authorityStore || !authorityStore.isInitialized(appId)) return [];
+  return authorityStore.backgroundExecutionsIncludingRetired(appId, sessionId);
+}
+
 export function revokeBackgroundExecution(id: string): void {
   if (authorityUnavailable || !authorityStore) throw new Error('schedule_authority_unavailable');
   authorityStore.revokeBackgroundExecution(id);

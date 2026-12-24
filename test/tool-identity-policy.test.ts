@@ -370,7 +370,7 @@ describe('selectToolCredential (per-tool frozen decision)', () => {
     expect(d).toEqual({ mode: 'managed_user', source: 'task', user: ALICE, credentialSource: 'auto' });
   });
 
-  it('delegated grants are retained as-is; a governed tool excluded from the grant is denied, an ungoverned one stays native', () => {
+  it('delegated grants are retained as-is; any tool excluded from the grant is denied', () => {
     const grant = { grantRef: 'grant-1', permitted: true, tools: ['lark-cli', 'bytedcli'] as const };
     const p = policy({ triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, tools: ['lark-cli', 'bytedcli'] }) ?? undefined });
     expect(selectToolCredential({ larkAppId: APP, tool: 'bytedcli', authority: 'delegated', policy: p, delegatedGrant: grant }))
@@ -380,8 +380,9 @@ describe('selectToolCredential (per-tool frozen decision)', () => {
       .toMatchObject({ mode: 'delegated', permitted: false });
     expect(selectToolCredential({ larkAppId: APP, tool: 'bytedcli', authority: 'delegated', policy: p, delegatedGrant: { ...grant, permitted: false } }))
       .toMatchObject({ mode: 'delegated', permitted: false });
-    // an ungoverned tool outside the grant is not claimed by the delegation
-    expect(selectToolCredential({ larkAppId: APP, tool: 'larkdev', authority: 'delegated', policy: p, delegatedGrant: grant }).mode).toBe('host');
+    // an ungoverned tool outside the grant is still scoped out by the delegation
+    expect(selectToolCredential({ larkAppId: APP, tool: 'larkdev', authority: 'delegated', policy: p, delegatedGrant: grant }))
+      .toMatchObject({ mode: 'delegated', permitted: false });
     // a governed tool with no usable grant is denied
     expect(selectToolCredential({ larkAppId: APP, tool: 'bytedcli', authority: 'delegated', policy: p }))
       .toEqual({ mode: 'denied', reason: 'missing_provenance', source: 'delegated' });

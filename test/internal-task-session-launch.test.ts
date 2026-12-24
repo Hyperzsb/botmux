@@ -31,6 +31,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   }),
   isRelayableRealSession: (ds: any) => !!ds?.worker,
   isDisposableCommandScratch: () => false,
+  codexAppCleanInputAcceptedForSession: vi.fn(() => false),
   getActiveSessionsRegistry: vi.fn(() => undefined),
   closeSession: vi.fn(async () => ({ ok: true })),
 }));

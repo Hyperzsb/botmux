@@ -120,6 +120,10 @@ const granted = (tool: 'lark-cli' | 'bytedcli') => ({
       : { BYTEDCLI_USER_CLOUD_JWT: 'cloud-jwt', BYTEDCLI_USER_CODE_JWT: 'code-jwt' },
   },
 });
+function siteJwt(region: string, expOffsetSec = 3_600): string {
+  const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  return `${part({ alg: 'RS256' })}.${part({ region, exp: Math.floor(Date.now() / 1000) + expOffsetSec })}.sig`;
+}
 const scopeSelector = { platformUrl: BINDING.platformUrl, appId: APP, openId: ALICE };
 const REQUIRED_SCOPE = 'im:message.group_msg:get_as_user';
 
@@ -565,7 +569,7 @@ describe('delegated identity (signed cross-bot dispatch)', () => {
     larkHomes.set('ou_requester', '/homes/requester');
     bytedcliJwts.set('ou_requester', { cloudJwt: 'local-requester' });
     const out = await publishDelegated(['lark-cli', 'bytedcli'], { enabled: true, tools: ['lark-cli', 'bytedcli'], credentialSource: 'platform' });
-    expect(out.filter(o => o.state !== 'off').map(o => o.state)).toEqual(['needs-authorization', 'needs-authorization']);
+    expect(out.filter(o => o.state !== 'off').map(o => o.state)).toEqual(['needs-authorization', 'needs-authorization', 'needs-authorization']);
     expect(resolveLarkCliHomeForTurn).not.toHaveBeenCalled();
     expect(read('bytedcli')).not.toContain('local-requester');
     expect(read('bytedcli')).toContain("BOTMUX_IDENTITY_MODE='denied'");
@@ -709,16 +713,32 @@ describe('regional tools with platform grants', () => {
   });
 
   it('publishes only the larkdev sites granted to this human', async () => {
+    const aliceBd = siteJwt('i18nbd');
     grantResponse = { ok: true, value: {
       tool: 'larkdev', unionId: 'on_alice', expiresAt: Date.now() + 60_000,
-      variables: { BYTECLOUD_CLI_API_JWT_TOKEN_I18N_BD: 'alice-bd' },
+      variables: { BYTECLOUD_CLI_API_JWT_TOKEN_I18N_BD: aliceBd },
     } };
     const out = await publish(botConfig({ enabled: true, tools: ['larkdev'], credentialSource: 'platform' }), ALICE);
     expect(out.find(o => o.tool === 'larkdev')?.state).toBe('user');
     const body = readFileSync(sessionIdentityPath(dir, SESSION, 'larkdev'), 'utf8');
-    expect(body).toContain("BYTECLOUD_CLI_API_JWT_TOKEN_I18N_BD='alice-bd'");
+    expect(body).toContain(`BYTECLOUD_CLI_API_JWT_TOKEN_I18N_BD='${aliceBd}'`);
     expect(body).not.toContain('BYTECLOUD_CLI_API_JWT_TOKEN_CN=');
     expect(grantCalls[0]).toMatchObject({ tool: 'larkdev', unionId: 'on_alice' });
+  });
+
+  it('drops larkdev site JWTs that are expired or claim another region', async () => {
+    const expired = siteJwt('i18nbd', -60);
+    const mislabelled = siteJwt('tx');
+    grantResponse = { ok: true, value: {
+      tool: 'larkdev', unionId: 'on_alice', expiresAt: Date.now() + 60_000,
+      variables: { BYTECLOUD_CLI_API_JWT_TOKEN_I18N_BD: expired, BYTECLOUD_CLI_API_JWT_TOKEN_CN: mislabelled },
+    } };
+    const out = await publish(botConfig({ enabled: true, tools: ['larkdev'], credentialSource: 'platform' }), ALICE);
+    expect(out.find(o => o.tool === 'larkdev')?.state).toBe('unavailable');
+    const body = readFileSync(sessionIdentityPath(dir, SESSION, 'larkdev'), 'utf8');
+    expect(body).toContain("BOTMUX_IDENTITY_MODE='denied'");
+    expect(body).not.toContain(expired);
+    expect(body).not.toContain(mislabelled);
   });
 
   it('keeps an unscoped platform JWT unscoped and publishes its Codebase companion', async () => {

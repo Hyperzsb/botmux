@@ -48,9 +48,10 @@ import { clearLarkToolDelegations } from './lark-tool-delegation.js';
 import { GIT_CONFIG_PAIR_ENV_KEY, isCliIdentityPath, ONCALL_BYTEDCLI_TRACE_BIN_ENV } from '../utils/child-env.js';
 import { resolveEntrySpawn, isStandaloneBinary } from './self-spawn.js';
 import type { IdentityStorageModel } from './lark-tool-binding.js';
-import { capabilityOn, capabilitiesOf, type TriggerUserAuthCapability as Capability, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
+import { capabilityOn, capabilitiesOf, type IdentityRouteTool, type TriggerUserAuthCapability as Capability, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import {
   BYTECLOUD_USER_JWT_ENV_BY_SITE,
+  BYTECLOUD_USER_SITES,
   type ByteCloudUserSite,
 } from '../utils/bytecloud-sites.js';
 import { isUsableOpenId } from '../utils/user-token.js';
@@ -1234,39 +1235,127 @@ export function renderIdentityEnv(identity: CliIdentity): string {
 }
 
 /** Parse the single-quoted KEY='value' lines emitted by renderIdentityEnv.
- *  Malformed lines fail closed so a truncated or hand-edited body can never
- *  satisfy a usability check. */
-function parseProvenIdentityEnv(body: string): Record<string, string> | undefined {
+ *  Values may span lines (the denial message does), and quotes inside values
+ *  use shell `'\''` escaping. Malformed input fails closed so a truncated or
+ *  hand-edited body can never satisfy a usability check. */
+export function parseProvenIdentityEnv(body: string): Record<string, string> | undefined {
   const env: Record<string, string> = {};
-  for (const line of body.split('\n')) {
-    if (line === '' || line.startsWith('#')) continue;
-    const eq = line.indexOf('=');
-    if (eq <= 0) return undefined;
-    const key = line.slice(0, eq);
+  let i = 0;
+  while (i < body.length) {
+    if (body[i] === '\n') { i++; continue; }
+    if (body[i] === '#') {
+      const newline = body.indexOf('\n', i);
+      if (newline === -1) break;
+      i = newline + 1;
+      continue;
+    }
+    const eq = body.indexOf('=', i);
+    if (eq <= i) return undefined;
+    const key = body.slice(i, eq);
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) return undefined;
-    const raw = line.slice(eq + 1);
-    if (raw.length < 2 || !raw.startsWith("'") || !raw.endsWith("'")) return undefined;
-    if (key in env) continue;
-    env[key] = raw.slice(1, -1).replaceAll("'\\''", "'");
+    if (body[eq + 1] !== "'") return undefined;
+    let value = '';
+    let j = eq + 2;
+    let closed = false;
+    while (j < body.length) {
+      if (body[j] !== "'") { value += body[j++]; continue; }
+      if (body[j + 1] === '\\' && body[j + 2] === "'" && body[j + 3] === "'") {
+        value += "'";
+        j += 4;
+        continue;
+      }
+      closed = true;
+      j++;
+      break;
+    }
+    if (!closed) return undefined;
+    if (j < body.length && body[j] !== '\n') return undefined;
+    if (!(key in env)) env[key] = value;
+    i = j < body.length ? j + 1 : j;
   }
   return env;
 }
 
-function usableJwt(jwt: string | undefined, now: number, allowExpired: boolean): boolean {
+function jwtShaped(jwt: string | undefined): jwt is string {
   if (!jwt) return false;
-  if (allowExpired) return true;
+  const parts = jwt.split('.');
+  return parts.length === 3 && parts.every(part => part.length > 0 && /^[A-Za-z0-9_-]+$/.test(part));
+}
+
+function usableJwt(
+  jwt: string | undefined,
+  now: number,
+  allowExpired: boolean,
+  expectedRegion?: string,
+): boolean {
+  if (!jwtShaped(jwt)) return false;
   const claims = jwtClaims(jwt);
-  return !!claims && typeof claims.exp === 'number' && Number.isFinite(claims.exp) && claims.exp * 1000 > now;
+  if (!claims || typeof claims.exp !== 'number' || !Number.isFinite(claims.exp)) return false;
+  if (expectedRegion !== undefined && claims.region !== expectedRegion) return false;
+  return allowExpired || claims.exp * 1000 > now;
+}
+
+/** The credential partition a site-labelled token must claim. */
+const SITE_JWT_REGION: Record<ByteCloudUserSite, BytedcliRegion> = {
+  cn: 'cn',
+  'i18n-tt': 'i18n',
+  'i18n-bd': 'i18nbd',
+  'eu-ttp': 'i18n',
+  'us-ttp': 'tx',
+};
+
+/** A user-home identity is usable when its HOME exists as a directory. */
+function usableLarkCliHome(home: string | undefined): boolean {
+  if (!home) return false;
+  try {
+    return statSync(home).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 export interface UsableProvenIdentityOptions {
-  tool: TriggerUserAuthTool;
+  tool: IdentityRouteTool;
   openId: string;
   turnId?: string;
   now?: number;
   /** Renewal probes need to recognize a published identity whose JWT has
    *  already expired so they can reacquire it; readiness still checks expiry. */
   allowExpired?: boolean;
+  /** The ByteCloud site a call is about to use. When set, the identity must
+   *  carry an unexpired, correctly-partitioned JWT for that exact site. */
+  site?: ByteCloudUserSite;
+}
+
+/** Whether a body is a principal-stamped refusal for the same person/turn.
+ *  Callers may preserve such a refusal but must never treat it as a grant or
+ *  fall back to another identity. */
+export function isKnownDeniedProvenIdentity(
+  body: string | undefined,
+  opts: { openId?: string; turnId?: string; allowAnonymous?: boolean },
+): boolean {
+  if (!body) return false;
+  const env = parseProvenIdentityEnv(body);
+  if (!env || env[MODE_VAR] !== 'denied') return false;
+  if (opts.openId !== undefined) {
+    if (!isUsableOpenId(opts.openId) || env[OPEN_ID_VAR] !== opts.openId) return false;
+  } else if (!opts.allowAnonymous || env[OPEN_ID_VAR] !== undefined) return false;
+  if (opts.turnId !== undefined && env[TURN_VAR] !== opts.turnId) return false;
+  return true;
+}
+
+/** Whether a body is the explicit native-execution record a scheduled
+ *  automatic turn publishes for a tool it decided to run as the host. It
+ *  carries no principal and is only valid for the turn it names. */
+export function isHostProvenIdentity(
+  body: string | undefined,
+  opts: { turnId?: string } = {},
+): boolean {
+  if (!body) return false;
+  const env = parseProvenIdentityEnv(body);
+  if (!env || env[MODE_VAR] !== 'host' || env[OPEN_ID_VAR] !== undefined) return false;
+  if (opts.turnId !== undefined && env[TURN_VAR] !== opts.turnId) return false;
+  return true;
 }
 
 /**
@@ -1288,32 +1377,47 @@ export function isUsableProvenIdentity(
   const mode = env[MODE_VAR];
   const now = opts.now ?? Date.now();
   const allowExpired = opts.allowExpired === true;
+  const siteJwtUsable = (site: ByteCloudUserSite): boolean => usableJwt(
+    env[BYTECLOUD_USER_JWT_ENV_BY_SITE[site]], now, allowExpired, SITE_JWT_REGION[site],
+  );
   switch (opts.tool) {
     case 'lark-cli': {
       if (mode === 'user') {
         return !!env.LARKSUITE_CLI_APP_ID && !!env.LARKSUITE_CLI_USER_ACCESS_TOKEN;
       }
       if (mode === 'user-home') {
-        const home = env[HOME_VAR];
-        if (!home) return false;
-        try { return statSync(home).isDirectory(); } catch { return false; }
+        return usableLarkCliHome(env[HOME_VAR]);
       }
       return false;
     }
     case 'bytedcli': {
       if (mode !== 'user' && mode !== 'bytedcli-user') return false;
       if (mode === 'bytedcli-user' && env.BYTECLOUD_AUTH_AS !== 'user') return false;
-      const jwts = [
-        env.BYTEDCLI_USER_CLOUD_JWT,
-        ...Object.values(BYTECLOUD_USER_JWT_ENV_BY_SITE).map(key => env[key]),
-        ...Object.values(BYTEDCLI_REGIONAL_JWT_VARS).map(key => env[key]),
-      ];
-      return jwts.some(jwt => usableJwt(jwt, now, allowExpired));
+      if (opts.site) {
+        const expectedRegion = SITE_JWT_REGION[opts.site];
+        return siteJwtUsable(opts.site)
+          || usableJwt(env[BYTEDCLI_REGIONAL_JWT_VARS[expectedRegion]], now, allowExpired, expectedRegion)
+          || usableJwt(env.BYTEDCLI_USER_CLOUD_JWT, now, allowExpired, expectedRegion);
+      }
+      const defaultJwt = usableJwt(env.BYTEDCLI_USER_CLOUD_JWT, now, allowExpired);
+      const regional = (Object.keys(BYTEDCLI_REGIONAL_JWT_VARS) as BytedcliRegion[])
+        .some(region => usableJwt(env[BYTEDCLI_REGIONAL_JWT_VARS[region]], now, allowExpired, region));
+      const sites = BYTECLOUD_USER_SITES.some(site => siteJwtUsable(site));
+      return defaultJwt || regional || sites;
     }
     case 'larkdev': {
       if (mode !== 'larkdev-user' || env.BYTECLOUD_AUTH_AS !== 'user') return false;
-      return Object.values(BYTECLOUD_USER_JWT_ENV_BY_SITE)
-        .map(key => env[key])
+      return opts.site
+        ? siteJwtUsable(opts.site)
+        : BYTECLOUD_USER_SITES.some(site => siteJwtUsable(site));
+    }
+    case 'codebase': {
+      if (mode !== 'user') return false;
+      return usableJwt(env.CODEBASE_CLI_USER_JWT, now, allowExpired);
+    }
+    case 'bitscli': {
+      if (mode !== 'user') return false;
+      return [env.AIME_USER_CLOUD_JWT, env.CLOUD_JWT, env.BYTEDCLI_USER_CLOUD_JWT]
         .some(jwt => usableJwt(jwt, now, allowExpired));
     }
     default:

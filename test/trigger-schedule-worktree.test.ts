@@ -58,6 +58,11 @@ async function start(auto: boolean | 'git', promptInjection: 'none' | 'default' 
   registerBot(synthesizeCoreOnlyBotConfig(wecomManagedCoreEnvironment(cfg)));
   sessions.init(app);
   const activeSessions = new Map<string, DaemonSession>();
+  pool.initWorkerPool({
+    larkAppId: app, sessionReply: async () => '', getSessionWorkingDir: () => base,
+    getActiveCount: () => 0, closeSession: vi.fn(),
+    prepareRawInputTurn: async () => {},
+  });
   const deps = { larkAppId: app, activeSessions };
   const fork = vi.spyOn(pool, 'forkWorker').mockImplementation((_ds, _input, _turn, opts) => {
     if (fault === 'fork refused') return false;

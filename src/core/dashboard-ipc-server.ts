@@ -963,6 +963,8 @@ import {
   backgroundContextStillValid,
   registerScheduledBackgroundExecution,
   revokeScheduledBackgroundExecution,
+  peerMatchesBackgroundExecution,
+  peerMatchesRetiredBackgroundExecution,
   BACKGROUND_REGISTRATION_ROUTE, BACKGROUND_REVOKE_ROUTE,
   resolveDetachedScheduledExecutionIdentity,
 } from './detached-scheduled-identity.js';
@@ -995,6 +997,7 @@ import { resolveVerifiedUserIdentityByUnionId } from '../im/lark/identity-cache.
 import { activePlatformCredentialBindingKey, activePlatformCredentialUrl, reasonTag, platformAuthorizeUrl, platformBindingUrlForTransport } from './platform-credential-source.js';
 import { syncHostedOAuthTransport } from '../im/lark/hosted/hosted-oauth-client.js';
 import { platformLarkAuthorization, refreshPlatformLarkGrant } from './platform-lark-identity-renewal.js';
+import { larkdevEnvExpired, platformLarkdevAuthorization, refreshPlatformLarkdevGrant } from './platform-larkdev-identity-renewal.js';
 import { askPlatformToAuthorize, platformAuthorizationReplyAnchorFor, type PlatformAuthorizationRequestResult } from './platform-authorization-request.js';
 import { directPlatformAuthorizationDelivery } from './direct-platform-authorization.js';
 import { activePlatformScopeFallbacks, forgetPlatformScopeFallback, scopesCover } from './lark-scope-fallback.js';
@@ -2750,6 +2753,14 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
     logIdentityRouteRefusal(sessionId, tool, 'peer_unresolved', detail);
     return jsonRes(res, 403, blocked('peer_unresolved'));
   }
+  // A retired background job must never fall back to the session principal or
+  // the live turn's identity, even if its root is still alive.
+  if (peerMatchesRetiredBackgroundExecution({
+    sessionDataDir: config.session.dataDir, sessionId, peer: peer.peer,
+  })) {
+    logIdentityRouteRefusal(sessionId, tool, 'lineage_unproven', 'retired background execution');
+    return jsonRes(res, 403, blocked('lineage_unproven'));
+  }
   let proofRefusal: string | undefined;
   const document = resolveDaemonCurrentExecution({
     sessionId, peer: peer.peer, findSession: findActiveBySessionId,
@@ -2897,13 +2908,17 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
         sessionId, larkAppId: document.larkAppId, tool, identityTurnId, env,
       });
     }
-    await retryTransientTurnIdentity({
-      sessionDataDir: config.session.dataDir, sessionId, turnId: speakerTurnId,
-      tool: tool === 'codebase' || tool === 'bitscli' ? 'bytedcli' : tool,
-      // A bot that no longer exists is "no longer governed": policyStillWants
-      // treats a throwing reader as a refusal to publish.
-      currentPolicy,
-    });
+    const retryTools = tool === 'codebase' || tool === 'bitscli'
+      ? ['bytedcli' as const, tool] : [tool];
+    for (const retryTool of retryTools) {
+      await retryTransientTurnIdentity({
+        sessionDataDir: config.session.dataDir, sessionId, turnId: speakerTurnId,
+        tool: retryTool,
+        // A bot that no longer exists is "no longer governed": policyStillWants
+        // treats a throwing reader as a refusal to publish.
+        currentPolicy,
+      });
+    }
     if (strictExport()) return jsonRes(res, 403, blocked('broker_export_disabled'));
     let env = recallProvenIdentityContent(config.session.dataDir, sessionId, speakerTurnId, tool);
     if (!env) {
@@ -2914,7 +2929,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
       env = recallProvenIdentityContent(config.session.dataDir, sessionId, speakerTurnId, tool);
     }
     const credential = tool === 'codebase' || codebase ? 'codebase' : tool === 'bitscli' ? 'default' : region;
-    if (env && credential && !delegation) {
+    if (env && credential && !delegation && tool !== 'lark-cli' && tool !== 'larkdev') {
       const refresh = {
         sessionDataDir: dataDir, sessionId, turnId: speakerTurnId, speakerOpenId: choice.speaker?.openId,
         currentPolicy, currentBotConfig, executionStillCurrent, waitMs: grantDeadline - Date.now(),
@@ -2975,6 +2990,36 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
           message: `${hint}\n${reasonTag(consent ? 'platform_consent_missing' : 'platform_not_authorized')}` });
       }
     }
+    if (env && tool === 'larkdev' && !delegation) {
+      const renewed = await refreshPlatformLarkdevGrant({
+        sessionDataDir: dataDir, sessionId, turnId: speakerTurnId, speakerOpenId: choice.speaker?.openId,
+        currentPolicy, currentBotConfig, executionStillCurrent, waitMs: grantDeadline - Date.now(),
+      });
+      if (renewed === 'superseded' || (renewed !== 'untracked' && !executionStillCurrent())) {
+        if (botActorOwnerRequired) clearConfiguredBotOwnerTurnIdentity(sessionId, identityTurnId);
+        return sessionFallback('lineage_unproven', 'turn ended during renewal', { attestedSpeaker });
+      }
+      if (renewed === 'denied') return jsonRes(res, 403, blocked('bytecloud_grant_denied'));
+      if (renewed === 'unavailable') return jsonRes(res, 503, blocked('bytecloud_grant_unavailable'));
+      if (renewed === 'not_authorized' || renewed === 'consent_missing') {
+        const consent = renewed === 'consent_missing';
+        const locale = localeForBot(liveAppId);
+        const hint = t(consent ? 'trigger_user_auth.denied_platform_consent' : 'trigger_user_auth.denied_platform_login',
+          { tool, provider: 'ByteCloud' }, locale);
+        env = renderIdentityEnv({ tool, mode: 'denied', turnId: speakerTurnId, openId: choice.speaker?.openId,
+          message: `${hint}\n${reasonTag(consent ? 'platform_consent_missing' : 'platform_not_authorized')}` });
+      } else {
+        env = recallProvenIdentityContent(dataDir, sessionId, speakerTurnId, tool);
+        if (!env) {
+          if (botActorOwnerRequired) clearConfiguredBotOwnerTurnIdentity(sessionId, identityTurnId);
+          return sessionFallback('lineage_unproven', 'identity unavailable during renewal', { attestedSpeaker });
+        }
+        if (larkdevEnvExpired(env)) return jsonRes(res, 503, blocked('bytecloud_grant_unavailable'));
+      }
+    }
+    if (env && tool === 'larkdev' && delegation && larkdevEnvExpired(env)) {
+      return jsonRes(res, 503, blocked('bytecloud_grant_unavailable'));
+    }
     if (strictExport()) return jsonRes(res, 403, blocked('broker_export_disabled'));
     if (!executionStillCurrent()) {
       if (botActorOwnerRequired) clearConfiguredBotOwnerTurnIdentity(sessionId, identityTurnId);
@@ -2998,6 +3043,9 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
         identityTurnId: detachedFromLive.identityTurnId, env: detachedFromLive.env,
       });
     }
+    if (requestedAs === undefined && peerMatchesBackgroundExecution({ sessionId, peer: peer.peer })) {
+      return jsonRes(res, 403, blocked('lineage_unproven'));
+    }
     // Lineage is proven, but no identity material exists for this turn (never
     // prepared, collected at a terminal boundary, daemon restart). Distinct
     // from a proof failure so the wrapper denies without confusing the two.
@@ -3013,6 +3061,9 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
       sessionId, larkAppId: detached.larkAppId, tool,
       identityTurnId: detached.identityTurnId, env: detached.env,
     });
+  }
+  if (peerMatchesBackgroundExecution({ sessionId, peer: peer.peer })) {
+    return jsonRes(res, 403, blocked('lineage_unproven'));
   }
   // Operator-only detail: which daemon-side precondition of the lineage proof
   // is absent. The caller is not proven, so it gets the coarse reason only.
@@ -6896,6 +6947,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   const backgroundInput = process.platform === 'linux' && peer?.ok ? { sessionDataDir: config.session.dataDir,
     sessionId: params.sessionId, peer: peer.peer } : undefined;
   const detachedScheduled = backgroundInput ? resolveRegisteredBackgroundContext(backgroundInput) : null;
+  if (backgroundInput && peerMatchesRetiredBackgroundExecution(backgroundInput)) {
+    return jsonRes(res, 403, { ok: false, error: 'current_execution_unverified' });
+  }
   const targetLarkAppId = ds?.larkAppId ?? detachedScheduled?.larkAppId;
   const targetChatId = ds?.chatId ?? detachedScheduled?.chatId;
   const targetSessionChatId = ds?.session.chatId;
@@ -6928,15 +6982,6 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   let bot: ReturnType<typeof getBot>['config'];
   try { bot = larkToolBotConfig(targetLarkAppId!); }
   catch { return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' }); }
-  const larkDocumentPolicyFor = (
-    cfg: Pick<typeof bot, 'larkBotDocumentDelivery' | 'triggerUserAuth' | 'larkToolBinding' | 'toolIdentity' | 'toolIdentityInvalid'>,
-    turnId: string | undefined,
-    session: { replyTargets?: Record<string, ToolIdentityReplyTargetFields | undefined> } | undefined,
-    delegated: boolean,
-  ): boolean => larkBotDocumentDeliveryEnabled(cfg, {
-    delegated,
-    frozenDecision: turnId ? toolIdentityDecisionFromReplyTarget(session?.replyTargets?.[turnId]) : undefined,
-  });
   if (!ephemeralWorkflow && ds && (sessionStore.hasInternalTaskSessionBinding(ds.session) || ds.initConfig?.internalTaskExecution === true
     || ds.managedTurnOrigin?.turnId?.startsWith('trg_runas_internal_'))) {
     const live = process.platform === 'linux' && peer?.ok
@@ -6975,10 +7020,17 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   const documentDelegationFor = (turnId: string | undefined) => turnId
     ? currentLarkToolDelegation(config.session.dataDir, params.sessionId, turnId)
     : undefined;
+  const documentPolicyFor = (
+    cfg: Pick<typeof bot, 'larkBotDocumentDelivery' | 'triggerUserAuth' | 'larkToolBinding' | 'toolIdentity' | 'toolIdentityInvalid'>,
+    turnId: string | undefined,
+    session: { replyTargets?: Record<string, ToolIdentityReplyTargetFields | undefined> } | undefined,
+    delegated: boolean,
+  ): boolean => larkBotDocumentDeliveryEnabled(cfg, {
+    delegated,
+    frozenDecision: turnId ? toolIdentityDecisionFromReplyTarget(session?.replyTargets?.[turnId]) : undefined,
+  });
   const documentPolicyForBot = (cfg: typeof bot): boolean =>
-    cfg.larkBotDocumentDelivery === true && larkUserNative(cfg.triggerUserAuth)
-      ? larkDocumentPolicyFor(cfg, documentPolicyTurn, documentPolicySession, !!documentDelegationFor(documentPolicyTurn))
-      : false;
+    documentPolicyFor(cfg, documentPolicyTurn, documentPolicySession, !!documentDelegationFor(documentPolicyTurn));
   const documentPolicyEnabled = documentPolicyForBot(bot);
   const documentExecutionInput = documentPolicyEnabled && ds && peer?.ok
     ? { sessionId: params.sessionId, peer: peer.peer, findSession, allowScheduledToolActor: true }
@@ -7013,7 +7065,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       if (documentOrigin?.trustedCaller?.senderType === 'user' && !documentPerson) return false;
       const liveDelegated = documentTurn ? currentLarkToolDelegation(config.session.dataDir, params.sessionId, documentTurn) : undefined;
       const livePolicySession = ds?.session ?? detachedScheduled?.session;
-      return larkDocumentPolicyFor(liveBot, documentTurn, livePolicySession, !!liveDelegated)
+      return documentPolicyFor(liveBot, documentTurn, livePolicySession, !!liveDelegated)
         && liveBot.apiOnly !== true && liveBot.assistantMode !== true
         && ds?.session.sandboxWithholdBotSecret !== true && detachedScheduled?.session.sandboxWithholdBotSecret !== true
         && !!documentTurn && process.platform === 'linux'
@@ -7949,8 +8001,23 @@ async function handleProviderAuthRequest(
   const published = platformHost && identityStorageModelForDaemonSession(ds) === 'proven'
     ? (tool: TriggerUserAuthTool) => recallProvenIdentityContent(config.session.dataDir, sessionId, publishedTurnId, tool)
     : undefined;
+  const currentPolicy = () => internal?internalToolCredentialPolicy(getBot(ds.larkAppId).config,provider==='lark-cli'?'lark-cli':'bytedcli'):getBot(ds.larkAppId).config.triggerUserAuth;
+  const currentBotConfig = () => {
+    try {
+      const live = getBot(ds.larkAppId).config;
+      return internal
+        ? { ...live, triggerUserAuth: internalToolCredentialPolicy(live, provider === 'lark-cli' ? 'lark-cli' : 'bytedcli') }
+        : live;
+    } catch { return undefined; }
+  };
+  const larkdevGoverned = () => {
+    try { return triggerUserAuthApplies(currentPolicy(), 'larkdev'); } catch { return false; }
+  };
   // A platform that predates machine consent will never issue ByteCloud to this person (not a teammate of the owner, or refused for this machine).
-  if (bound && provider === 'bytedcli' && hasReason(published?.('bytedcli'), PLATFORM_WILL_NOT_ISSUE_REASONS)) {
+  if (bound && provider === 'bytedcli' && (
+    hasReason(published?.('bytedcli'), PLATFORM_WILL_NOT_ISSUE_REASONS)
+    || (larkdevGoverned() && hasReason(published?.('larkdev'), PLATFORM_WILL_NOT_ISSUE_REASONS))
+  )) {
     return jsonRes(res, 409, {
       ok: false, status: 'refused', error: 'platform_denied', message: t('provider_auth.platform_team_required', undefined, loc),
     });
@@ -7963,15 +8030,6 @@ async function handleProviderAuthRequest(
   const generation = ds.workerGeneration;
   const { turnId: executionTurnId, capability, dispatchAttempt } = origin;
   const dataDir = config.session.dataDir;
-  const currentPolicy = () => internal?internalToolCredentialPolicy(getBot(ds.larkAppId).config,provider==='lark-cli'?'lark-cli':'bytedcli'):getBot(ds.larkAppId).config.triggerUserAuth;
-  const currentBotConfig = () => {
-    try {
-      const live = getBot(ds.larkAppId).config;
-      return internal
-        ? { ...live, triggerUserAuth: internalToolCredentialPolicy(live, provider === 'lark-cli' ? 'lark-cli' : 'bytedcli') }
-        : live;
-    } catch { return undefined; }
-  };
   const botActorOwnerExecutionStillCurrent = () => {
     if(internal&&!internal.current())return false;
     if (!botActorOwner) return true;
@@ -8008,6 +8066,10 @@ async function handleProviderAuthRequest(
       currentPolicy, currentBotConfig, executionStillCurrent };
     const larkAuthorization = provider === 'lark-cli' ? platformLarkAuthorization(larkRefresh) : undefined;
     const larkAuthorizationFence = larkAuthorization?.stillAllowed;
+    const larkdevAuthorization = provider === 'bytedcli' ? platformLarkdevAuthorization(larkRefresh) : undefined;
+    const larkdevAuthorizationFence = larkdevAuthorization?.stillAllowed;
+    const larkdevFenceStale = () => larkdevAuthorizationFence?.() === false && larkdevGoverned();
+    const authorizationFence = () => larkAuthorizationFence?.() !== false && !larkdevFenceStale();
     const refuseStaleLarkAuthorization = () => jsonRes(res, 403, { ok: false, error: 'current_actor_unverified' });
     const refreshBytedcli = ({ afterPlatformReady = false } = {}) => {
       // A ready answer authorizes one immediate re-ask, past the previous
@@ -8026,28 +8088,59 @@ async function handleProviderAuthRequest(
     const bindingKey = provider === 'bytedcli' && published ? activePlatformCredentialBindingKey(platformBindingUrl) : undefined;
     const authEpoch = provider === 'bytedcli' && published ? readCliAuthEpoch(openId) : undefined;
     const publishedBytedcliSnapshot = () => recallProvenIdentitySnapshot(dataDir, sessionId, publishedTurnId, 'bytedcli');
-    const originalSnapshot = provider === 'bytedcli' && published ? publishedBytedcliSnapshot() : undefined;
+    const publishedLarkdevSnapshot = () => recallProvenIdentitySnapshot(dataDir, sessionId, publishedTurnId, 'larkdev');
+    let originalSnapshot = provider === 'bytedcli' && published ? publishedBytedcliSnapshot() : undefined;
+    let renewalLarkdevSnapshot = provider === 'bytedcli' && published && larkdevGoverned() ? publishedLarkdevSnapshot() : undefined;
     const canRequestRenewalAuthorization = () => {
       try {
         if (!executionStillCurrent() || activePlatformCredentialBindingKey(platformBindingUrl) !== bindingKey
-          || readCliAuthEpoch(openId) !== authEpoch || publishedBytedcliSnapshot() !== originalSnapshot) return false;
+          || readCliAuthEpoch(openId) !== authEpoch || publishedBytedcliSnapshot() !== originalSnapshot
+          || (larkdevGoverned() && publishedLarkdevSnapshot() !== renewalLarkdevSnapshot)) return false;
         const policy = currentPolicy();
         return capabilityOn(policy, 'bytecloud') && credentialSourceOf(policy, 'bytecloud') !== 'local'
           && !getLarkToolDelegation(dataDir, sessionId, turnId);
       } catch { return false; }
     };
-    let needsRenewalAuthorization = false;
-    if (provider === 'bytedcli' && isUsableProvenIdentity(published?.('bytedcli'), {
+    const bytedcliUsable = () => isUsableProvenIdentity(published?.('bytedcli'), {
       tool: 'bytedcli', openId, turnId: publishedTurnId, allowExpired: true,
-    })) {
+    });
+    const larkdevUsable = () => provider === 'bytedcli' && larkdevGoverned() && isUsableProvenIdentity(published?.('larkdev'), {
+      tool: 'larkdev', openId, turnId: publishedTurnId, allowExpired: true,
+    });
+    const governedBytecloudReady = () => {
+      let policy: TriggerUserAuthConfig | undefined;
+      try { policy = currentPolicy(); } catch { return false; }
+      const tools = (['bytedcli', 'larkdev'] as const).filter(tool => triggerUserAuthApplies(policy, tool));
+      if (!tools.length) return bytedcliUsable();
+      return tools.every(tool => isUsableProvenIdentity(published?.(tool), {
+        tool, openId, turnId: publishedTurnId, allowExpired: true,
+      }));
+    };
+    let renewalCandidate = false;
+    let needsRenewalAuthorization = false;
+    if (provider === 'bytedcli' && bytedcliUsable()) {
       const renewed = await refreshBytedcli();
       if (!executionStillCurrent()) return renewalUnavailable(true);
       if (renewed === 'ready' || renewed === 'untracked') {
-        return jsonRes(res, 200, { ok: true, provider, status: 'ready', message: t('provider_auth.ready_bytedcli_already', undefined, loc) });
-      }
-      if (renewed === 'denied') return renewalDenied();
-      if (renewed !== 'not_authorized' && renewed !== 'consent_missing') return renewalUnavailable(renewed === 'superseded');
-      needsRenewalAuthorization = true;
+        renewalCandidate = true;
+        originalSnapshot = publishedBytedcliSnapshot();
+      } else if (renewed === 'denied') return renewalDenied();
+      else if (renewed === 'not_authorized' || renewed === 'consent_missing') needsRenewalAuthorization = true;
+      else return renewalUnavailable(renewed === 'superseded');
+    }
+    if (provider === 'bytedcli' && larkdevUsable()) {
+      const renewed = await refreshPlatformLarkdevGrant({ ...larkRefresh, waitMs: grantDeadline - Date.now() });
+      if (!executionStillCurrent()) return renewalUnavailable(true);
+      if (renewed === 'ready' || renewed === 'untracked') {
+        if (renewed === 'untracked' && larkdevEnvExpired(published?.('larkdev'))) return renewalUnavailable(false);
+        renewalCandidate = true;
+        renewalLarkdevSnapshot = publishedLarkdevSnapshot();
+      } else if (renewed === 'denied') return renewalDenied();
+      else if (renewed === 'not_authorized' || renewed === 'consent_missing') needsRenewalAuthorization = true;
+      else return renewalUnavailable(renewed === 'superseded');
+    }
+    if (renewalCandidate && !needsRenewalAuthorization && governedBytecloudReady()) {
+      return jsonRes(res, 200, { ok: true, provider, status: 'ready', message: t('provider_auth.ready_bytedcli_already', undefined, loc) });
     }
     const asked = await askPlatformToAuthorize({ botConfig: cfg, openId, sessionId, turnId: publishedTurnId,
       replyAnchor: platformAuthorizationReplyAnchorFor(ds, publishedTurnId),
@@ -8056,13 +8149,14 @@ async function handleProviderAuthRequest(
         ...(openId === callerOpenId && !botActorOwner ? { continuationTurnId: origin.turnId } : {}),
         sessionDataDir: dataDir, isCurrent: executionStillCurrent,
       }),
-      ...(needsRenewalAuthorization ? { stillAllowed: canRequestRenewalAuthorization } : larkAuthorization),
+      ...(needsRenewalAuthorization ? { stillAllowed: canRequestRenewalAuthorization } : (larkAuthorization ?? larkdevAuthorization)),
     });
     if (needsRenewalAuthorization && !canRequestRenewalAuthorization()) return renewalUnavailable(true);
     if (larkAuthorizationFence?.() === false) return refuseStaleLarkAuthorization();
+    if (larkdevFenceStale()) return refuseStaleLarkAuthorization();
     if (asked.kind === 'legacy') {
       const delivered = await deliverPlatformAuthorization(ds, cfg, openId, platformUrl,
-        provider as AuthProvider | 'lark-cli', published, larkAuthorizationFence, publishedTurnId);
+        provider as AuthProvider | 'lark-cli', published, authorizationFence, publishedTurnId);
       return jsonRes(res, 200, { ok: true, provider, ...delivered });
     }
     if (asked.kind === 'ready') {
@@ -8071,15 +8165,32 @@ async function handleProviderAuthRequest(
         sessionDataDir: config.session.dataDir, sessionId, turnId: publishedTurnId, tool: provider as TriggerUserAuthTool,
         force: true, currentPolicy,
       });
+      if (provider === 'bytedcli' && larkdevGoverned()) {
+        await retryTransientTurnIdentity({
+          sessionDataDir: config.session.dataDir, sessionId, turnId: publishedTurnId, tool: 'larkdev',
+          force: true, currentPolicy,
+        });
+      }
       // The card endpoint reports authorization, while readiness also requires
       // a usable JWT in this turn, including if the recovery just published it.
-      if (provider === 'bytedcli' && isUsableProvenIdentity(published?.('bytedcli'), {
-        tool: 'bytedcli', openId, turnId: publishedTurnId, allowExpired: true,
-      })) {
+      if (provider === 'bytedcli' && bytedcliUsable()) {
         const renewed = await refreshBytedcli({ afterPlatformReady: true });
         if (!executionStillCurrent()) return renewalUnavailable(true);
         if (renewed === 'denied') return renewalDenied();
         if (renewed !== 'ready' && renewed !== 'untracked') return renewalUnavailable(renewed === 'superseded');
+      }
+      if (provider === 'bytedcli' && larkdevUsable()) {
+        const renewed = await refreshPlatformLarkdevGrant({ ...larkRefresh,
+          waitMs: Math.min(routeDeadline - Date.now(), GRANT_WAIT_CAP_MS), force: true });
+        if (!executionStillCurrent()) return renewalUnavailable(true);
+        if (renewed === 'superseded' || larkdevFenceStale()) return refuseStaleLarkAuthorization();
+        if (renewed === 'denied') return renewalDenied();
+        if ((renewed !== 'ready' && renewed !== 'untracked')
+          || (renewed === 'untracked' && larkdevEnvExpired(published?.('larkdev')))) {
+          return jsonRes(res, 200, { ok: true, provider, status: 'unavailable',
+            message: t('trigger_user_auth.denied_platform_unavailable_retryable',
+              { tool: 'larkdev', provider: 'ByteCloud' }, loc) });
+        }
       }
       if (provider === 'lark-cli' && isUsableProvenIdentity(published?.('lark-cli'), {
         tool: 'lark-cli', openId, turnId: publishedTurnId, allowExpired: true,
@@ -8092,14 +8203,27 @@ async function handleProviderAuthRequest(
           message: t('trigger_user_auth.denied_platform_unavailable_retryable',
             { tool: provider, provider: t('trigger_user_auth.provider_lark', undefined, loc) }, loc) });
       }
-      const effective = isUsableProvenIdentity(
-        recallProvenIdentityContent(config.session.dataDir, sessionId, publishedTurnId, provider as TriggerUserAuthTool),
-        { tool: provider as TriggerUserAuthTool, openId, turnId: publishedTurnId },
-      );
+      const effective = (() => {
+        if (provider === 'bytedcli') {
+          let policy: TriggerUserAuthConfig | undefined;
+          try { policy = currentPolicy(); } catch { return false; }
+          const tools = (['bytedcli', 'larkdev'] as const).filter(tool => triggerUserAuthApplies(policy, tool));
+          if (tools.length) {
+            return tools.every(tool => isUsableProvenIdentity(
+              recallProvenIdentityContent(config.session.dataDir, sessionId, publishedTurnId, tool),
+              { tool, openId, turnId: publishedTurnId },
+            ));
+          }
+        }
+        return isUsableProvenIdentity(
+          recallProvenIdentityContent(config.session.dataDir, sessionId, publishedTurnId, provider as TriggerUserAuthTool),
+          { tool: provider as TriggerUserAuthTool, openId, turnId: publishedTurnId },
+        );
+      })();
       return jsonRes(res, 200, { ok: true, provider, status: 'ready',
         message: t(effective ? 'provider_auth.platform_ready_now' : 'provider_auth.platform_ready', undefined, loc) });
     }
-    return jsonRes(res, 200, { ok: true, provider, ...await platformCardOutcome(ds, asked, larkAuthorizationFence) });
+    return jsonRes(res, 200, { ok: true, provider, ...await platformCardOutcome(ds, asked, authorizationFence) });
   }
   const localBytecloudPolicyCurrent = provider === 'bytedcli' ? () => {
     try {

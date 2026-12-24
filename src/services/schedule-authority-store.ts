@@ -1142,6 +1142,27 @@ export class ScheduleAuthorityStore {
     } catch (error) { this.db.exec('ROLLBACK;'); throw error; }
   }
 
+  /** Read rows without side effects so the IPC route can recognize a retired
+   *  background peer and refuse a session-principal fallback. */
+  backgroundExecutionsIncludingRetired(
+    appId: string,
+    sessionId: string,
+  ): Array<{ job: BackgroundExecutionRegistration; retired: boolean }> {
+    const rows = this.db.prepare(`SELECT j.id, j.registration_json, j.revoked, t.state FROM schedule_background_executions j
+      LEFT JOIN schedule_authority_tasks t ON t.app_id = j.app_id AND t.task_id = j.task_id
+      WHERE j.app_id = ? AND j.session_id = ?`).all(appId, sessionId) as Array<{
+        id: string; registration_json: string; revoked: number; state: string | null;
+      }>;
+    const now = Date.now();
+    return rows.map(row => {
+      const job = JSON.parse(row.registration_json) as BackgroundExecutionRegistration;
+      const retired = !!row.revoked || !row.state || row.state === 'revoked'
+        || job.expiresAt <= now
+        || !backgroundPeerBelongsToJob({ ...job, expiresAt: Number.POSITIVE_INFINITY }, job.root);
+      return { job, retired };
+    });
+  }
+
   backgroundExecutions(appId: string, sessionId: string): BackgroundExecutionRegistration[] {
     const rows = this.db.prepare(`SELECT j.id, j.registration_json, j.revoked, t.state FROM schedule_background_executions j
       LEFT JOIN schedule_authority_tasks t ON t.app_id = j.app_id AND t.task_id = j.task_id

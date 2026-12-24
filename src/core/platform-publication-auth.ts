@@ -170,6 +170,11 @@ export function platformCredentialDecisionStillAllowed(input: PlatformCredential
     if (input.tool === 'lark-cli') {
       return effective.capabilities.has('lark-user') && effective.credentialSources['lark-user'] !== 'local';
     }
+    if (input.tool === 'larkdev') {
+      return triggerUserAuthApplies(live.triggerUserAuth, 'larkdev')
+        && effective.capabilities.has('bytecloud')
+        && effective.credentialSources.bytecloud !== 'local';
+    }
     return triggerUserAuthApplies(live.triggerUserAuth, 'bytedcli')
       && effective.capabilities.has('bytecloud')
       && effective.credentialSources.bytecloud !== 'local';

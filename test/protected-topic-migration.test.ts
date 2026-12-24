@@ -60,6 +60,7 @@ function protectedBot(extra: Partial<ProtectedTopicBotFacts> = {}): ProtectedTop
   // plugin-specific policy is carried by `protectedResultTools`.
   return {
     larkAppId: APP, sandbox: 'oncall', sandboxWithholdBotSecret: true, protectedResults: true,
+    larkToolBinding: true,
     ...extra,
   };
 }

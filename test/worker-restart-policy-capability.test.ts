@@ -88,7 +88,11 @@ function startWorker(
   }
   const fakeCli = join(root, backendType === 'mojo' ? 'mojo' : 'trae');
   writeFileSync(fakeCli, backendType === 'mojo' ? `#!/usr/bin/env bash
+count=0
+if [ -f '${launchCount}' ]; then count=$(< '${launchCount}'); fi
+count=$((count + 1))
 printf '%s' "$PATH" > '${mojoPath}'
+printf '%s' "$count" > '${launchCount}'
 echo '{"type":"system","subtype":"init","session_id":"mojo-restart-session"}'
 echo '{"type":"result","status":"ok","result":"ok","session_id":"mojo-restart-session","warnings":[]}'
 ` : `#!/usr/bin/env bash
@@ -162,12 +166,23 @@ fi
   return { child, logs, messages, root, sessionId, crashSignal, launchCount, tmuxSession, realBin, mojoPath };
 }
 
+function launchCount(harness: Harness): number {
+  try {
+    const value = Number(readFileSync(harness.launchCount!, 'utf8'));
+    return Number.isFinite(value) ? value : 0;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+    throw err;
+  }
+}
+
 async function waitForInitialOrigin(harness: Harness): Promise<Origin> {
   await waitFor(
     harness,
     () => harness.messages.some(message => message.type === 'ready')
-      && origins(harness).some(message => message.turnId === 'turn-before-restart'),
-    'initial worker readiness and managed origin',
+      && origins(harness).some(message => message.turnId === 'turn-before-restart')
+      && launchCountEquals(harness, '1'),
+    'initial worker readiness, managed origin and first CLI launch',
   );
   return origins(harness).filter(message => message.turnId === 'turn-before-restart').at(-1)!;
 }
@@ -185,6 +200,9 @@ async function restartAndPublishNextTurn(
     `restart ${attemptId} to succeed`,
     30_000,
   );
+  // Restart teardown may invoke the CLI itself (e.g. Mojo `session cancel`),
+  // so snapshot the launch count only after the restart has settled.
+  const launchesBeforeTurn = launchCount(harness);
   harness.child.send({
     type: 'message',
     content: 'turn after restart',
@@ -192,8 +210,12 @@ async function restartAndPublishNextTurn(
   } satisfies DaemonToWorker);
   await waitFor(
     harness,
-    () => origins(harness).some(message => message.turnId === `turn-${attemptId}`),
-    `managed origin after ${attemptId}`,
+    () => origins(harness).some(message => message.turnId === `turn-${attemptId}`)
+      // The managed origin can arrive before the replacement CLI's first line
+      // writes its PATH snapshot; wait for that launch so PATH assertions read
+      // the replacement process, not the pre-restart file.
+      && launchCount(harness) > launchesBeforeTurn,
+    `managed origin and CLI launch after ${attemptId}`,
   );
   return origins(harness).filter(message => message.turnId === `turn-${attemptId}`).at(-1)!;
 }

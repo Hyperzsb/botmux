@@ -76,7 +76,7 @@ describe('direct platform authorization card', () => {
     tools: ['lark-cli', 'bytedcli'] as const,
   };
   const futureJwt = (expiresInSeconds = 3600) =>
-    `h.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + expiresInSeconds })).toString('base64url')}.s`;
+    `h.${Buffer.from(JSON.stringify({ region: 'cn', exp: Math.floor(Date.now() / 1000) + expiresInSeconds })).toString('base64url')}.s`;
   const usableIdentity = (tool: string, more: { openId?: string; turnId?: string; expired?: boolean; site?: boolean } = {}) => {
     const openId = more.openId ?? 'ou_alice';
     const turnId = more.turnId ?? TURN;

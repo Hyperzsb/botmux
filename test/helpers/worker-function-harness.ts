@@ -93,6 +93,7 @@ import { inputForcesSerialTurn, resolveInitEffectivePrompt } from '../../src/uti
 import { clearStatuslineSnapshot } from '../../src/services/statusline-snapshot.js';
 import { confirmedRuntimeIdentityChanged, contractTerminalStatus, executionObserverSupported, reusableRuntimeIdentity, samePhysicalRuntimeIdentity } from '../../src/services/session-contract.js';
 import { capabilitiesOf, governedTriggerUserAuthTools, triggerUserAuthApplies } from '../../src/services/trigger-user-auth.js';
+import { larkUserNativeEffective } from '../../src/services/tool-identity-config.js';
 import { canonicalPathNearest, identityShellTransportEnv, prepareTurnGitConfigEnv, publishActiveTurn, sessionIdentityBinDir } from '../../src/core/cli-identity.js';
 import * as runtimeReservation from '../../src/services/runtime-reservation.js';
 import { isRemoteBackendType } from '../../src/core/persistent-backend.js';
@@ -462,6 +463,7 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'resolveInitEffectivePrompt') return resolveInitEffectivePrompt;
   if (key === 'compatibleAuthorityPrincipal') return compatibleAuthorityPrincipal;
   if (key === 'bytecloudBrokerEnabled') return bytecloudBrokerEnabled;
+  if (key === 'larkUserNativeEffective') return larkUserNativeEffective;
   if (key === 'antigravitySupersededHostDeferIndex') return antigravitySupersededHostDeferIndex;
   if (key === 'attributableSupersededFinalMarkers') return attributableSupersededFinalMarkers;
   // Queue/terminal fixtures that do not model bridge delivery have no final

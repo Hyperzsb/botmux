@@ -17,13 +17,16 @@ import { resolveVerifiedUserIdentity } from '../im/lark/identity-cache.js';
 import { findCurrentChatUserMembers } from '../im/lark/client.js';
 import { canOperate, evaluateRecoveryTalk, type ChatKind } from '../im/lark/event-dispatcher.js';
 import { personOf } from '../services/person-directory.js';
+import { normalizeToolIdentityPolicy } from '../services/tool-identity-config.js';
 import * as sessionStore from '../services/session-store.js';
 import { credentialSourceOf, type IdentityRouteTool } from '../services/trigger-user-auth.js';
 import type { Session } from '../types.js';
 import { releaseActiveIdentityTurn } from './active-identity-turns.js';
 import { bytedcliSessionWasStrict } from './bytedcli-broker-containment.js';
 import { bytecloudExportBlocked } from './bytedcli-strict-session.js';
-import { readIdentityLayout, recallProvenIdentityContent } from './cli-identity.js';
+import {
+  isKnownDeniedProvenIdentity, isUsableProvenIdentity, readIdentityLayout, recallProvenIdentityContent,
+} from './cli-identity.js';
 import { definitelyNotAuthorized } from './capability-authorization.js';
 import { capabilityOfTool } from './identity-policy.js';
 import { cachedIdentityNeedsRefresh } from './detached-scheduled-identity.js';
@@ -179,6 +182,9 @@ function publishSessionPrincipal(sessionDataDir: string, sessionId: string, ctx:
       try {
         const outcomes = await publishTurnCliIdentity({
           currentPolicy: () => getBot(ctx.larkAppId).config.triggerUserAuth, botConfig: ctx.botConfig,
+          // A session principal is the session's person, never the bot's fixed
+          // user: keep fixed-user selection out of this publication (U1).
+          policy: { ...normalizeToolIdentityPolicy(ctx.botConfig), fixedBotUser: null },
           sessionDataDir, sessionId, senderOpenId: ctx.openId, locale: localeForBot(ctx.larkAppId),
           turnId: ctx.turnId, storageModel: 'proven',
         });
@@ -211,7 +217,15 @@ export async function resolveSessionPrincipalIdentity(input: {
   }
   if (strict() || !await sessionPrincipalContextStillCurrent(input, ctx)) return null;
   const env = current();
-  return env ? { larkAppId: ctx.larkAppId, identityTurnId: ctx.turnId, env } : null;
+  if (!env) return null;
+  // Only serve material actually usable for this person and tool, or a
+  // same-person refusal preserved for replay. A fixed-user leak, host mode or
+  // another person's snapshot must never become a principal credential (U1).
+  if (!isKnownDeniedProvenIdentity(env, { openId: ctx.openId, turnId: ctx.turnId })
+    && !isUsableProvenIdentity(env, { tool: input.tool, openId: ctx.openId, turnId: ctx.turnId })) {
+    return null;
+  }
+  return { larkAppId: ctx.larkAppId, identityTurnId: ctx.turnId, env };
 }
 
 /** The session principal as a Git actor: the email the platform issued for, else the directory's. */

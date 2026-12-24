@@ -1230,14 +1230,30 @@ describe('session application identity route', () => {
     const requestAuth = vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
       authUrl: 'https://accounts.example/device', scopes: ['im:chat:read'], expiresIn: 600, poll: vi.fn(),
     } as any);
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const ephemeral = vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_ephemeral');
+    const reply = vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_auth_card');
     const scopeRequest = (as?: string) => fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/auth-request`, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
       body: JSON.stringify({ scopes: ['im:chat:read'], ...(as ? { as } : {}) }),
     });
-    expect((await scopeRequest()).status).toBe(200);
+    const inline = await scopeRequest();
+    expect(inline.status).toBe(200);
+    expect(await inline.json()).toMatchObject({ delivery: 'inline' });
     expect(requestAuth.mock.calls.at(-1)![4]).toBe('ou_sender');
-    expect((await scopeRequest('ou_other')).status).toBe(200);
+    expect(dm).not.toHaveBeenCalled();
+    const replyCallsBefore = reply.mock.calls.length;
+    const other = await scopeRequest('ou_other');
+    expect(other.status).toBe(200);
+    expect(await other.json()).toMatchObject({ delivery: 'dm' });
     expect(requestAuth.mock.calls.at(-1)![4]).toBe('ou_other');
+    // A named speaker in a 1:1 chat is not that chat's owner: their link goes
+    // only to their own DM, never inline into the turn principal's chat.
+    expect(dm).toHaveBeenCalledOnce();
+    expect(dm.mock.calls[0]!.slice(0, 2)).toEqual(['cli_bound', 'ou_other']);
+    expect(dm.mock.calls[0]![2]).toContain('https://accounts.example/device');
+    expect(ephemeral).not.toHaveBeenCalled();
+    expect(reply.mock.calls.slice(replyCallsBefore).map(c => String(c[2])).join('')).not.toContain('https://accounts.example/device');
     const stranger = await call('ou_stranger');
     expect(stranger.status).toBe(403);
     // Off means upstream: without a per-person policy the principal of the turn stays, and a named speaker is refused.

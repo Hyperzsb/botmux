@@ -4,17 +4,13 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const spawnState = vi.hoisted(() => ({ worker: undefined as any }));
-vi.mock('../src/core/self-spawn.js', async importOriginal => {
-  const actual = await importOriginal<typeof import('../src/core/self-spawn.js')>();
-  return { ...actual, spawnWorker: () => spawnState.worker };
-});
-
 import * as pool from '../src/core/worker-pool.js';
 import * as store from '../src/services/session-store.js';
 import { registerBot, __testOnly_resetBotRegistry } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import type { DaemonSession } from '../src/core/types.js';
+
+const spawnState = { worker: undefined as any };
 
 const originalDir = config.session.dataDir;
 let dataDir: string;
@@ -86,6 +82,7 @@ beforeAll(() => {
     toolIdentity: { user: fixedUser, tools: ['bytedcli'], credentialSource: 'auto' },
   });
   store.init(appId);
+  pool.__testOnly_setWorkerSpawner(() => spawnState.worker);
   pool.initWorkerPool({
     sessionReply: async () => 'om_noop',
     getSessionWorkingDir: () => dataDir,
@@ -103,6 +100,7 @@ afterAll(() => {
   config.session.dataDir = originalDir;
   rmSync(dataDir, { recursive: true, force: true });
   spawnState.worker = undefined;
+  pool.__testOnly_setWorkerSpawner();
   pool.__testOnly_resetOrdinaryImDeliveries();
   __testOnly_resetBotRegistry();
 });

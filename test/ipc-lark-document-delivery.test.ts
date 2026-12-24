@@ -114,6 +114,28 @@ describe('attested managed document delivery IPC', () => {
     expect((await create()).status).toBe(200);
     expect(recipients.resolveLarkDocumentRecipient).toHaveBeenCalledWith(expect.objectContaining({ personOpenId: 'ou_delegate' }));
   });
+  it('refuses host document delivery for a fixed user or invalid assignment claiming lark-cli', async () => {
+    bot.toolIdentity = { user: { larkAppId: 'cli_bound', openId: 'ou_fixed', unionId: 'on_fixed' }, tools: ['lark-cli'], credentialSource: 'local' };
+    const fixedPolicy = await request({ mode: 'bot', policyOnly: true });
+    expect(await fixedPolicy.json()).toMatchObject({ documentDelivery: false, documentDeliveryRequired: false });
+    expect((await create()).status).toBe(403);
+    delete bot.toolIdentity;
+    bot.toolIdentityInvalid = 'foreign_app';
+    const invalidPolicy = await request({ mode: 'bot', policyOnly: true });
+    expect(await invalidPolicy.json()).toMatchObject({ documentDelivery: false, documentDeliveryRequired: false });
+    expect((await create()).status).toBe(403);
+    expect(executor.executeHostLarkDocument).not.toHaveBeenCalled();
+  });
+  it('refuses host document delivery when the turn froze a non-host lark-cli decision', async () => {
+    session.session.replyTargets = { om_identity: { toolIdentityDecision: {
+      v: 1, authority: 'automatic', mode: 'managed_user', source: 'sender',
+      user: { larkAppId: 'cli_bound', openId: 'ou_requester' }, tools: ['lark-cli'], frozenAt: new Date(0).toISOString(),
+    } } };
+    const policy = await request({ mode: 'bot', policyOnly: true });
+    expect(await policy.json()).toMatchObject({ documentDelivery: false, documentDeliveryRequired: false });
+    expect((await create()).status).toBe(403);
+    expect(executor.executeHostLarkDocument).not.toHaveBeenCalled();
+  });
   it('uses the bound schedule person and cancels create after manual pause while resolving recipient', async () => {
     const turnId = 'schedule:abc:11111111-1111-4111-8111-111111111111';
     session.managedTurnOrigin.turnId = turnId; session.managedTurnOrigin.identityTurnId = turnId;

@@ -6386,9 +6386,16 @@ async function prepareDelegatedScheduledTurnIdentity(
     noteSenderUnionId(ds.larkAppId, identity.openId, identity.unionId);
     noteScheduledIdentityRestored(ds, authorized.task, turnId, identity);
     const publicationSnapshot = scheduledPublicationSnapshot();
+    const botConfig = getBot(ds.larkAppId).config;
+    // The controller is an exact-turn tool actor, not an ordinary turn that
+    // may inherit the bot's fixed user (plan §3.4/U6). Governed tools still
+    // resolve the controller as sender; ungoverned tools stay on their own
+    // native baseline instead of borrowing fixed credentials.
+    const policy = { ...normalizeToolIdentityPolicy(botConfig), fixedBotUser: null };
     await publishTurnCliIdentity({
       currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
-      botConfig: getBot(ds.larkAppId).config,
+      botConfig,
+      policy,
       sessionSandbox: ds.session.sandbox,
       sessionDataDir: config.session.dataDir,
       sessionId: ds.session.sessionId,
@@ -6700,8 +6707,12 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
   if (delegatedIdentity?.taskAuthorized && storageModel !== 'proven') {
     delegatedIdentity = { ...delegatedIdentity, tools: [], denialReason: 'task_turn_isolation_required' };
   }
-  const fallbackSenderOpenId = turnSenderOpenId === undefined && !delegatedIdentity && !delegationBlocked
-    && !preparingListener?.caller.botOwner
+  // A frozen automatic decision (host/managed/denied) owns this turn's
+  // identity. In particular a denied turn must publish no sender, never the
+  // session principal fallback; only an ordinary no-sender turn (e.g. a
+  // background notification) may borrow the session principal.
+  const fallbackSenderOpenId = turnSenderOpenId === undefined && !frozenDecision
+    && !delegatedIdentity && !delegationBlocked && !preparingListener?.caller.botOwner
     ? sessionPrincipalOpenId(ds.session, ds.larkAppId, ds.chatId, ds.chatType) : undefined;
   const fallbackValidation = fallbackSenderOpenId ? () =>
     ds.workerGeneration === principalWorkerGeneration

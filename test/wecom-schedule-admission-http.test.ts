@@ -75,6 +75,7 @@ async function managedCore(autoWorktree = false) {
   pool.initWorkerPool({
     larkAppId: app, sessionReply: async () => '', getSessionWorkingDir: () => root,
     getActiveCount: () => 0, closeSession: vi.fn(),
+    prepareRawInputTurn: async () => {},
   });
   pool.setActiveSessionsRegistry(new Map());
   vi.spyOn(budget, 'checkWorkerAdmission').mockReturnValue(budget.evaluateWorkerAdmission({

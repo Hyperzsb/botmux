@@ -156,9 +156,7 @@ export type ToolIdentityPolicyConfig = {
  * broken" stays distinguishable from "unset" (plan §4.2).
  */
 export function normalizeToolIdentityPolicy(config: ToolIdentityPolicyConfig): NormalizedToolIdentityPolicy {
-  const perTurnTools: readonly TriggerUserAuthTool[] = config.triggerUserAuth?.enabled
-    ? [...config.triggerUserAuth.tools]
-    : [];
+  const perTurnTools: readonly TriggerUserAuthTool[] = governedTriggerUserAuthTools(config.triggerUserAuth);
   const automationDefault: AutomationIdentitySetting | null = (() => {
     if (config.automationIdentityInvalid !== undefined) {
       return { invalid: config.automationIdentityInvalid };

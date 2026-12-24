@@ -322,10 +322,12 @@ describe('isUsableProvenIdentity', () => {
   const NOW = 1_700_000_000_000;
   const OPEN_ID = 'ou_alice';
   const TURN = 'om_turn_usable';
-  const jwt = (expSeconds: number) =>
-    `h.${Buffer.from(JSON.stringify({ exp: expSeconds })).toString('base64url')}.s`;
-  const future = jwt(Math.floor(NOW / 1000) + 3600);
-  const expired = jwt(Math.floor(NOW / 1000) - 60);
+  const jwt = (claims: Record<string, unknown>) =>
+    `h.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.s`;
+  const future = jwt({ exp: Math.floor(NOW / 1000) + 3600 });
+  const expired = jwt({ exp: Math.floor(NOW / 1000) - 60 });
+  const siteFuture = jwt({ region: 'cn', exp: Math.floor(NOW / 1000) + 3600 });
+  const siteExpired = jwt({ region: 'cn', exp: Math.floor(NOW / 1000) - 60 });
   const opts = { openId: OPEN_ID, turnId: TURN, now: NOW } as const;
 
   it('lark-cli user identity needs app id, token, matching open id and turn', () => {
@@ -366,7 +368,7 @@ describe('isUsableProvenIdentity', () => {
   it('bytedcli accepts platform user and multi-site bytedcli-user modes with an unexpired JWT', () => {
     const platform = renderIdentityEnv({ tool: 'bytedcli', cloudJwt: future, openId: OPEN_ID, turnId: TURN });
     expect(isUsableProvenIdentity(platform, { ...opts, tool: 'bytedcli' })).toBe(true);
-    const site = renderIdentityEnv({ tool: 'bytedcli', cloudJwts: { cn: future }, openId: OPEN_ID, turnId: TURN });
+    const site = renderIdentityEnv({ tool: 'bytedcli', cloudJwts: { cn: siteFuture }, openId: OPEN_ID, turnId: TURN });
     expect(site).toContain("BOTMUX_IDENTITY_MODE='bytedcli-user'");
     expect(isUsableProvenIdentity(site, { ...opts, tool: 'bytedcli' })).toBe(true);
     const noAuthAs = site.replace("BYTECLOUD_AUTH_AS='user'\n", '');
@@ -379,21 +381,31 @@ describe('isUsableProvenIdentity', () => {
     const platform = renderIdentityEnv({ tool: 'bytedcli', cloudJwt: expired, openId: OPEN_ID, turnId: TURN });
     expect(isUsableProvenIdentity(platform, { ...opts, tool: 'bytedcli' })).toBe(false);
     expect(isUsableProvenIdentity(platform, { ...opts, tool: 'bytedcli', allowExpired: true })).toBe(true);
-    const site = renderIdentityEnv({ tool: 'bytedcli', cloudJwts: { cn: expired }, openId: OPEN_ID, turnId: TURN });
+    const site = renderIdentityEnv({ tool: 'bytedcli', cloudJwts: { cn: siteExpired }, openId: OPEN_ID, turnId: TURN });
     expect(isUsableProvenIdentity(site, { ...opts, tool: 'bytedcli' })).toBe(false);
     expect(isUsableProvenIdentity(site, { ...opts, tool: 'bytedcli', allowExpired: true })).toBe(true);
   });
 
   it('larkdev requires larkdev-user, BYTECLOUD_AUTH_AS=user and a valid site JWT', () => {
-    const body = renderIdentityEnv({ tool: 'larkdev', cloudJwts: { cn: future }, openId: OPEN_ID, turnId: TURN });
+    const body = renderIdentityEnv({ tool: 'larkdev', cloudJwts: { cn: siteFuture }, openId: OPEN_ID, turnId: TURN });
     expect(isUsableProvenIdentity(body, { ...opts, tool: 'larkdev' })).toBe(true);
     expect(isUsableProvenIdentity(body, { ...opts, tool: 'larkdev', openId: 'ou_other' })).toBe(false);
     expect(isUsableProvenIdentity(body, { ...opts, tool: 'larkdev', turnId: 'om_other' })).toBe(false);
-    const expiredBody = renderIdentityEnv({ tool: 'larkdev', cloudJwts: { cn: expired }, openId: OPEN_ID, turnId: TURN });
+    const expiredBody = renderIdentityEnv({ tool: 'larkdev', cloudJwts: { cn: siteExpired }, openId: OPEN_ID, turnId: TURN });
     expect(isUsableProvenIdentity(expiredBody, { ...opts, tool: 'larkdev' })).toBe(false);
     expect(isUsableProvenIdentity(expiredBody, { ...opts, tool: 'larkdev', allowExpired: true })).toBe(true);
     expect(isUsableProvenIdentity(body.replace("BYTECLOUD_AUTH_AS='user'\n", ''), { ...opts, tool: 'larkdev' })).toBe(false);
     expect(isUsableProvenIdentity(body, { ...opts, tool: 'bytedcli' })).toBe(false);
+  });
+
+  it('rejects site JWTs that omit or mislabel the expected region partition', () => {
+    const wrongRegion = jwt({ region: 'tx', exp: Math.floor(NOW / 1000) + 3600 });
+    for (const tool of ['bytedcli', 'larkdev'] as const) {
+      const regionless = renderIdentityEnv({ tool, cloudJwts: { cn: future }, openId: OPEN_ID, turnId: TURN });
+      expect(isUsableProvenIdentity(regionless, { ...opts, tool })).toBe(false);
+      const mislabelled = renderIdentityEnv({ tool, cloudJwts: { cn: wrongRegion }, openId: OPEN_ID, turnId: TURN });
+      expect(isUsableProvenIdentity(mislabelled, { ...opts, tool })).toBe(false);
+    }
   });
 
   it('rejects malformed bodies, missing credentials, invalid open ids and mismatched tools', () => {

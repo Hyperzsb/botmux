@@ -1210,6 +1210,9 @@ describe('buildNewTopicCliInput — hook 注入模式（opening）', () => {
     getBotMock.mockReturnValue({
       config: {
         larkAppId: LARK_APP_ID, larkAppSecret: 'secret', cliId: 'codex', codexRpcInput: true,
+        // R1 keeps the managed lark-cli binding explicit opt-in; enable it so
+        // this fixture still exercises the mixed credentials block.
+        larkToolBinding: true,
         steward: { enabled: true, chatId: 'oc_steward' },
       },
     });
