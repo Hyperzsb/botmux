@@ -7511,8 +7511,12 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   const delegated = detachedForUser ? undefined
     : currentLarkToolDelegation(config.session.dataDir, params.sessionId, identityTurnId ?? turnId);
   const delegatedError = (reason: string) => `Delegated lark-cli execution refused: ${reason}. Report with botmux report --dispatch-root ${delegated!.dispatchRoot}; do not ask a bot to log in.`;
-  if (delegated && (delegated.denialReason || !delegated.targetOpenId || !delegated.tools.includes('lark-cli'))) {
-    return jsonRes(res, 403, { ok: false, error: delegatedError(delegated.denialReason ?? 'target user/tool access unavailable') });
+  if (delegated) {
+    const refusal = delegated.denialReason
+      || (!delegated.targetOpenId || !delegated.tools.includes('lark-cli')
+        ? 'target user/tool access unavailable'
+        : !delegatedLarkCliAllowed(bot) ? 'lark-cli delegation is disabled for this bot' : undefined);
+    if (refusal) return jsonRes(res, 403, { ok: false, error: delegatedError(refusal) });
   }
   // Without `BOTMUX_AS` the call runs as the turn principal; the speakers of the turn only validate a named one.
   const governedForAs = governedSpeakers({

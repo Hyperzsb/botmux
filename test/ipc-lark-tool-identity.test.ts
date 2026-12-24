@@ -447,6 +447,21 @@ describe('session application identity route', () => {
     expect(await (await request('user')).json()).toMatchObject({ ok: false, error: expect.stringContaining('report --dispatch-root om_dispatch_root') });
     expect(tokens.resolveUserToken).not.toHaveBeenCalled();
   });
+  it.each([
+    ['per-person auth disabled', { enabled: false, tools: [] }],
+    ['lark-cli removed from governed tools', { enabled: true, tools: [] }],
+  ])('refuses a revoked delegation before resolving credentials: %s', async (_name, triggerUserAuth) => {
+    await delegate();
+    vi.mocked(bots.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', larkToolBinding: true, triggerUserAuth,
+    } } as any);
+    const response = await request('user');
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({
+      ok: false, error: expect.stringContaining('Delegated lark-cli execution refused'),
+    });
+    expect(tokens.resolveUserToken).not.toHaveBeenCalled();
+  });
   it('rechecks the delegated user token and reports missing authorization to the source task', async () => {
     await delegate();
     vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
