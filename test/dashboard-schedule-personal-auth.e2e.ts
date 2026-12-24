@@ -39,6 +39,7 @@ describe('schedule personal execution consent dialog', () => {
         if (String(input) === '/api/bots') return Response.json({bots:[{larkAppId:'cli_task',botName:'Test bot',triggerUserAuth:{enabled:true,tools:['bytedcli'],capabilities:['bytecloud'],bytecloudExecution:'read-machine-write-actor'}}]});
         if (String(input).startsWith('/api/groups')) return Response.json({bots:[],chats:[{chatId:'oc_task',name:'Test group',memberBots:[{larkAppId:'cli_task',inChat:true}]}]});
         if (String(input).startsWith('/api/schedules/calendars')) return Response.json({calendars:[]});
+        if (String(input).startsWith('/api/automation-users')) return Response.json({users:[]});
         if (method === 'PATCH') {
           const body = JSON.parse(init.body);
           window.authorization = {...window.authorization,enabled:false,taskKey:key('task02'),canEnable:true,canDisable:false,
