@@ -272,6 +272,15 @@ export const BUN_ISOLATED_FILES = new Set([
   // test/team-bot-directory.test.ts (3 missing-roster failures, seed 1 passes).
   // Isolate the writer, as above. CI 49999402406 shard 6 and 50003044393 shard 3.
   'test/platform-multi-binding.test.ts',
+  // Real-socket reverse-backpressure guard (`bridgeDataChannel`): in the
+  // 30-file shared Bun batch (candidate de99e45e5 full run, 2026-12-24) the 3s
+  // window read 45,350,912 bytes of the 64MB dashboard offer, over the
+  // OFFER/2 (33,554,432) assertion threshold, while every isolated
+  // one-file-per-process retry passed. No sibling in that batch mocks `ws` or
+  // installs fake timers, and the test plus `bridgeDataChannel` itself are
+  // unchanged from upstream; the failure is load/timing sensitive. Keep its process
+  // boundary like the other real-network suites; do NOT relax the OFFER/2 guard.
+  'test/platform-tunnel-data-bridge.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([
