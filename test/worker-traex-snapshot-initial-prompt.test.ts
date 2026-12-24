@@ -37,6 +37,7 @@ import type { CodexAppTurnInput } from '../src/types.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { publishCliSessionIdToDaemon } from '../src/core/cli-session-id-publisher.js';
+import { delegatedLarkCliAllowed } from '../src/services/trigger-user-auth.js';
 
 const SKILL_CATALOG = '<botmux_skills mode="priority"><skill name="demo-skill">demo</skill></botmux_skills>';
 const STOP_AFTER_BUILD_ARGS = 'STOP_AFTER_BUILD_ARGS';
@@ -415,6 +416,7 @@ async function runRealSpawnBody(opts: {
     armPendingArgvTurnExecutionStart: noop,
     hiddenRunSubmissionEvidence: () => undefined,
     usesLarkToolBinding: () => false,
+    delegatedLarkCliAllowed,
     cleanupLarkToolBinding: noop,
     resolveCliExtraArgs: () => [],
     codexAppResumeRestoresReasoningEffort: () => false,

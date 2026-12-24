@@ -38,6 +38,7 @@ import {
 } from '../src/utils/pending-input-queue.js';
 import { withCodexAppContext } from '../src/utils/codex-app-context.js';
 import { seedIsolatedCodexHome } from '../src/services/codex-isolated-config.js';
+import { delegatedLarkCliAllowed } from '../src/services/trigger-user-auth.js';
 
 const STOP_AT_RECONCILE = 'STOP_AT_RECONCILE';
 const roots: string[] = [];
@@ -244,6 +245,7 @@ function buildSpawnScope(opts: {
     armPendingArgvTurnExecutionStart: noop,
     hiddenRunSubmissionEvidence: () => undefined,
     usesLarkToolBinding: () => false,
+    delegatedLarkCliAllowed,
     cleanupLarkToolBinding: noop,
     workflowLarkBindingMode: () => 'none',
     resolveCliExtraArgs: () => [],

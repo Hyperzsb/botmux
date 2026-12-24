@@ -16,7 +16,7 @@ import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { parseScheduledTurnId } from '../src/core/scheduled-turn-provenance.js';
 import { botInjectedEnv } from '../src/core/env-policy.js';
-import { triggerUserAuthApplies } from '../src/services/trigger-user-auth.js';
+import { delegatedLarkCliAllowed, triggerUserAuthApplies } from '../src/services/trigger-user-auth.js';
 
 const prompt = (role: string, text: string) =>
   `<role>${role}</role>\n\n<user_message>${text}</user_message>`;
@@ -640,6 +640,7 @@ function engageHarness(opts: {
     MCP_GATEWAY_SOCKET_ENV: 'MCP_SOCKET', MCP_GATEWAY_REQUIRED_ENV: 'MCP_REQUIRED',
     botInjectedEnv, clearBotmuxPromptEnv: noop, applyCodexInstanceEnv: noop,
     applySessionOwnerEnv, applyOncallTraceDirEnv, applyOncallBytedcliTraceBinEnv, applySessionTagPathEnv: noop, usesLarkToolBinding: () => false, isWorkflowWorker: () => false, workflowLarkBindingMode: () => false,
+    delegatedLarkCliAllowed,
     cleanupLarkToolBinding: noop, resolveIdentityStorageModel: () => 'none',
     prepareTurnGitConfigEnv: noop, parseDaemonIpcPort: noop, prepareLarkToolEnv: noop,
     workerCliExecutionReport: () => undefined,

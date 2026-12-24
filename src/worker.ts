@@ -52563,8 +52563,8 @@ async function spawnCliBody(
   const boundLark = !!process.env.SESSION_DATA_DIR && usesLarkToolBinding(cfg, process.env.SESSION_DATA_DIR, workflowLarkBindingMode(cfg));
   if (!boundLark && process.env.SESSION_DATA_DIR) {
     cleanupLarkToolBinding(process.env.SESSION_DATA_DIR, cfg.sessionId, {
-        preserveDelegations: delegatedLarkCliAllowed(cfg),
-      });
+      preserveDelegations: delegatedLarkCliAllowed(cfg),
+    });
   }
   const identityPolicy = identityPolicyForSpawn(cfg, boundLark);
   // A bwrap sandbox only mounts canonical paths: on a symlinked home/data root

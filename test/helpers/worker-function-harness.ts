@@ -92,7 +92,7 @@ import { minimaxCompactQueueSuppressesPromptReady } from '../../src/core/inject-
 import { inputForcesSerialTurn, resolveInitEffectivePrompt } from '../../src/utils/pending-input-queue.js';
 import { clearStatuslineSnapshot } from '../../src/services/statusline-snapshot.js';
 import { confirmedRuntimeIdentityChanged, contractTerminalStatus, executionObserverSupported, reusableRuntimeIdentity, samePhysicalRuntimeIdentity } from '../../src/services/session-contract.js';
-import { capabilitiesOf, governedTriggerUserAuthTools, triggerUserAuthApplies } from '../../src/services/trigger-user-auth.js';
+import { capabilitiesOf, delegatedLarkCliAllowed, governedTriggerUserAuthTools, triggerUserAuthApplies } from '../../src/services/trigger-user-auth.js';
 import { larkUserNativeEffective } from '../../src/services/tool-identity-config.js';
 import { canonicalPathNearest, identityShellTransportEnv, prepareTurnGitConfigEnv, publishActiveTurn, sessionIdentityBinDir } from '../../src/core/cli-identity.js';
 import * as runtimeReservation from '../../src/services/runtime-reservation.js';
@@ -1047,6 +1047,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'samePhysicalRuntimeIdentity') return samePhysicalRuntimeIdentity;
     if (key === 'confirmedRuntimeIdentityChanged') return confirmedRuntimeIdentityChanged;
     if (key === 'triggerUserAuthApplies') return triggerUserAuthApplies;
+    if (key === 'delegatedLarkCliAllowed') return delegatedLarkCliAllowed;
     if (key === 'capabilitiesOf') return capabilitiesOf;
     if (key === 'governedTriggerUserAuthTools') return governedTriggerUserAuthTools;
     if (key === 'identityShellTransportEnv') return identityShellTransportEnv;
@@ -1116,6 +1117,7 @@ export function loadWorkerMessageHandler(name: string, scope: Record<string, unk
     if (key === 'antigravityScheduledEntriesForAttach') return () => [];
       if (key === 'confirmedRuntimeIdentityChanged') return confirmedRuntimeIdentityChanged;
       if (key === 'triggerUserAuthApplies') return triggerUserAuthApplies;
+      if (key === 'delegatedLarkCliAllowed') return delegatedLarkCliAllowed;
       if (key === 'capabilitiesOf') return capabilitiesOf;
       if (key === 'governedTriggerUserAuthTools') return governedTriggerUserAuthTools;
       if (key === 'identityPolicyForSpawn') return loadWorkerFunction(key, scope);
