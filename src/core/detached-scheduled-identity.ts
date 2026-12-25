@@ -425,6 +425,17 @@ export async function resolveDetachedScheduledExecutionIdentity(input: {
   // with no creator must not silently borrow the job's execution user.
   const nonStrictSenderOpenId = ctx.publicationSenderOpenId
     ?? (ctx.creatorProvenanceRequired ? undefined : ctx.job.openId);
+  // Strict mode serves only lark-cli. A frozen scope that excludes lark-cli
+  // must not borrow the job's execution user (the scoped default); fall back
+  // to the independent provenance sender, or fail closed when there is none.
+  // Legacy/unscoped records keep the historical whole-turn principal.
+  const strictSenderOpenId = (): string | undefined => {
+    const scope = ctx.frozenDecision?.tools;
+    if (scope !== undefined && !scope.includes('lark-cli')) return ctx.publicationSenderOpenId;
+    return nonStrictSenderOpenId;
+  };
+  const routeSenderOpenId = (): string | undefined =>
+    strict() ? strictSenderOpenId() : nonStrictSenderOpenId;
   const referenceTool = input.tool === 'codebase' || input.tool === 'bitscli' ? 'bytedcli' : input.tool;
   const current = (tool: DetachedIdentityRouteTool = input.tool) =>
     recallProvenIdentityContent(input.sessionDataDir, input.sessionId, turnId, tool);
@@ -439,11 +450,14 @@ export async function resolveDetachedScheduledExecutionIdentity(input: {
         },
       }
     : ctx.botConfig;
+  const routePolicy = (config: BotConfig): NormalizedToolIdentityPolicy => strict()
+    ? withDecisionBaseline(normalizeToolIdentityPolicy(config), ctx.frozenDecision?.baseline)
+    : ctx.publicationPolicy;
   const expectedFor = (tool: DetachedIdentityRouteTool): ToolCredentialDecision => {
     const config = safeConfig();
-    const policy = strict() ? normalizeToolIdentityPolicy(config) : ctx.publicationPolicy;
-    const decision = strict() ? undefined : ctx.frozenDecision;
-    const senderOpenId = strict() ? ctx.job.openId : nonStrictSenderOpenId;
+    const policy = routePolicy(config);
+    const decision = ctx.frozenDecision;
+    const senderOpenId = routeSenderOpenId();
     return platformToolCredentialDecision({
       larkAppId: ctx.larkAppId,
       tool: tool === 'codebase' || tool === 'bitscli' ? 'bytedcli' : tool,
@@ -459,9 +473,7 @@ export async function resolveDetachedScheduledExecutionIdentity(input: {
   for (const expected of [expectedReference, expectedRequested]) {
     if (expected.mode === 'bound_app' || expected.mode === 'delegated') return null;
   }
-  const expectedPrincipalOpenId = strict()
-    ? ctx.job.openId
-    : nonStrictSenderOpenId;
+  const expectedPrincipalOpenId = routeSenderOpenId();
   const bodyMatches = (
     body: string | undefined,
     requestedTool: DetachedIdentityRouteTool,
@@ -506,9 +518,9 @@ export async function resolveDetachedScheduledExecutionIdentity(input: {
         try {
           const config = safeConfig();
           if (input.tool !== 'lark-cli' && strict()) return;
-          const policy = strict() ? normalizeToolIdentityPolicy(config) : ctx.publicationPolicy;
-          const decision = strict() ? undefined : ctx.frozenDecision;
-          const senderOpenId = strict() ? ctx.job.openId : nonStrictSenderOpenId;
+          const policy = routePolicy(config);
+          const decision = ctx.frozenDecision;
+          const senderOpenId = routeSenderOpenId();
           const outcomes = await publishTurnCliIdentity({
             currentPolicy: () => getBot(ctx.larkAppId).config.triggerUserAuth,
             botConfig: config,

@@ -25,6 +25,10 @@ import * as scheduler from '../src/core/scheduler.js';
 import * as platformCredentials from '../src/core/platform-credential-source.js';
 import * as publication from '../src/core/turn-cli-identity.js';
 import { freezeAutomationTurnUser } from '../src/services/automation-identity.js';
+import { platformToolCredentialDecision, withDecisionBaseline } from '../src/core/platform-publication-auth.js';
+import { normalizeToolIdentityPolicy } from '../src/services/tool-identity-config.js';
+import { capabilityOfTool } from '../src/core/identity-policy.js';
+import { isLarkToolBound } from '../src/core/lark-tool-binding.js';
 const realPublishTurnCliIdentity = publication.publishTurnCliIdentity;
 const h = { root: '', ds: undefined as any, session: undefined as any,
   store: undefined as any, jobs: undefined as any, storageModel: 'proven', allowed: true, delay: 0, publishes: 0, bot: undefined as any,
@@ -46,16 +50,36 @@ function mockDependencies() {
     if (h.realPublish) return realPublishTurnCliIdentity(args);
     h.publishes++;
     if (h.delay) await new Promise(resolve => setTimeout(resolve, h.delay));
-    const managedOpenId = args.decision?.mode === 'managed_user'
-      ? (args.decision.source === 'sender' ? args.senderOpenId : args.decision.user?.openId)
-      : args.senderOpenId && args.decision?.source === 'none' && args.decision.tools?.includes('bytedcli')
-        ? args.senderOpenId
-        : undefined;
-    const env = managedOpenId
-      ? `BOTMUX_IDENTITY_MODE='user'\nBOTMUX_IDENTITY_OPEN_ID='${managedOpenId}'\nBOTMUX_IDENTITY_TURN='${args.turnId}'\nBYTEDCLI_USER_CLOUD_JWT='${jwt(7200)}'\n`
-      : `BOTMUX_IDENTITY_MODE='host'\nBOTMUX_IDENTITY_TURN='${args.turnId}'\n`;
+    const identityPolicy = withDecisionBaseline(
+      args.policy ?? normalizeToolIdentityPolicy(args.botConfig),
+      args.decision?.baseline,
+    );
     for (const tool of ['bytedcli', 'codebase', 'lark-cli'] as const) {
-      rememberProvenIdentityContent(args.sessionDataDir, args.sessionId, args.turnId!, tool, env);
+      const routeTool = tool === 'codebase' ? 'bytedcli' : tool;
+      const decision = platformToolCredentialDecision({
+        larkAppId: args.botConfig.larkAppId,
+        tool: routeTool,
+        policy: identityPolicy,
+        ...(args.decision ? { decisionRecord: args.decision } : {}),
+        ...(args.senderOpenId ? { senderOpenId: args.senderOpenId } : {}),
+        bindingInstalled: tool === 'lark-cli'
+          && isLarkToolBound(args.botConfig, args.sessionDataDir, args.sessionId),
+      });
+      const governed = identityPolicy.perTurnTools.includes(routeTool);
+      const routeGated = governed || decision.mode === 'delegated'
+        || (decision.mode === 'managed_user' && decision.source === 'sender');
+      if (routeGated && !identityPolicy.perTurnCapabilities.has(capabilityOfTool(routeTool))) continue;
+      const turnId = args.turnId!;
+      const env = decision.mode === 'managed_user'
+        ? tool === 'lark-cli'
+          ? `BOTMUX_IDENTITY_MODE='user'\nLARKSUITE_CLI_APP_ID='${app}'\nLARKSUITE_CLI_USER_ACCESS_TOKEN='uat-${decision.user.openId}'\nBOTMUX_IDENTITY_OPEN_ID='${decision.user.openId}'\nBOTMUX_IDENTITY_TURN='${turnId}'\n`
+          : tool === 'codebase'
+            ? `BOTMUX_IDENTITY_MODE='user'\nBOTMUX_IDENTITY_OPEN_ID='${decision.user.openId}'\nBOTMUX_IDENTITY_TURN='${turnId}'\nCODEBASE_CLI_USER_JWT='${jwt(7200)}'\n`
+            : `BOTMUX_IDENTITY_MODE='user'\nBOTMUX_IDENTITY_OPEN_ID='${decision.user.openId}'\nBOTMUX_IDENTITY_TURN='${turnId}'\nBYTEDCLI_USER_CLOUD_JWT='${jwt(7200)}'\n`
+        : decision.mode === 'denied'
+          ? `BOTMUX_IDENTITY_MODE='denied'\nBOTMUX_DENY_MESSAGE='denied'\nBOTMUX_IDENTITY_TURN='${turnId}'\n`
+          : `BOTMUX_IDENTITY_MODE='host'\nBOTMUX_IDENTITY_TURN='${turnId}'\n`;
+      rememberProvenIdentityContent(args.sessionDataDir, args.sessionId, turnId, tool, env);
     }
     return [];
   });
@@ -487,5 +511,74 @@ describe.skipIf(process.platform !== 'linux')('registered scheduled identity', (
     h.bot.apiOnly = false;
     h.store.close(); h.store = ScheduleAuthorityStore.open(h.root);
     expect(await resolveDetachedScheduledExecutionIdentity(input())).toBeNull();
+  });
+  it('keeps a strict detached lark-cli publication on independent provenance when the frozen default is scoped elsewhere', async () => {
+    const { parseTriggerUserAuthConfig } = await import('../src/services/trigger-user-auth.js');
+    const defaultUser = { larkAppId: app, openId: 'ou_default', unionId: 'on_default' };
+    recordPerson(app, defaultUser.openId, defaultUser.unionId);
+    h.bot = {
+      larkAppId: app, apiOnly: false,
+      triggerUserAuth: parseTriggerUserAuthConfig({
+        enabled: true, tools: ['lark-cli', 'bytedcli'],
+        bytecloudExecution: 'read-machine-write-actor',
+      }),
+      automationIdentity: { user: defaultUser, tools: ['bytedcli'], credentialSource: 'local' },
+    };
+    freezeAutomationTurnUser(h.ds, turn, defaultUser, { source: 'bot_default', tools: ['bytedcli'] });
+    h.ds.managedTurnOrigin.callerOpenId = defaultUser.openId;
+    const job = registerScheduledBackgroundExecution(input())!;
+    expect(job).toMatchObject({ openId: defaultUser.openId });
+
+    const result = await resolveDetachedScheduledExecutionIdentity({ ...input(), tool: 'lark-cli' });
+    expect(result?.env).toContain("BOTMUX_IDENTITY_OPEN_ID='ou_bg0001'");
+    expect(result?.env).not.toContain("BOTMUX_IDENTITY_OPEN_ID='ou_default'");
+    expect(recallProvenIdentityContent(h.root, 's-bg', `background:${job.id}`, 'bytedcli'))
+      .toContain("BOTMUX_IDENTITY_OPEN_ID='ou_default'");
+  });
+  it('refuses a strict detached lark-cli publication with no provenance instead of borrowing the scoped default', async () => {
+    const { parseTriggerUserAuthConfig } = await import('../src/services/trigger-user-auth.js');
+    const defaultUser = { larkAppId: app, openId: 'ou_default', unionId: 'on_default' };
+    recordPerson(app, defaultUser.openId, defaultUser.unionId);
+    h.bot = {
+      larkAppId: app, apiOnly: false,
+      triggerUserAuth: parseTriggerUserAuthConfig({
+        enabled: true, tools: ['lark-cli', 'bytedcli'],
+        bytecloudExecution: 'read-machine-write-actor',
+      }),
+      automationIdentity: { user: defaultUser, tools: ['bytedcli'], credentialSource: 'local' },
+    };
+    freezeAutomationTurnUser(h.ds, turn, defaultUser, { source: 'bot_default', tools: ['bytedcli'] });
+    h.ds.managedTurnOrigin.callerOpenId = defaultUser.openId;
+    h.store.updateTask(app, 'abcd1234', (task: any) => ({
+      ...task, ownerOpenId: undefined, ownerUnionId: undefined,
+    }));
+    vi.spyOn(registry, 'getOwnerOpenId').mockReturnValue(undefined);
+    const job = registerScheduledBackgroundExecution(input())!;
+
+    expect(await resolveDetachedScheduledExecutionIdentity({ ...input(), tool: 'lark-cli' })).toBeNull();
+    const body = recallProvenIdentityContent(h.root, 's-bg', `background:${job.id}`, 'lark-cli');
+    expect(body).toContain("BOTMUX_IDENTITY_MODE='denied'");
+    expect(body).not.toContain("BOTMUX_IDENTITY_OPEN_ID='ou_default'");
+  });
+  it('keeps a strict detached lark-cli publication on a frozen default whose scope includes lark-cli', async () => {
+    const { parseTriggerUserAuthConfig } = await import('../src/services/trigger-user-auth.js');
+    const defaultUser = { larkAppId: app, openId: 'ou_default', unionId: 'on_default' };
+    recordPerson(app, defaultUser.openId, defaultUser.unionId);
+    h.bot = {
+      larkAppId: app, apiOnly: false,
+      triggerUserAuth: parseTriggerUserAuthConfig({
+        enabled: true, tools: ['lark-cli', 'bytedcli'],
+        bytecloudExecution: 'read-machine-write-actor',
+      }),
+      automationIdentity: { user: defaultUser, tools: ['lark-cli'], credentialSource: 'local' },
+    };
+    freezeAutomationTurnUser(h.ds, turn, defaultUser, { source: 'bot_default', tools: ['lark-cli'] });
+    h.ds.managedTurnOrigin.callerOpenId = defaultUser.openId;
+    const job = registerScheduledBackgroundExecution(input())!;
+
+    const result = await resolveDetachedScheduledExecutionIdentity({ ...input(), tool: 'lark-cli' });
+    expect(result?.env).toContain("BOTMUX_IDENTITY_OPEN_ID='ou_default'");
+    expect(recallProvenIdentityContent(h.root, 's-bg', `background:${job.id}`, 'lark-cli'))
+      .toContain("BOTMUX_IDENTITY_OPEN_ID='ou_default'");
   });
 });
