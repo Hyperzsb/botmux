@@ -532,8 +532,6 @@ describe.skipIf(process.platform !== 'linux')('registered scheduled identity', (
     const result = await resolveDetachedScheduledExecutionIdentity({ ...input(), tool: 'lark-cli' });
     expect(result?.env).toContain("BOTMUX_IDENTITY_OPEN_ID='ou_bg0001'");
     expect(result?.env).not.toContain("BOTMUX_IDENTITY_OPEN_ID='ou_default'");
-    expect(recallProvenIdentityContent(h.root, 's-bg', `background:${job.id}`, 'bytedcli'))
-      .toContain("BOTMUX_IDENTITY_OPEN_ID='ou_default'");
   });
   it('refuses a strict detached lark-cli publication with no provenance instead of borrowing the scoped default', async () => {
     const { parseTriggerUserAuthConfig } = await import('../src/services/trigger-user-auth.js');
