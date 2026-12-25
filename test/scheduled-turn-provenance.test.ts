@@ -19,12 +19,57 @@ import {
   trustedCallerForScheduledTask,
 } from '../src/core/scheduled-turn-provenance.js';
 import { botHomePath } from '../src/adapters/cli/read-isolation.js';
+import { scheduledTurnNeedsCreatorProvenance } from '../src/core/schedule-identity-claim.js';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
 import type { ScheduledTask } from '../src/types.js';
 
 const TASK_ID = 'abcdef12';
 const TURN_UUID = '12345678-1234-1234-1234-123456789abc';
 const TURN_ID = `schedule:${TASK_ID}:${TURN_UUID}`;
+
+describe('scheduledTurnNeedsCreatorProvenance', () => {
+  it('consults claims only for a per-turn governed task with no higher-priority assignment', () => {
+    expect(scheduledTurnNeedsCreatorProvenance({ perTurnTools: ['lark-cli'] })).toBe(true);
+    expect(scheduledTurnNeedsCreatorProvenance({
+      runAsUser: { openId: 'ou_explicit' }, perTurnTools: ['lark-cli'],
+    })).toBe(false);
+    expect(scheduledTurnNeedsCreatorProvenance({
+      frozenUser: { openId: 'ou_default' }, frozenSource: 'bot_default', perTurnTools: ['lark-cli'],
+    })).toBe(false);
+    expect(scheduledTurnNeedsCreatorProvenance({
+      frozenSource: 'automatic_default', perTurnTools: ['lark-cli'],
+    })).toBe(false);
+    expect(scheduledTurnNeedsCreatorProvenance({ perTurnTools: [] })).toBe(false);
+  });
+
+  it('only treats an assignment as full coverage when its tool scope covers every per-turn tool', () => {
+    expect(scheduledTurnNeedsCreatorProvenance({
+      frozenUser: { openId: 'ou_default' },
+      frozenSource: 'bot_default',
+      frozenTools: ['lark-cli', 'bytedcli'],
+      perTurnTools: ['lark-cli', 'bytedcli'],
+    })).toBe(false);
+    // A bot default scoped to lark-cli must not suppress provenance for bytedcli.
+    expect(scheduledTurnNeedsCreatorProvenance({
+      frozenUser: { openId: 'ou_default' },
+      frozenSource: 'bot_default',
+      frozenTools: ['lark-cli'],
+      perTurnTools: ['lark-cli', 'bytedcli'],
+    })).toBe(true);
+    expect(scheduledTurnNeedsCreatorProvenance({
+      runAsUser: { openId: 'ou_explicit' },
+      frozenTools: [],
+      perTurnTools: ['lark-cli'],
+    })).toBe(true);
+    // No governed tools means no creator provenance regardless of scope.
+    expect(scheduledTurnNeedsCreatorProvenance({
+      frozenUser: { openId: 'ou_default' },
+      frozenSource: 'bot_default',
+      frozenTools: [],
+      perTurnTools: [],
+    })).toBe(false);
+  });
+});
 
 describe('parseScheduledTurnId', () => {
   it('extracts the task id from a scheduled turn id', () => {

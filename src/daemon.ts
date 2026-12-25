@@ -44,6 +44,7 @@ import { recentRepoChoices } from './core/recent-repo-choices.js';
 import { freezeBytedcliHostLayout } from './core/bytedcli-host-layout.js';
 import { resolveAskDeliveryRoute } from './core/native-gateway-ask-dispatch.js';
 import { wireAskCardDelivery } from './core/native-gateway-ask-control.js';
+import { matchCliSession } from './core/cli-session-match.js';
 import { isCoreOnlyProcess, isNativeGatewayCoreProcess } from './core/runtime-mode.js';
 import { createdGroupWorkingDir } from './services/created-groups-store.js';
 import { configuredCliExecutionMode, delegatedCliExecutionAllowed } from './core/cli-execution-mode.js';
@@ -6128,7 +6129,16 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
     try { return getBot(ds.larkAppId).config.automationIdentity?.user
       ?? getBot(ds.larkAppId).config.toolIdentity?.user; } catch { return undefined; }
   })();
-  if ((authority.task.runAsUser || configuredDefault) && snapshot === undefined) {
+  // A missing snapshot must stay fail-closed even after the live bot default
+  // is cleared: the frozen decision still records that admission expected one.
+  // Talker tasks are the exception: their bot default is never injected (F4),
+  // so an absent snapshot must reach authorizeTalkerScheduleRun, which still
+  // rejects an explicit runAsUser/runAsClaim fail-closed.
+  const frozenDefaultExpectation = frozenDecision?.source === 'bot_default'
+    || frozenDecision?.source === 'automatic_default'
+    || frozenDecision?.baseline?.fixedBotUser != null;
+  if (!isTalkerScheduledTask(authority.task)
+    && (authority.task.runAsUser || configuredDefault || frozenDefaultExpectation) && snapshot === undefined) {
     // Never substitute the creator for an explicitly configured automation
     // principal. A turn accepted before that configuration must be re-fired so
     // the scheduler can freeze the new decision.
@@ -6180,9 +6190,10 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
     runAsUser: task.runAsUser,
     frozenUser,
     frozenSource: frozenDecision?.source,
+    frozenTools: frozenDecision?.tools,
     perTurnTools: publicationPolicy.perTurnTools,
   });
-  let senderOpenId = task.runAsUser?.openId ?? frozenUser?.openId;
+  let senderOpenId: string | undefined;
   let identity: ScheduledRunIdentity | undefined;
   if (isTalkerScheduledTask(task)) {
     const talkerTarget = { chatId: ds.chatId, chatType: ds.chatType === 'p2p' ? 'p2p' as const : 'group' as const };
@@ -6199,10 +6210,17 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
   } else if (creatorProvenanceRequired) {
     // Only the provenance class consults the claimant/creator record. Host
     // mode and higher-priority explicit/default assignments neither need nor
-    // emit a no_creator claim card.
-    identity = resolveScheduledRunIdentity(task, ds.larkAppId,
+    // emit a no_creator claim card. The selected execution user is scoped per
+    // tool by the frozen decision; it is never the whole-turn sender for a
+    // governed tool outside that scope, so resolve the independent creator or
+    // claimant provenance from the durable task instead.
+    identity = resolveScheduledRunIdentity({ ...task, runAsUser: undefined }, ds.larkAppId,
       (openId, unionId) => canOperate(ds.larkAppId, ds.chatId, openId, unionId));
     senderOpenId = identity.ok ? identity.openId : undefined;
+  } else if (!frozenDecision && task.runAsUser) {
+    // Legacy reply targets recorded only the selected automation user; keep
+    // that whole-turn sender when no frozen per-tool decision exists.
+    senderOpenId = task.runAsUser.openId;
   }
   if (ds.session.failedTurnRecovery?.scheduleReplay) {
     assertScheduledReplayPrincipal(ds.session, turnId, identity?.ok ? identity : undefined);
@@ -6222,7 +6240,7 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
       const origin = ds.managedTurnOrigin;
       return !origin?.callerOpenId || origin.turnId === turnId || origin.identityTurnId === turnId;
     });
-    noteScheduledIdentityRestored(ds, task, turnId, identity);
+    noteScheduledIdentityRestored(ds, authority.task, turnId, identity);
   }
   const outcomes = await publishTurnCliIdentity({
     currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
@@ -16363,19 +16381,6 @@ ipcRoute('GET', '/api/adopt-session/:pid', (_req, res, params) => {
  * opencode2 共享托管 service，命中必须恰好一个：0 个 → miss，≥2 个
  * （两个话题/机器人并发导入同一外部会话的重复绑定）→ conflict。
  */
-export function matchCliSession(
-  activeSessions: Iterable<DaemonSession>,
-  cliId: string,
-  cliSessionId: string,
-): { kind: 'hit'; session: DaemonSession } | { kind: 'miss' } | { kind: 'conflict' } {
-  const matches = [...activeSessions].filter(
-    (ds) => ds.session.cliId === cliId && ds.session.cliSessionId === cliSessionId,
-  );
-  if (matches.length === 0) return { kind: 'miss' };
-  if (matches.length > 1) return { kind: 'conflict' };
-  return { kind: 'hit', session: matches[0] };
-}
-
 // GET /api/session-by-cli/:cliId/:cliSessionId — 按 (cliId, cliSessionId) 反查
 // 活跃 botmux 会话路由。托管 service 场景（opencode2 的 ask 插件运行在所有
 // 客户端共用的 service 里）：hook 子进程继承的是启动该 service 时固化的 ambient

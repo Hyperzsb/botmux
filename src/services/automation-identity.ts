@@ -252,7 +252,7 @@ export function resolveAutomationIdentity(input: {
     existingAppServer?: unknown;
   };
   explicit?: AutomationUser;
-  explicitSource?: 'task' | 'connector';
+  explicitSource?: 'task' | 'connector' | 'run_as';
   provenance?: AutomationUser;
   /** Injected for tests; defaults to the bot's live access policy. */
   canUse?: (user: AutomationUser) => boolean;

@@ -1,5 +1,6 @@
 import { CLI_OPTIONS } from '../../setup/bot-config-editor.js';
 import type { PromptStage } from '../../skills/prompt-fragments.js';
+import { larkUserNativeEffective, type LarkUserNativeEffectiveInput } from '../../services/tool-identity-config.js';
 
 export type PreviewChatMode = 'group-multi-bot' | 'group-solo' | 'dm-solo';
 export interface CustomizationScenario {
@@ -9,6 +10,7 @@ export interface CustomizationScenario {
   attentionSend: boolean;
   triggerUserAuth: boolean;
   larkTool: boolean;
+  larkToolUserNative: boolean;
   whiteboard: boolean;
   chatContext: boolean;
   attachments: boolean;
@@ -26,7 +28,7 @@ export interface CustomizationScenario {
 
 export const DEFAULT_CUSTOMIZATION_SCENARIO: CustomizationScenario = {
   cliId: 'claude-code', replyDelivery: 'send', chatMode: 'group-multi-bot',
-  attentionSend: true, triggerUserAuth: false, larkTool: false,
+  attentionSend: true, triggerUserAuth: false, larkTool: false, larkToolUserNative: false,
   whiteboard: false, chatContext: false, attachments: false, summaryMemory: false,
   workflowHint: false, noVisibleOutputHint: false, crossPrincipalInterruption: false,
   personalSubstitute: false,
@@ -47,7 +49,9 @@ export interface CustomizationBotOption {
   replyDelivery?: 'send' | 'transcript' | null;
   replyDeliveryDefault?: 'send' | 'transcript' | null;
   promptInjection?: 'default' | 'none';
-  triggerUserAuth?: { enabled?: boolean; tools?: string[] } | null;
+  triggerUserAuth?: { enabled?: boolean; tools?: string[]; capabilities?: string[] } | null;
+  toolIdentity?: { tools?: string[]; user?: { openId?: string } } | null;
+  toolIdentityInvalid?: string | null;
   larkToolBinding?: boolean;
   summaryMemory?: boolean;
   summaryMemoryPath?: string;
@@ -58,13 +62,23 @@ export interface CustomizationBotOption {
 export function scenarioFromBot(current: CustomizationScenario, bot: CustomizationBotOption): CustomizationScenario {
   const cliId = CLI_OPTIONS.some(option => option.id === bot.cliId) ? bot.cliId! : current.cliId;
   const auth = bot.triggerUserAuth?.enabled === true;
+  const larkToolUserNative = larkUserNativeEffective({
+    // /api/bots is untyped JSON; the predicate only compares tool/capability
+    // strings, so the narrowed runtime config is safe to pass through.
+    triggerUserAuth: bot.triggerUserAuth as LarkUserNativeEffectiveInput['triggerUserAuth'],
+    toolIdentity: bot.toolIdentity ?? undefined,
+    toolIdentityInvalid: bot.toolIdentityInvalid ?? undefined,
+  });
   return {
     ...current,
     cliId,
     replyDelivery: bot.replyDelivery ?? bot.replyDeliveryDefault ?? (cliId === 'doubao' ? 'transcript' : 'send'),
     promptInjection: bot.promptInjection ?? 'default',
     triggerUserAuth: auth,
-    larkTool: auth && bot.larkToolBinding !== false && (bot.triggerUserAuth?.tools?.includes('lark-cli') ?? false),
+    // The managed binding is installed by larkToolBinding alone (independent
+    // of the per-turn auth toggle); the native flag mirrors runtime R1 claims.
+    larkTool: bot.larkToolBinding === true,
+    larkToolUserNative,
     summaryMemory: bot.summaryMemory === true,
     summaryMemoryPath: bot.summaryMemoryPath?.trim() || undefined,
     envelopeMode: 'auto',

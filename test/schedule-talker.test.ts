@@ -258,6 +258,17 @@ describe('authorizeTalkerScheduleRun', () => {
     await expect(authorizeTalkerScheduleRun(claimed.task, record(task), deps())).rejects.toThrow(/claimant/);
   });
 
+  it('never runs as a selected execution user', async () => {
+    const task = talkerTask();
+    const selected = talkerTask({
+      runAsUser: { larkAppId: 'cli_target', openId: 'ou_admin', unionId: 'on_admin' } as any,
+    });
+    await expect(authorizeTalkerScheduleRun(task, record(selected), deps()))
+      .rejects.toThrow(/not a selected execution user/);
+    await expect(authorizeTalkerScheduleRun(selected, record(task), deps()))
+      .rejects.toThrow(/not a selected execution user/);
+  });
+
   it('refuses unexpected delegated authority on the record', async () => {
     const task = talkerTask();
     await expect(authorizeTalkerScheduleRun(task, record(task, { runScopes: ['bytedcli'] }), deps())).rejects.toThrow(/delegated authority/);

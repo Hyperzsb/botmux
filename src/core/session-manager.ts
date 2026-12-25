@@ -30,6 +30,7 @@ import { recordReceiverServiceBirthEvent } from '../services/run-birth-authoriza
 import { creatorFactsFromTrustedCaller } from '../services/creator-birth.js';
 import { recordScheduledSessionRun } from './scheduled-send.js';
 import { scheduledAuthorityAdmissionKey } from './scheduled-turn-provenance.js';
+import { isTalkerScheduledTask } from './schedule-talker.js';
 import { basename, dirname, join, isAbsolute } from 'node:path';
 import { expandHome, validateWorkingDir } from './working-dir.js';
 import { config } from '../config.js';
@@ -1915,6 +1916,8 @@ export interface PromptPreviewTurnOverrides {
   crossPrincipalInterruption: boolean;
   triggerUserAuth?: TriggerUserAuthConfig;
   larkToolAppId?: string;
+  /** Effective native lark-cli mode for the previewed scenario (R1). */
+  larkToolUserNative?: boolean;
   noTransport?: boolean;
   nativeGateway?: boolean;
 }
@@ -2333,6 +2336,8 @@ export function buildNewTopicBlocks(
         opts.preview.larkToolAppId,
         locale,
         noTransport,
+        undefined,
+        opts.preview.larkToolUserNative,
       )
       : credentialBoundaryForPrompt(
         opts?.larkAppId,
@@ -2871,7 +2876,14 @@ export function buildFollowUpBlocks(
     const speakers = turnSpeakersForPrompt(opts?.larkAppId, sessionId, opts?.sender);
     if (opts?.preview) {
       const credentialBoundary = noTransport && needsInlineCredentialBoundary && opts.preview.larkToolAppId
-        ? buildManagedLarkToolPromptBlocks(opts.preview.triggerUserAuth, opts.preview.larkToolAppId, opts.locale, true, speakers)
+        ? buildManagedLarkToolPromptBlocks(
+          opts.preview.triggerUserAuth,
+          opts.preview.larkToolAppId,
+          opts.locale,
+          true,
+          speakers,
+          opts.preview.larkToolUserNative,
+        )
         : '';
       if (credentialBoundary) blocks.push({ key: 'credentials', text: credentialBoundary });
       else if (speakers) blocks.push({ key: 'credentials', text: buildTurnSpeakersBlock(speakers, opts?.locale) });
@@ -6776,13 +6788,18 @@ export async function executeScheduledTask(
   // human trusted caller; delegated tools are published separately from the
   // host authority record.
   const delegatedRun = isDelegatedScheduleRun(task);
+  // A talker task runs as its creator under the talker policy; a bot default
+  // must never be injected as its execution user (authorizeTalkerScheduleRun
+  // rejects a selected execution user). Keep a pre-existing task.runAsUser
+  // untouched so that guard still fails closed instead of silently stripping it.
+  const talkerRun = isTalkerScheduledTask(task);
   // Resolve the execution identity at fire time, once, and freeze it below.
   // The task's own Run as outranks the bot default and must not be blocked by
   // an unrelated revoked/invalid default: the shared resolver validates only
   // the winning candidate. A configured-but-unusable winner fails the fire
   // closed instead of falling through to the creator.
   const explicitRunAsUser = delegatedRun ? undefined : task.runAsUser;
-  const automationIdentity = delegatedRun ? undefined : resolveAutomationIdentity({
+  const automationIdentity = delegatedRun || (talkerRun && !explicitRunAsUser) ? undefined : resolveAutomationIdentity({
     appId: larkAppId,
     chatId: task.chatId,
     config: bot.config,

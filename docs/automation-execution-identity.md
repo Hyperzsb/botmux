@@ -98,8 +98,8 @@ preview 隔离验证：相关 5 个单测文件 537 通过、3 个既有跳过�
 
 - `bun run build`：通过（tsc、脚本与测试桩类型检查、Dashboard bundle、domain/dist/embed 审计）。
 - `bun run test --maxWorkers 4` 分三批、共 28 个相关文件：645 + 220 + 786 = 1651 通过，3 个既有用例跳过，0 失败。覆盖 automation identity resolver/config、入群 owner/participant 与自动化默认身份、scheduled provenance、scheduler、dashboard IPC/config/payload、connector API、turn CLI identity、lark-tool binding 与重启恢复。
-- 以 patch SHA-256 `18ec11d5f056fcb32484af1abe4bef57db38ecff2f7ac97aee17eab805daa578` 集成到 preview 的 `feat/byte_approval/dev` canonical，执行 `bun run switch:here && bun run daemon:restart`。实际 supervisor（pid 3127839）、daemon（pid 3127857）与 Dashboard 均从该 checkout 的 `dist` 启动；23 个会话恢复，2 个 tmux worker 重新挂接，scheduler 启动 2/2 任务，日志无启动错误。
-- Loopback IPC 只读验证：`GET /api/bot-default-oncall` 返回 200 且包含 `automationIdentity`；`PUT /api/bot-automation-identity` 空 body 返回 400 `no_valid_fields` 且未写 `bots.json`（mtime 不变）；`GET /api/automation-users` 返回 200。IPv6 Dashboard `http://[2605:340:cd52:700:bf87:dee0:bd61:d0ef]:7891/` 与 `/__health` 均返回 200。
+- 以 patch SHA-256 `18ec11d5f056fcb32484af1abe4bef57db38ecff2f7ac97aee17eab805daa578` 集成到 preview 的 `feat/byte_approval/dev` canonical，执行 `bun run switch:here && bun run daemon:restart`。实际 supervisor、daemon 与 Dashboard 均从该 checkout 的 `dist` 启动；23 个会话恢复，2 个 tmux worker 重新挂接，scheduler 启动 2/2 任务，日志无启动错误。
+- Loopback IPC 只读验证：`GET /api/bot-default-oncall` 返回 200 且包含 `automationIdentity`；`PUT /api/bot-automation-identity` 空 body 返回 400 `no_valid_fields` 且未写 `bots.json`（mtime 不变）；`GET /api/automation-users` 返回 200。IPv6 Dashboard 首页与 `/__health` 均返回 200。
 - 未变更 online。preview 当前 Bot 未开启入群自动开工，本次未在飞书内实际触发群入群或定时任务；真实用户的 lark-cli 授权以及 Base/Wiki/Docx scopes 仍需按上文在人工验证中确认。
 
 ### 入群首轮身份发布补丁（2026-11-06 后续）
@@ -108,7 +108,7 @@ preview 隔离验证：相关 5 个单测文件 537 通过、3 个既有跳过�
 
 修复：在 reply target 就绪后按 `ds.pendingTurnId ?? joinTurnId` 发布首轮身份；shared 路径先 arm 再发布；auto-worktree 与 repo-card 路径在返回前发布；显式冻结的 `automationUser: null` 不再回退到事件 sender。
 
-preview canonical 修复后验证：相关 6 个测试文件 291 通过；`group-join-shared-routing.test.ts` 51 通过（新增“shared 首轮按 exact turnId 发布已验证操作人身份”用例）。重新构建并 `bun run use:here && bun run daemon:restart`；实际 supervisor（pid 3390802）、daemon（pid 3390820）自 2026-11-06T06:19:18Z 运行，Dashboard 在线。未变更 online。
+preview canonical 修复后验证：相关 6 个测试文件 291 通过；`group-join-shared-routing.test.ts` 51 通过（新增“shared 首轮按 exact turnId 发布已验证操作人身份”用例）。重新构建并 `bun run use:here && bun run daemon:restart`；实际 supervisor、daemon 自 2026-11-06T06:19:18Z 运行，Dashboard 在线。未变更 online。
 
 ### 复审补充修复（2026-11-06 后续）
 
@@ -125,7 +125,7 @@ preview canonical 修复后验证：相关 6 个测试文件 291 通过；`group
 - 相关 5 个测试文件 217 通过、0 失败；构建通过。
 - 全量 `bun run test`：2037 通过、2 跳过；12 个文件失败。用同一批失败文件在干净 `HEAD` 基线 worktree（`node_modules` symlink，未 install）复跑，同样 12 个文件失败，原因与本改动无关：root 下 chmod 权限断言失效、`/proc/<pid>/comm` 返回 `MainThread`、既有 `vi.mock` 与 `schedule-store` 漂移、Dashboard/浏览器与沙箱环境用例。身份相关用例无失败。
 - 将复审目录中的 4 个补充测试文件复制到 canonical 临时运行（运行后删除）：213 个用例中 212 通过，复审新增的 5 项检查全部通过。唯一失败来自复审快照中继承的旧断言 `parseAutomationIdentityConfig(rawForeignApp).value === undefined`——它与同一文件新增的「无效默认不得回退到其它真人」检查互相矛盾（后者要求解析结果携带无效状态）。canonical 已按新契约把该旧断言改为 `isInvalidAutomationIdentity(...) === true`。
-- `bun run switch:here && bun run daemon:restart` 成功；实际 supervisor（pid 3532096）、daemon（pid 3532114）、Dashboard（pid 3532115）自 2026-11-06T06:49:46Z 运行，`bun dist/cli.js status` 均为 online。IPv6 Dashboard `http://[2605:340:cd52:700:bf87:dee0:bd61:d0ef]:7891/` 返回 200，dist 包含 `automationIdentityInvalid`、`automation_tool_scope_excluded` 等新符号。
+- `bun run switch:here && bun run daemon:restart` 成功；实际 supervisor、daemon、Dashboard 自 2026-11-06T06:49:46Z 运行，`bun dist/cli.js status` 均为 online。IPv6 Dashboard 返回 200，dist 包含 `automationIdentityInvalid`、`automation_tool_scope_excluded` 等新符号。
 - 未变更 online；未在飞书内触发真实定时任务或入群 OAuth 业务轮次。
 
 ### 第二轮复审补充修复（2026-11-06 后续）
@@ -139,5 +139,5 @@ preview canonical 修复后验证：相关 6 个测试文件 291 通过；`group
 - 相关 6 个测试文件 341 通过、0 失败。
 - 复审 round2 目录的 5 个补充测试文件：294 个用例 293 通过；3 项新增检查全部通过。唯一失败是复审快照继承的旧断言（`resolveAutomationUser` 仍按 Bot 默认 `tools` 期望 `bytedcli`），它与同轮新增的「显式选择使用独立 scope」检查冲突；canonical 已按新契约更新该断言。
 - 全量 `bun run test`：2037 通过、2 跳过；仍为既有 12 个环境相关文件失败，失败文件与干净 `HEAD` 基线逐文件一致（root 下 chmod 权限断言、`/proc/<pid>/comm`、既有 mock/UI 环境），身份相关用例无失败。
-- `bun run build` 通过；`bun run switch:here && bun run daemon:restart` 后实际 supervisor（pid 4126600）、daemon（pid 4126618）、Dashboard（pid 4126619）自 2026-11-06T07:42:04Z 运行并处于 online。
+- `bun run build` 通过；`bun run switch:here && bun run daemon:restart` 后实际 supervisor、daemon、Dashboard 自 2026-11-06T07:42:04Z 运行并处于 online。
 - 未变更 online；未在飞书内触发真实定时任务或入群 OAuth 业务轮次。

@@ -15,7 +15,7 @@ import { webhookCredentialTurnId } from './workflow-event-turn.js';
 import { dispatchDidRun } from '../services/webhook-idempotency.js';
 import { outputDeliveryJournal } from '../services/output-delivery-journal.js';
 import { armTriggerStreamingCard, discardTriggerStreamingCard } from './trigger-streaming-card.js';
-import { normalizeToolIdentityPolicy } from '../services/tool-identity-config.js';
+import { assertToolIdentitySession, normalizeToolIdentityPolicy, toolIdentityPolicyActive } from '../services/tool-identity-config.js';
 import { assertAutomationUserAllowed, assertAutomationSession, automationTrustedCaller, resolveAutomationIdentity, type AutomationUser } from '../services/automation-identity.js';
 import { explicitAutomationIdentityTools } from '../services/automation-identity-config.js';
 import { buildAutomaticTurnDecision } from './tool-identity-decision.js';
@@ -45,7 +45,7 @@ import { creatorFactsFromTrustedCaller } from '../services/creator-birth.js';
 import { getBot, getStrictOwnerOpenId, ownerUnionIdVerdict, effectiveDefaultWorkingDir, LarkTransportDisabledError } from '../bot-registry.js';
 import { isNativeGatewayCoreProcess } from './runtime-mode.js';
 import { resolveSender, type ResolvedSender } from '../im/lark/identity-cache.js';
-import type { RunAsResolution } from './run-as.js';
+import { runAsConflictsWithExecutionUser, type RunAsResolution } from './run-as.js';
 import { beginReplyTargetTurn } from './reply-target.js';
 import { renderInboundMessageLocation } from './reply-message.js';
 import { getChatMode, getMessageChatId, sendMessage, replyMessage, resolveUnionIdFromOpenIdStrict, type ChatMode } from '../im/lark/client.js';
@@ -1441,13 +1441,20 @@ async function dispatchSessionTurn(
   let executionUserSource: import('../services/automation-identity.js').AutomationIdentitySource =
     executionUser ? 'connector' : 'none';
   let executionUserTools: import('../services/trigger-user-auth.js').TriggerUserAuthTool[] | undefined;
+  // The scoped webhook-user route maps the connector-authenticated caller
+  // without Bot operate rights (#4892); every other automatic selection has
+  // already proven (or must prove) operate access.
+  let executionUserRequiresOperate = true;
   const prepareExecutionIdentity = async (target: DaemonSession): Promise<void> => {
     const botConfig = getBot(target.larkAppId).config;
     const identityPolicy = normalizeToolIdentityPolicy(botConfig);
     executionUserTools ??= explicitAutomationIdentityTools(botConfig);
     const missingProvenance = !executionUser && executionUserSource === 'none'
       && identityPolicy.perTurnTools.length > 0;
-    if (executionUser) assertAutomationSession(executionUser, target, executionUserTools);
+    if (executionUser) {
+      if (executionUserRequiresOperate) assertAutomationSession(executionUser, target, executionUserTools);
+      else assertToolIdentitySession(botConfig, target, executionUserTools ?? explicitAutomationIdentityTools(botConfig));
+    }
     inheritTriggerReplyAnchor(target, triggerId);
     target.session.replyTargets ??= {};
     target.session.replyTargets[triggerId] = { ...target.session.replyTargets[triggerId],
@@ -1992,12 +1999,65 @@ async function dispatchSessionTurn(
     return { ok: false, errorCode: 'chat_not_allowed', error: 'resolved session chat is outside the webhook connector scope' };
   }
 
-  // No connector-level selection: an automation trigger may use the bot's
-  // explicit Run as default. Resolve it now that the target chat is known, and
-  // freeze it on this exact turn below. A configured but unusable default is
-  // fail-closed (no user, hence governed tools deny) — never fall through to
-  // the trigger's session owner or a host login.
-  if (!executionUser && internal?.useBotAutomationDefault) {
+  // A connector-forced execution user is authorized before any target lookup,
+  // preserving the historical admission error precedence (connector denial
+  // and steer rejection outrank membership/runAs checks).
+  if (executionUser) {
+    if (executionUserRequiresOperate) assertAutomationUserAllowed(executionUser, larkAppId, chatId);
+    if (steerRequested) return { ok: false, errorCode: 'bad_request', error: 'run_as_user_cannot_steer_another_turn' };
+  }
+
+  const httpVirtual = isHttpVirtualSession(chatId);
+  const requestedHeadlessId = req.source.type === 'headless' && chatId.startsWith('headless_')
+    ? chatId.slice('headless_'.length)
+    : undefined;
+  if (!httpVirtual) {
+    const inChat = await groupsStore.botInChat(larkAppId, chatId);
+    if (inChat !== true) {
+      return inChat === false
+        ? { ok: false, errorCode: 'bot_not_in_chat', error: `bot ${larkAppId} is not in chat ${chatId}` }
+        : { ok: false, errorCode: 'bot_chat_membership_unverified', error: `could not verify membership of bot ${larkAppId} in chat ${chatId}` };
+    }
+  }
+  // Validate a trusted `runAs` before resolving or freezing any automatic
+  // default: an explicit person outranks the bot default, a rejected person
+  // never falls back to it, and a connector-forced execution user must agree
+  // with it (no silent override in either direction).
+  let runAsPerson: ResolvedSender | undefined;
+  let runAsUnionId: string | undefined;
+  let runAsAdmissionEnforcesOperate = false;
+  if (runAs !== undefined) {
+    if (httpVirtual || !deps.resolveRunAs) {
+      return { ok: false, errorCode: 'bad_request', error: 'runAs requires a real chat target and a trusted host caller' };
+    }
+    const admitted = await deps.resolveRunAs(chatId, runAs);
+    if (!admitted.ok) {
+      return admitted.reason === 'invalid'
+        ? { ok: false, errorCode: 'bad_request', error: 'runAs must be an ou_ open_id or an email address' }
+        : admitted.reason === 'unresolved'
+          ? { ok: false, errorCode: 'run_as_unresolved', error: 'runAs person could not be resolved to a user of this bot' }
+          : { ok: false, errorCode: 'run_as_not_allowed', error: 'runAs person is not allowed to operate this bot in the target chat' };
+    }
+    if (executionUser && runAsConflictsWithExecutionUser(admitted, executionUser)) {
+      return { ok: false, triggerId, errorCode: 'bad_request', error: 'runAs conflicts with the connector execution user' };
+    }
+    runAsUnionId = admitted.unionId;
+    // The scoped webhook-user route and the internal parent wake resolve
+    // identity only (the connector or original talk admission authorizes
+    // dispatch, per #4892); neither can claim Bot operate rights, so they
+    // never fold into a managed automation decision.
+    runAsAdmissionEnforcesOperate = !internal?.authenticatedCreator
+      && !(deps.verifiedUserWebhook && deps.webhookChatScope !== undefined);
+    runAsPerson = await resolveSender(larkAppId, admitted.openId, 'user').catch(() => undefined)
+      ?? { openId: admitted.openId, type: 'user' as const };
+  }
+
+  // No connector-level selection and no explicit runAs: an automation trigger
+  // may use the bot's explicit Run as default. Resolve it now that the target
+  // chat is known, and freeze it on this exact turn below. A configured but
+  // unusable default is fail-closed (no user, hence governed tools deny) —
+  // never fall through to the trigger's session owner or a host login.
+  if (!executionUser && !runAsPerson && internal?.useBotAutomationDefault) {
     const resolved = resolveAutomationIdentity({
       appId: larkAppId,
       chatId,
@@ -2025,46 +2085,13 @@ async function dispatchSessionTurn(
         `[trigger] execution identity source=${resolved.source} user=${executionUser.openId} `
         + `app=${larkAppId} chat=${chatId}`,
       );
+      assertAutomationUserAllowed(executionUser, larkAppId, chatId);
+      if (steerRequested) return { ok: false, errorCode: 'bad_request', error: 'run_as_user_cannot_steer_another_turn' };
       // A bot-default identity is resolved after the presentation decision
       // above; keep an identity-bearing trigger on the exact-turn path just as
       // an explicit connector selection is.
       loudTurnId ??= triggerId;
     }
-  }
-
-  if (executionUser) {
-    assertAutomationUserAllowed(executionUser, larkAppId, chatId);
-    if (steerRequested) return { ok: false, errorCode: 'bad_request', error: 'run_as_user_cannot_steer_another_turn' };
-  }
-  const httpVirtual = isHttpVirtualSession(chatId);
-  const requestedHeadlessId = req.source.type === 'headless' && chatId.startsWith('headless_')
-    ? chatId.slice('headless_'.length)
-    : undefined;
-  if (!httpVirtual) {
-    const inChat = await groupsStore.botInChat(larkAppId, chatId);
-    if (inChat !== true) {
-      return inChat === false
-        ? { ok: false, errorCode: 'bot_not_in_chat', error: `bot ${larkAppId} is not in chat ${chatId}` }
-        : { ok: false, errorCode: 'bot_chat_membership_unverified', error: `could not verify membership of bot ${larkAppId} in chat ${chatId}` };
-    }
-  }
-  let runAsPerson: ResolvedSender | undefined;
-  let runAsUnionId: string | undefined;
-  if (runAs !== undefined) {
-    if (httpVirtual || !deps.resolveRunAs) {
-      return { ok: false, errorCode: 'bad_request', error: 'runAs requires a real chat target and a trusted host caller' };
-    }
-    const admitted = await deps.resolveRunAs(chatId, runAs);
-    if (!admitted.ok) {
-      return admitted.reason === 'invalid'
-        ? { ok: false, errorCode: 'bad_request', error: 'runAs must be an ou_ open_id or an email address' }
-        : admitted.reason === 'unresolved'
-          ? { ok: false, errorCode: 'run_as_unresolved', error: 'runAs person could not be resolved to a user of this bot' }
-          : { ok: false, errorCode: 'run_as_not_allowed', error: 'runAs person is not allowed to operate this bot in the target chat' };
-    }
-    runAsUnionId = admitted.unionId;
-    runAsPerson = await resolveSender(larkAppId, admitted.openId, 'user').catch(() => undefined)
-      ?? { openId: admitted.openId, type: 'user' as const };
   }
 
   // Mirror the inbound @ routing: a 普通群 in `new-topic` mode forks a fresh
@@ -2150,6 +2177,47 @@ async function dispatchSessionTurn(
     || !await bindWebhookToolCredential(webhookCredential.proof, larkAppId, runAsPerson.openId, runAsUnionId, triggerId))) {
     return { ok: false, triggerId, errorCode: 'webhook_tool_credential_unavailable',
       error: 'Webhook caller credential unavailable; submit a new request with a valid JWT' };
+  }
+
+  // A verified `runAs` person is this turn's explicit execution identity. Fold
+  // it into the same frozen turn decision as a connector selection, outranking
+  // any bot automation default (already skipped above). A policy-free bot has
+  // nothing to freeze here and keeps its legacy runAs behavior.
+  if (runAsPerson?.openId && runAsUnionId && !executionUser) {
+    const botConfig = getBot(larkAppId).config;
+    if (toolIdentityPolicyActive(normalizeToolIdentityPolicy(botConfig))) {
+      const runAsUser: AutomationUser = {
+        larkAppId,
+        openId: runAsPerson.openId,
+        unionId: runAsUnionId,
+        ...(runAsPerson.name ? { name: runAsPerson.name } : {}),
+      };
+      const resolved = resolveAutomationIdentity({
+        appId: larkAppId,
+        chatId,
+        config: botConfig,
+        explicit: runAsUser,
+        explicitSource: 'run_as',
+        ...(runAsAdmissionEnforcesOperate ? {} : { canUse: () => true }),
+      });
+      if (resolved.failure || !resolved.user) {
+        const error = `automation_identity_unavailable:${resolved.failure ?? 'invalid_identity'}`;
+        logger.warn(
+          `[trigger] refusing runAs turn for ${larkAppId}/${chatId}: ${error} `
+          + `(source=${resolved.source})`,
+        );
+        return { ok: false, triggerId, errorCode: 'trigger_failed', error };
+      }
+      executionUser = resolved.user;
+      executionUserSource = resolved.source;
+      executionUserTools = resolved.tools;
+      executionUserRequiresOperate = runAsAdmissionEnforcesOperate;
+      // Keep an identity-bearing runAs trigger on the exact-turn path just as
+      // an explicit connector selection or bot default is. The trusted caller
+      // stays the legacy bare caller (new/existing session content) so queue
+      // promotion and steering keep their historical semantics.
+      loudTurnId ??= triggerId;
+    }
   }
 
   const recheckDispatch = async (check: () => Promise<boolean>): Promise<TriggerResponse | undefined> => {

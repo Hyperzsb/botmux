@@ -71,6 +71,7 @@ export interface AuthorizedScheduledSessionContext {
   publicationPolicy: NormalizedToolIdentityPolicy;
   frozenDecision?: ToolIdentityDecisionRecord;
   publicationSenderOpenId?: string;
+  creatorProvenanceRequired: boolean;
   ownerFallback?: string;
   runIdentity: ScheduledRunIdentity | {
     ok: true;
@@ -186,12 +187,16 @@ export function resolveAuthorizedScheduledSession(
     runAsUser: task.runAsUser,
     frozenUser,
     frozenSource: frozenDecision?.source,
+    frozenTools: frozenDecision?.tools,
     perTurnTools: publicationPolicy.perTurnTools,
   });
-  let publicationSenderOpenId = task.runAsUser?.openId ?? frozenUser?.openId;
+  let publicationSenderOpenId: string | undefined;
   let ownerFallback: string | undefined;
   if (creatorProvenanceRequired) {
-    const identity = resolveScheduledRunIdentity(task, larkAppId,
+    // The selected execution user is scoped per tool by the frozen decision;
+    // it is never the whole-turn sender for a governed tool outside that
+    // scope. Resolve the independent creator/claimant from the durable task.
+    const identity = resolveScheduledRunIdentity({ ...task, runAsUser: undefined }, larkAppId,
       (openId, unionId) => canOperate(larkAppId, chatId, openId, unionId));
     publicationSenderOpenId = identity.ok ? identity.openId : undefined;
     if (identity.ok) noteSenderUnionId(larkAppId, identity.openId, identity.unionId);
@@ -199,12 +204,19 @@ export function resolveAuthorizedScheduledSession(
     const ownerOpenId = principalFallback ? getOwnerOpenId(larkAppId) : undefined;
     ownerFallback = ownerOpenId && canOperate(larkAppId, chatId, ownerOpenId) ? ownerOpenId : undefined;
     if (!identity.ok && ownerFallback) publicationSenderOpenId = ownerFallback;
+  } else if (!frozenDecision && task.runAsUser) {
+    // Legacy reply targets recorded only the selected automation user; keep
+    // that whole-turn sender when no frozen per-tool decision exists.
+    publicationSenderOpenId = task.runAsUser.openId;
   }
   const runIdentity: AuthorizedScheduledSessionContext['runIdentity'] =
     rawSnapshot !== undefined
       ? (rawSnapshot
           ? explicitIdentity(rawSnapshot, 'frozen')
-          : { ok: false as const, reason: 'no_creator' as const })
+          : frozenDecision && !frozenDecision.failure && frozenDecision.source === 'none'
+            ? resolveScheduledRunIdentity(task, larkAppId,
+                (openId, unionId) => canOperate(larkAppId, chatId, openId, unionId))
+            : { ok: false as const, reason: 'no_creator' as const })
       : task.runAsUser
         ? explicitIdentity(task.runAsUser, 'task')
         : frozenUser
@@ -216,6 +228,7 @@ export function resolveAuthorizedScheduledSession(
     task, publicationPolicy,
     ...(frozenDecision ? { frozenDecision } : {}),
     ...(publicationSenderOpenId ? { publicationSenderOpenId } : {}),
+    creatorProvenanceRequired,
     ...(ownerFallback ? { ownerFallback } : {}),
     runIdentity,
   };
@@ -406,6 +419,12 @@ export async function resolveDetachedScheduledExecutionIdentity(input: {
   };
   if (input.tool !== 'lark-cli' && strict()) return null;
   const turnId = `background:${ctx.job.id}`;
+  // The scoped publication sender is the whole-turn principal only when the
+  // creator/provenance lane actually owns that scope. Host-mode and legacy
+  // records keep the historical job principal fallback; a scoped assignment
+  // with no creator must not silently borrow the job's execution user.
+  const nonStrictSenderOpenId = ctx.publicationSenderOpenId
+    ?? (ctx.creatorProvenanceRequired ? undefined : ctx.job.openId);
   const referenceTool = input.tool === 'codebase' || input.tool === 'bitscli' ? 'bytedcli' : input.tool;
   const current = (tool: DetachedIdentityRouteTool = input.tool) =>
     recallProvenIdentityContent(input.sessionDataDir, input.sessionId, turnId, tool);
@@ -424,7 +443,7 @@ export async function resolveDetachedScheduledExecutionIdentity(input: {
     const config = safeConfig();
     const policy = strict() ? normalizeToolIdentityPolicy(config) : ctx.publicationPolicy;
     const decision = strict() ? undefined : ctx.frozenDecision;
-    const senderOpenId = strict() ? ctx.job.openId : (ctx.publicationSenderOpenId ?? ctx.job.openId);
+    const senderOpenId = strict() ? ctx.job.openId : nonStrictSenderOpenId;
     return platformToolCredentialDecision({
       larkAppId: ctx.larkAppId,
       tool: tool === 'codebase' || tool === 'bitscli' ? 'bytedcli' : tool,
@@ -442,7 +461,7 @@ export async function resolveDetachedScheduledExecutionIdentity(input: {
   }
   const expectedPrincipalOpenId = strict()
     ? ctx.job.openId
-    : (ctx.publicationSenderOpenId ?? ctx.job.openId);
+    : nonStrictSenderOpenId;
   const bodyMatches = (
     body: string | undefined,
     requestedTool: DetachedIdentityRouteTool,
@@ -471,7 +490,8 @@ export async function resolveDetachedScheduledExecutionIdentity(input: {
     expected: ToolCredentialDecision,
   ): boolean => bodyMatches(body, requestedTool, expected)
     && !cachedIdentityNeedsRefresh(
-      body, expected.mode === 'managed_user' ? expected.user.openId : expectedPrincipalOpenId,
+      body,
+      expected.mode === 'managed_user' ? expected.user.openId : (expectedPrincipalOpenId ?? ''),
     );
   // Legacy Lark UATs are opaque (no exp claim); ask the provider each time.
   if (referenceTool === 'lark-cli'
@@ -488,7 +508,7 @@ export async function resolveDetachedScheduledExecutionIdentity(input: {
           if (input.tool !== 'lark-cli' && strict()) return;
           const policy = strict() ? normalizeToolIdentityPolicy(config) : ctx.publicationPolicy;
           const decision = strict() ? undefined : ctx.frozenDecision;
-          const senderOpenId = strict() ? ctx.job.openId : (ctx.publicationSenderOpenId ?? ctx.job.openId);
+          const senderOpenId = strict() ? ctx.job.openId : nonStrictSenderOpenId;
           const outcomes = await publishTurnCliIdentity({
             currentPolicy: () => getBot(ctx.larkAppId).config.triggerUserAuth,
             botConfig: config,

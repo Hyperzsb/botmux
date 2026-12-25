@@ -213,6 +213,35 @@ describe('automation execution identity', () => {
     });
   });
 
+  it('preserves an explicit empty tool scope in the frozen decision', () => {
+    const ds = { session: {} } as DaemonSession;
+    freezeAutomationTurnUser(ds, 'turn_empty', user, { source: 'bot_default', tools: [] });
+    expect(ds.session.replyTargets?.turn_empty).toMatchObject({
+      automationUser: user,
+      automationIdentitySource: 'bot_default',
+      automationIdentityTools: [],
+      toolIdentityDecision: { mode: 'managed_user', source: 'bot_default', tools: [] },
+    });
+  });
+
+  it('keeps a scoped bot default on its own tools while explicit runAs outranks it across the per-turn scope', () => {
+    const defaultUser = { larkAppId: 'app_a', openId: 'ou_default', unionId: 'on_default' };
+    const runAs = { larkAppId: 'app_a', openId: 'ou_runas', unionId: 'on_runas' };
+    const config = {
+      larkToolBinding: true,
+      triggerUserAuth: { enabled: true, tools: ['lark-cli', 'bytedcli'], fallback: 'none' },
+      automationIdentity: { user: defaultUser, tools: ['lark-cli'] },
+    };
+    const canUse = () => true;
+    // A bot default limited to lark-cli must not broaden into bytedcli.
+    expect(resolveAutomationIdentity({ appId: 'app_a', chatId: 'oc', config, canUse }))
+      .toMatchObject({ user: defaultUser, source: 'bot_default', tools: ['lark-cli'] });
+    // A trusted explicit runAs owns the whole governed turn scope.
+    expect(resolveAutomationIdentity({
+      appId: 'app_a', chatId: 'oc', config, explicit: runAs, explicitSource: 'run_as', canUse,
+    })).toMatchObject({ user: runAs, source: 'run_as', tools: ['lark-cli', 'bytedcli'] });
+  });
+
   it('resolves task selection first, then the bot default, then verified provenance (per-turn ON only)', () => {
     const defaultUser = { larkAppId: 'app_a', openId: 'ou_default', unionId: 'on_default' };
     const creator = { larkAppId: 'app_a', openId: 'ou_creator', unionId: 'on_creator' };

@@ -8,7 +8,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { matchCliSession } from '../src/daemon.js';
+import { matchCliSession } from '../src/core/cli-session-match.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 function fakeSession(over: {

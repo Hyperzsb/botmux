@@ -24,6 +24,7 @@ import * as sessions from '../src/services/session-store.js';
 import * as scheduler from '../src/core/scheduler.js';
 import * as platformCredentials from '../src/core/platform-credential-source.js';
 import * as publication from '../src/core/turn-cli-identity.js';
+import { freezeAutomationTurnUser } from '../src/services/automation-identity.js';
 const realPublishTurnCliIdentity = publication.publishTurnCliIdentity;
 const h = { root: '', ds: undefined as any, session: undefined as any,
   store: undefined as any, jobs: undefined as any, storageModel: 'proven', allowed: true, delay: 0, publishes: 0, bot: undefined as any,
@@ -45,8 +46,13 @@ function mockDependencies() {
     if (h.realPublish) return realPublishTurnCliIdentity(args);
     h.publishes++;
     if (h.delay) await new Promise(resolve => setTimeout(resolve, h.delay));
-    const env = args.decision?.mode === 'managed_user'
-      ? `BOTMUX_IDENTITY_MODE='user'\nBOTMUX_IDENTITY_OPEN_ID='${args.senderOpenId}'\nBOTMUX_IDENTITY_TURN='${args.turnId}'\nBYTEDCLI_USER_CLOUD_JWT='${jwt(7200)}'\n`
+    const managedOpenId = args.decision?.mode === 'managed_user'
+      ? (args.decision.source === 'sender' ? args.senderOpenId : args.decision.user?.openId)
+      : args.senderOpenId && args.decision?.source === 'none' && args.decision.tools?.includes('bytedcli')
+        ? args.senderOpenId
+        : undefined;
+    const env = managedOpenId
+      ? `BOTMUX_IDENTITY_MODE='user'\nBOTMUX_IDENTITY_OPEN_ID='${managedOpenId}'\nBOTMUX_IDENTITY_TURN='${args.turnId}'\nBYTEDCLI_USER_CLOUD_JWT='${jwt(7200)}'\n`
       : `BOTMUX_IDENTITY_MODE='host'\nBOTMUX_IDENTITY_TURN='${args.turnId}'\n`;
     for (const tool of ['bytedcli', 'codebase', 'lark-cli'] as const) {
       rememberProvenIdentityContent(args.sessionDataDir, args.sessionId, args.turnId!, tool, env);
@@ -163,6 +169,40 @@ describe.skipIf(process.platform !== 'linux')('registered scheduled identity', (
     expect(resolveAuthorizedScheduledSession(h.root, 's-bg', turn)).toBeNull();
     delete h.bot.automationIdentity;
     expect(resolveAuthorizedScheduledSession(h.root, 's-bg', turn)).toBeNull();
+  });
+  it('registers and runs a no-default creator task from a real host freeze snapshot', async () => {
+    h.bot.triggerUserAuth = { enabled: true, tools: ['bytedcli'], fallback: 'none' };
+    freezeAutomationTurnUser(h.ds, turn, null, { source: 'none', tools: ['bytedcli'] });
+    expect(h.session.replyTargets[turn]).toMatchObject({
+      automationUser: null, automationIdentitySource: 'none',
+    });
+    expect(resolveAuthorizedScheduledSession(h.root, 's-bg', turn)?.runIdentity)
+      .toEqual({ ok: true, openId: 'ou_bg0001', unionId: 'on_bg0001', source: 'creator' });
+
+    const job = registerScheduledBackgroundExecution(input());
+    expect(job).toMatchObject({ openId: 'ou_bg0001', unionId: 'on_bg0001' });
+
+    const first = await resolveDetachedScheduledExecutionIdentity(input());
+    expect(first?.env).toContain("BOTMUX_IDENTITY_MODE='user'");
+    expect(first?.env).toContain("BOTMUX_IDENTITY_OPEN_ID='ou_bg0001'");
+    expect(h.publishes).toBe(1);
+
+    const second = await resolveDetachedScheduledExecutionIdentity(input());
+    expect(second?.env).toBe(first?.env);
+    expect(h.publishes).toBe(1);
+
+    h.allowed = false;
+    expect(await resolveDetachedScheduledExecutionIdentity(input())).toBeNull();
+    expect(h.store.backgroundExecutions(app, 's-bg')).toEqual([]);
+    expect(recallProvenIdentityContent(h.root, 's-bg', `background:${job!.id}`, 'bytedcli')).toBeUndefined();
+  });
+  it('keeps a failed no-default freeze snapshot fail-closed for background registration', () => {
+    h.bot.triggerUserAuth = { enabled: true, tools: ['bytedcli'], fallback: 'none' };
+    freezeAutomationTurnUser(h.ds, turn, null, {
+      source: 'none', tools: ['bytedcli'], failure: 'invalid_identity',
+    });
+    expect(resolveAuthorizedScheduledSession(h.root, 's-bg', turn)).toBeNull();
+    expect(registerScheduledBackgroundExecution(input())).toBeNull();
   });
   it('refuses an explicit task run-as when the turn has no frozen snapshot', () => {
     h.store.updateTask(app, 'abcd1234', (task: any) => ({

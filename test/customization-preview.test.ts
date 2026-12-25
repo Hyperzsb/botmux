@@ -149,7 +149,12 @@ describe('customization preview API: real Feishu prompt channels', () => {
 
     const managed = await preview({ triggerUserAuth: true, larkTool: true });
     expect(managed.body.channels[0].text).toContain('<botmux_lark_tool>');
+    expect(managed.body.channels[0].text).toContain('用谁的哪份授权由 botmux 决定');
     expect(managed.body.inactiveReasons['ai.credentials.on_auth_failure']).toContain('托管绑定');
+
+    const native = await preview({ triggerUserAuth: true, larkTool: true, larkToolUserNative: true });
+    expect(native.body.channels[0].text).toContain('本机 lark-cli 自己的配置和用户登录');
+    expect(native.body.channels[0].text).not.toContain('用谁的哪份授权由 botmux 决定');
 
     const enabled = await preview({
       whiteboard: true, chatContext: true, attachments: true, summaryMemory: true, summaryMemoryPath: 'memory.md',

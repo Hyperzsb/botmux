@@ -823,8 +823,23 @@ function ScopedCustomization(props: {
         replyDeliveryDefault: bot.replyDeliveryDefault === 'transcript' || bot.replyDeliveryDefault === 'send' ? bot.replyDeliveryDefault : null,
         promptInjection: bot.promptInjection === 'none' || bot.promptInjection === 'default' ? bot.promptInjection : undefined,
         triggerUserAuth: bot.triggerUserAuth && typeof bot.triggerUserAuth === 'object'
-          ? { enabled: bot.triggerUserAuth.enabled === true, tools: Array.isArray(bot.triggerUserAuth.tools) ? bot.triggerUserAuth.tools.filter((tool: unknown) => typeof tool === 'string') : [] }
+          ? {
+            enabled: bot.triggerUserAuth.enabled === true,
+            tools: Array.isArray(bot.triggerUserAuth.tools) ? bot.triggerUserAuth.tools.filter((tool: unknown) => typeof tool === 'string') : [],
+            ...(Array.isArray(bot.triggerUserAuth.capabilities)
+              ? { capabilities: bot.triggerUserAuth.capabilities.filter((cap: unknown) => typeof cap === 'string') }
+              : {}),
+          }
           : null,
+        toolIdentity: bot.toolIdentity && typeof bot.toolIdentity === 'object'
+          ? {
+            ...(Array.isArray(bot.toolIdentity.tools) ? { tools: bot.toolIdentity.tools.filter((tool: unknown) => typeof tool === 'string') } : {}),
+            ...(bot.toolIdentity.user && typeof bot.toolIdentity.user === 'object'
+              ? { user: { openId: typeof bot.toolIdentity.user.openId === 'string' ? bot.toolIdentity.user.openId : undefined } }
+              : {}),
+          }
+          : null,
+        toolIdentityInvalid: typeof bot.toolIdentityInvalid === 'string' ? bot.toolIdentityInvalid : null,
         larkToolBinding: typeof bot.larkToolBinding === 'boolean' ? bot.larkToolBinding : undefined,
         summaryMemory: bot.summaryMemory === true,
         summaryMemoryPath: typeof bot.summaryMemoryPath === 'string' ? bot.summaryMemoryPath : undefined,

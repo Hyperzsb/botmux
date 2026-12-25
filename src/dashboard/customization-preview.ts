@@ -55,6 +55,8 @@ export interface CustomizationPreviewScenario {
   attentionSend: boolean;
   triggerUserAuth: boolean;
   larkTool: boolean;
+  /** Effective native lark-cli mode for the previewed bot scenario (R1). */
+  larkToolUserNative: boolean;
   whiteboard: boolean;
   chatContext: boolean;
   attachments: boolean;
@@ -131,6 +133,7 @@ export function parseCustomizationPreviewScenario(value: unknown): Customization
     attentionSend: bool(raw, 'attentionSend', true),
     triggerUserAuth: bool(raw, 'triggerUserAuth', false),
     larkTool: bool(raw, 'larkTool', false),
+    larkToolUserNative: bool(raw, 'larkToolUserNative', false),
     whiteboard: bool(raw, 'whiteboard', false),
     chatContext: bool(raw, 'chatContext', false),
     attachments: bool(raw, 'attachments', false),
@@ -491,6 +494,7 @@ export function buildCustomizationPreview(input: {
       crossPrincipalInterruption: scenario.crossPrincipalInterruption,
       triggerUserAuth: scenario.triggerUserAuth ? { enabled: true, tools: ['lark-cli'] } : undefined,
       larkToolAppId: scenario.larkTool ? 'cli_preview_bot' : undefined,
+      larkToolUserNative: scenario.larkToolUserNative,
       noTransport: scope === 'wecom',
       nativeGateway: scope === 'wecom',
     };
@@ -518,6 +522,7 @@ export function buildCustomizationPreview(input: {
           attentionSendSupported: scenario.attentionSend,
           triggerUserAuth: preview.triggerUserAuth,
           larkToolAppId: preview.larkToolAppId,
+          larkToolUserNative: preview.larkToolUserNative,
           replyDelivery: scenario.personalSubstitute ? 'transcript' : scenario.replyDelivery,
           solo: scenario.chatMode !== 'group-multi-bot',
           cliId: scenario.cliId,

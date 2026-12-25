@@ -26,6 +26,7 @@ import {
   SCHEDULE_IDENTITY_RERUN_ACTION,
   type ScheduleClaimCardTask,
 } from '../im/lark/schedule-identity-claim-card.js';
+import type { TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import type {
   ScheduleAuthorityRecord,
   ScheduleClaimCardRecord,
@@ -52,17 +53,26 @@ export type ScheduledRunIdentity =
 
 /** Whether a scheduled turn still needs the legacy creator/claim provenance
  * lane. Explicit task/default assignments and native host mode have already
- * resolved their authority and must not create a spurious `no_creator` card. */
+ * resolved their authority and must not create a spurious `no_creator` card.
+ * A scoped assignment (for example a bot default limited to `lark-cli`) covers
+ * only its own tool scope; any governed tool outside that scope still needs
+ * independent provenance. An undefined `frozenTools` is a legacy unscoped
+ * record and keeps its historical full-turn meaning. */
 export function scheduledTurnNeedsCreatorProvenance(input: {
   runAsUser?: unknown;
   frozenUser?: unknown;
   frozenSource?: string;
-  perTurnTools: readonly unknown[];
+  frozenTools?: readonly TriggerUserAuthTool[];
+  perTurnTools: readonly TriggerUserAuthTool[];
 }): boolean {
+  if (input.perTurnTools.length === 0) return false;
   const assignedSource = input.frozenSource === 'task'
     || input.frozenSource === 'bot_default'
     || input.frozenSource === 'automatic_default';
-  return !input.runAsUser && !input.frozenUser && !assignedSource && input.perTurnTools.length > 0;
+  const assigned = !!(input.runAsUser || input.frozenUser || assignedSource);
+  if (!assigned) return true;
+  if (input.frozenTools === undefined) return false;
+  return input.perTurnTools.some(tool => !input.frozenTools!.includes(tool));
 }
 
 /**

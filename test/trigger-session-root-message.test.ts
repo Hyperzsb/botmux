@@ -164,6 +164,8 @@ import { config } from '../src/config.js';
 import { readSessionTurns, recordSessionTurnInput } from '../src/services/session-turns.js';
 import { mergeQueuedCliInput, type PendingCliInput } from '../src/utils/pending-input-queue.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
+import { selectToolCredential } from '../src/core/tool-identity-policy.js';
+import { normalizeToolIdentityPolicy } from '../src/services/tool-identity-config.js';
 
 vi.mock('../src/im/lark/identity-cache.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/im/lark/identity-cache.js')>(),
@@ -1213,6 +1215,242 @@ describe('triggerSessionTurn rootMessageId target', () => {
       } finally {
         assistant.spawn = { kind: 'off' };
       }
+    });
+
+    const RUNAS_UNION = 'on_runas_person';
+    const BOT_DEFAULT = 'ou_bot_default';
+    const BOT_DEFAULT_UNION = 'on_bot_default';
+    const activePolicy = (extra: Record<string, unknown> = {}) => ({
+      larkAppId: APP,
+      cliId: 'claude-code',
+      workingDir: '/tmp',
+      larkToolBinding: true,
+      triggerUserAuth: { enabled: true, tools: ['lark-cli'] },
+      ...extra,
+    });
+    const automationDefaultC = {
+      user: { larkAppId: APP, openId: BOT_DEFAULT, unionId: BOT_DEFAULT_UNION },
+      tools: ['lark-cli'],
+    };
+    const activeBot = (config: Record<string, unknown>, allowedUsers: string[]) => ({
+      config: { allowedUsers, ...config },
+      resolvedAllowedUsers: allowedUsers,
+      resolvedBlockedUsers: [],
+      botName: 'Bot',
+      botOpenId: 'ou_bot',
+    });
+    const frozenDecision = (ds: DaemonSession, turnId: string) =>
+      ds.session.replyTargets?.[turnId]?.toolIdentityDecision;
+    const effectiveLarkCredential = (ds: DaemonSession, turnId: string) => {
+      const decision = frozenDecision(ds, turnId)!;
+      return selectToolCredential({
+        larkAppId: APP,
+        tool: 'lark-cli',
+        authority: 'automatic',
+        policy: normalizeToolIdentityPolicy(mockGetBot().config),
+        turn: { user: decision.user, source: decision.source, tools: decision.tools, failure: decision.failure },
+        senderOpenId: ds.session.replyTargets?.[turnId]?.senderOpenId,
+      });
+    };
+
+    it.each(['new', 'existing'] as const)(
+      'freezes a trusted runAs person as the turn identity under per-turn auth (%s session)',
+      async mode => {
+        mockGetBot.mockReturnValue(activeBot(activePolicy(), [PERSON]));
+        const activeSessions = new Map<string, DaemonSession>();
+        const send = vi.fn();
+        if (mode === 'existing') {
+          activeSessions.set(sessionKey(ROOT, APP), existingDs({
+            worker: { send } as any,
+            initConfig: {
+              larkToolBinding: true,
+              triggerUserAuth: { enabled: true, tools: ['lark-cli'] },
+            } as any,
+          }));
+        }
+        const req = mode === 'new'
+          ? runAsRequest({ rootMessageId: ROOT })
+          : runAsRequest({ chatId: undefined, sessionId: 'sess_existing' });
+        const res = await triggerSessionTurn(req, deps(activeSessions));
+        expect(res).toMatchObject({ ok: true });
+        const ds = activeSessions.get(sessionKey(ROOT, APP))!;
+        const turnId = res.triggerId!;
+        const target = ds.session.replyTargets?.[turnId];
+        expect(target?.automationUser).toMatchObject({ larkAppId: APP, openId: PERSON, unionId: RUNAS_UNION });
+        expect(target?.automationIdentitySource).toBe('run_as');
+        expect(target?.automationIdentityTools).toEqual(['lark-cli']);
+        expect(target?.toolIdentityDecision).toMatchObject({
+          v: 1,
+          authority: 'automatic',
+          mode: 'managed_user',
+          source: 'run_as',
+          user: { larkAppId: APP, openId: PERSON, unionId: RUNAS_UNION },
+          tools: ['lark-cli'],
+        });
+        expect(target?.toolIdentityDecision?.failure).toBeUndefined();
+        expect(target?.senderOpenId).toBe(PERSON);
+        expect(effectiveLarkCredential(ds, turnId)).toMatchObject({
+          mode: 'managed_user',
+          source: 'run_as',
+          user: { openId: PERSON, unionId: RUNAS_UNION },
+        });
+        const trusted = mode === 'new'
+          ? mockForkWorker.mock.calls.at(-1)?.[1].trustedCaller
+          : (send.mock.calls.at(-1)?.[0] as PendingCliInput).trustedCaller;
+        expect(trusted).toEqual({
+          requestLarkAppId: APP,
+          requestUserOpenId: PERSON,
+          senderType: 'user',
+        });
+      },
+    );
+
+    it('lets a trusted runAs person outrank the bot automation default in the frozen decision and credential', async () => {
+      mockGetBot.mockReturnValue(activeBot(activePolicy({ automationIdentity: automationDefaultC }), [PERSON, BOT_DEFAULT]));
+      const activeSessions = new Map<string, DaemonSession>();
+      const res = await triggerSessionTurn(runAsRequest({ rootMessageId: ROOT }), deps(activeSessions));
+      expect(res).toMatchObject({ ok: true });
+      const ds = activeSessions.get(sessionKey(ROOT, APP))!;
+      const turnId = res.triggerId!;
+      const target = ds.session.replyTargets?.[turnId];
+      expect(target?.automationUser).toMatchObject({ openId: PERSON, unionId: RUNAS_UNION });
+      expect(target?.automationIdentitySource).toBe('run_as');
+      expect(target?.toolIdentityDecision).toMatchObject({
+        mode: 'managed_user',
+        source: 'run_as',
+        user: { openId: PERSON, unionId: RUNAS_UNION },
+      });
+      expect(effectiveLarkCredential(ds, turnId)).toMatchObject({
+        mode: 'managed_user',
+        source: 'run_as',
+        user: { openId: PERSON, unionId: RUNAS_UNION },
+      });
+      expect(mockForkWorker.mock.calls.at(-1)?.[1].trustedCaller).toEqual({
+        requestLarkAppId: APP,
+        requestUserOpenId: PERSON,
+        senderType: 'user',
+      });
+    });
+
+    it('does not fold a trusted runAs when the bot only has an automatic default', async () => {
+      // Automation-only bots keep legacy runAs semantics: the explicit person
+      // must not be rejected as an unsupported capability because the bot
+      // default's tool scope is unrelated to the trusted runAs admission.
+      mockGetBot.mockReturnValue(activeBot({
+        larkAppId: APP,
+        cliId: 'claude-code',
+        workingDir: '/tmp',
+        automationIdentity: automationDefaultC,
+      }, [PERSON]));
+      const activeSessions = new Map<string, DaemonSession>();
+      const res = await triggerSessionTurn(runAsRequest({ rootMessageId: ROOT }), deps(activeSessions));
+      expect(res).toMatchObject({ ok: true });
+      const ds = activeSessions.get(sessionKey(ROOT, APP))!;
+      const turnId = res.triggerId!;
+      expect(ds.session.replyTargets?.[turnId]?.automationUser).toBeUndefined();
+      expect(mockForkWorker.mock.calls.at(-1)?.[1].trustedCaller).toEqual({
+        requestLarkAppId: APP,
+        requestUserOpenId: PERSON,
+        senderType: 'user',
+      });
+    });
+
+    it('rejects a trusted runAs that conflicts with a connector execution user before enqueue', async () => {
+      mockGetBot.mockReturnValue(activeBot(activePolicy(), [PERSON, 'ou_connector_user']));
+      const activeSessions = new Map<string, DaemonSession>();
+      const res = await triggerSessionTurn(runAsRequest({ rootMessageId: ROOT }), deps(activeSessions), {
+        executionUser: { larkAppId: APP, openId: 'ou_connector_user', unionId: 'on_connector_user' },
+      });
+      expect(res).toMatchObject({
+        ok: false,
+        errorCode: 'bad_request',
+        error: expect.stringContaining('conflicts'),
+      });
+      expect(admit).toHaveBeenCalledWith(CHAT, 'person@example.com');
+      expect(activeSessions.size).toBe(0);
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(mockCreateSession).not.toHaveBeenCalled();
+      expect(mockForkWorker).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['not_allowed', 'run_as_not_allowed'],
+      ['unresolved', 'run_as_unresolved'],
+    ] as const)('refuses an inadmissible runAs (%s) without falling back to the bot automation default', async (reason, errorCode) => {
+      mockGetBot.mockReturnValue(activeBot(activePolicy({ automationIdentity: automationDefaultC }), [PERSON, BOT_DEFAULT]));
+      admit.mockResolvedValue({ ok: false, reason });
+      const activeSessions = new Map<string, DaemonSession>();
+      const res = await triggerSessionTurn(runAsRequest({ rootMessageId: ROOT }), deps(activeSessions));
+      expect(res).toMatchObject({ ok: false, errorCode });
+      expect(activeSessions.size).toBe(0);
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(mockCreateSession).not.toHaveBeenCalled();
+      expect(mockForkWorker).not.toHaveBeenCalled();
+    });
+
+    it('refuses a runAs person whose operate access vanished before the turn decision is frozen', async () => {
+      mockGetBot.mockReturnValue(activeBot(activePolicy({ automationIdentity: automationDefaultC }), [BOT_DEFAULT]));
+      const activeSessions = new Map<string, DaemonSession>();
+      const res = await triggerSessionTurn(runAsRequest({ rootMessageId: ROOT }), deps(activeSessions));
+      expect(res).toMatchObject({
+        ok: false,
+        errorCode: 'trigger_failed',
+        error: 'automation_identity_unavailable:access_denied',
+      });
+      expect(activeSessions.size).toBe(0);
+      expect(mockSendMessage).not.toHaveBeenCalled();
+      expect(mockCreateSession).not.toHaveBeenCalled();
+      expect(mockForkWorker).not.toHaveBeenCalled();
+    });
+
+    it('folds a scoped webhook-user runAs under active policy without claiming bot operate rights', async () => {
+      mockGetBot.mockReturnValue(activeBot(activePolicy(), ['ou_someone_else']));
+      const activeSessions = new Map<string, DaemonSession>();
+      const res = await triggerSessionTurn(runAsRequest({ rootMessageId: ROOT }), {
+        ...deps(activeSessions), verifiedUserWebhook: true, webhookChatScope: [CHAT],
+      });
+      expect(res).toMatchObject({ ok: true });
+      const ds = activeSessions.get(sessionKey(ROOT, APP))!;
+      const turnId = res.triggerId!;
+      const target = ds.session.replyTargets?.[turnId];
+      expect(target?.toolIdentityDecision).toMatchObject({
+        mode: 'managed_user',
+        source: 'run_as',
+        user: { openId: PERSON, unionId: RUNAS_UNION },
+        tools: ['lark-cli'],
+      });
+      expect(target?.toolIdentityDecision?.failure).toBeUndefined();
+      expect(effectiveLarkCredential(ds, turnId)).toMatchObject({
+        mode: 'managed_user',
+        source: 'run_as',
+        user: { openId: PERSON, unionId: RUNAS_UNION },
+      });
+    });
+
+    it('folds an internal parent wake runAs under active policy without claiming bot operate rights', async () => {
+      mockGetBot.mockReturnValue(activeBot(activePolicy(), ['ou_someone_else']));
+      const activeSessions = new Map<string, DaemonSession>();
+      const res = await triggerSessionTurn(runAsRequest({ rootMessageId: ROOT }), deps(activeSessions), {
+        authenticatedCreator: { larkAppId: APP, openId: PERSON, senderType: 'user', evidenceId: 'om_source' },
+      });
+      expect(res).toMatchObject({ ok: true });
+      const ds = activeSessions.get(sessionKey(ROOT, APP))!;
+      const turnId = res.triggerId!;
+      const target = ds.session.replyTargets?.[turnId];
+      expect(target?.automationUser).toMatchObject({ larkAppId: APP, openId: PERSON, unionId: RUNAS_UNION });
+      expect(target?.automationIdentitySource).toBe('run_as');
+      expect(target?.toolIdentityDecision).toMatchObject({
+        mode: 'managed_user',
+        source: 'run_as',
+        user: { openId: PERSON, unionId: RUNAS_UNION },
+        tools: ['lark-cli'],
+      });
+      expect(target?.toolIdentityDecision?.failure).toBeUndefined();
+      expect(effectiveLarkCredential(ds, turnId)).toMatchObject({
+        mode: 'managed_user',
+        source: 'run_as',
+        user: { openId: PERSON, unionId: RUNAS_UNION },
+      });
     });
   });
 

@@ -33,6 +33,18 @@ export async function resolveRunAs(
   return { ok: true, openId, unionId };
 }
 
+/** Whether a trusted `runAs` names a different person than the connector's
+ * forced execution user. A connector cannot silently replace its configured
+ * user, nor may the request override it: the two explicit sources must agree
+ * (same app-scoped open_id, and matching union_id when both carry one). */
+export function runAsConflictsWithExecutionUser(
+  admitted: { openId: string; unionId?: string },
+  executionUser: { openId: string; unionId?: string },
+): boolean {
+  return admitted.openId !== executionUser.openId
+    || (!!admitted.unionId && !!executionUser.unionId && admitted.unionId !== executionUser.unionId);
+}
+
 /** Resolve an already authenticated webhook caller without granting Bot operate rights.
  * The connector authorizes dispatch; this mapping only anchors their per-turn identity. */
 export async function resolveWebhookUserIdentity(

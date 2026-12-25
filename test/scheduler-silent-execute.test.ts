@@ -512,6 +512,87 @@ describe('executeScheduledTask — silent thread fire', () => {
     }
   });
 
+  it('does not inject a bot automatic default into a direct talker task', async () => {
+    const c = BOT.config as any;
+    c.triggerUserAuth = { enabled: true, tools: ['bytedcli'], fallback: 'none' };
+    c.automationIdentity = {
+      user: { larkAppId: APP, openId: 'ou_default', unionId: 'on_default' },
+      tools: ['bytedcli'],
+    };
+    const access = await import('../src/im/lark/event-dispatcher.js');
+    const gate = vi.spyOn(access, 'canOperate').mockReturnValue(true);
+    try {
+      const active = new Map<string, DaemonSession>();
+      await executeScheduledTask(
+        baseTask({
+          rootMessageId: ROOT,
+          scope: 'thread',
+          ownerOpenId: 'ou_creator',
+          ownerUnionId: 'on_creator',
+          ownerAccess: 'talk',
+        }),
+        active,
+        refreshCliVersion,
+      );
+      const turnId = forkedTurnId();
+      const ds = active.get(sessionKey(ROOT, APP))!;
+      expect(ds.session.replyTargets?.[turnId]).toMatchObject({
+        automationUser: null,
+        automationIdentitySource: 'none',
+      });
+      expect(forkedPayload().trustedCaller).toMatchObject({
+        requestUserOpenId: 'ou_creator',
+        requestUserUnionId: 'on_creator',
+        source: 'schedule_creator',
+      });
+    } finally {
+      delete c.automationIdentity;
+      delete c.triggerUserAuth;
+      gate.mockRestore();
+    }
+  });
+
+  it('keeps an explicit run-as on a talker task for the downstream talker guard', async () => {
+    const c = BOT.config as any;
+    c.triggerUserAuth = { enabled: true, tools: ['bytedcli'], fallback: 'none' };
+    c.automationIdentity = {
+      user: { larkAppId: APP, openId: 'ou_default', unionId: 'on_default' },
+      tools: ['bytedcli'],
+    };
+    const selected = { larkAppId: APP, openId: 'ou_selected', unionId: 'on_selected' };
+    const access = await import('../src/im/lark/event-dispatcher.js');
+    const gate = vi.spyOn(access, 'canOperate').mockReturnValue(true);
+    try {
+      const active = new Map<string, DaemonSession>();
+      await executeScheduledTask(
+        baseTask({
+          rootMessageId: ROOT,
+          scope: 'thread',
+          ownerOpenId: 'ou_creator',
+          ownerUnionId: 'on_creator',
+          ownerAccess: 'talk',
+          runAsUser: selected,
+        }),
+        active,
+        refreshCliVersion,
+      );
+      const turnId = forkedTurnId();
+      const ds = active.get(sessionKey(ROOT, APP))!;
+      expect(ds.session.replyTargets?.[turnId]).toMatchObject({
+        automationUser: selected,
+        automationIdentitySource: 'task',
+      });
+      expect(forkedPayload().trustedCaller).toMatchObject({
+        requestUserOpenId: 'ou_selected',
+        requestUserUnionId: 'on_selected',
+      });
+    } finally {
+      delete c.automationIdentity;
+      delete c.triggerUserAuth;
+      gate.mockRestore();
+    }
+  });
+
   it.each([false, true])('preserves a fixed tool identity scope when lark binding is %s', async larkToolBinding => {
     const c = BOT.config as any;
     const fixedUser = { larkAppId: APP, openId: 'ou_fixed', unionId: 'on_fixed' };

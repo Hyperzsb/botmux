@@ -1345,6 +1345,144 @@ describe('target daemon consumes signed message authority', () => {
     expect(h.scopeValues.noteScheduledIdentityRestored).not.toHaveBeenCalled();
   });
 
+  it('keeps a scoped bot default on its own tools and publishes the creator for out-of-scope tools', async () => {
+    const h = await targetHarness();
+    const defaultUser = { larkAppId: APP, openId: 'ou_default', unionId: 'on_default' };
+    directSchedule(h);
+    h.scopeValues.getBot = () => ({ config: {
+      ...botConfig({ enabled: true, tools: ['lark-cli', 'bytedcli'], fallback: 'none' }),
+      automationIdentity: { user: defaultUser, tools: ['lark-cli'], credentialSource: 'local' },
+    } });
+    h.ds.session.replyTargets[firstScheduledTurn] = {
+      automationUser: defaultUser,
+      automationIdentitySource: 'bot_default',
+      automationIdentityTools: ['lark-cli'],
+    };
+    larkHomes.set(defaultUser.openId, '/homes/default-c');
+    larkHomes.set(ALICE, '/homes/creator-alice');
+    byteCloudJwts.set(defaultUser.openId, { cn: 'default-c-cloud' });
+    byteCloudJwts.set(ALICE, { cn: 'creator-cloud' });
+
+    await h.run(firstScheduledTurn);
+
+    const larkBody = identityBody('lark-cli', firstScheduledTurn);
+    expect(larkBody).toContain('/homes/default-c');
+    expect(larkBody).not.toContain('/homes/creator-alice');
+    const cloudBody = identityBody('bytedcli', firstScheduledTurn);
+    expect(cloudBody).toContain('creator-cloud');
+    expect(cloudBody).not.toContain('default-c-cloud');
+    expect(h.scopeValues.noteScheduledIdentityRestored).toHaveBeenCalledWith(h.ds,
+      expect.objectContaining({ id: 'a1b2c3d4' }), firstScheduledTurn,
+      { ok: true, openId: ALICE, unionId: 'on_alice', source: 'creator' });
+    // The claim card is settled against the durable authority task, never a
+    // copy with the scoped default injected as a whole-turn runAsUser.
+    const claimTask = (h.scopeValues.noteScheduledIdentityRestored as any).mock.calls.at(-1)?.[1];
+    expect(claimTask.runAsUser).toBeUndefined();
+  });
+
+  it('denies out-of-scope tools instead of reusing a scoped bot default when no creator is usable', async () => {
+    const h = await targetHarness();
+    const defaultUser = { larkAppId: APP, openId: 'ou_default', unionId: 'on_default' };
+    directSchedule(h, { ownerOpenId: undefined, ownerUnionId: undefined });
+    h.scopeValues.getBot = () => ({ config: {
+      ...botConfig({ enabled: true, tools: ['lark-cli', 'bytedcli'], fallback: 'none' }),
+      automationIdentity: { user: defaultUser, tools: ['lark-cli'], credentialSource: 'local' },
+    } });
+    h.ds.session.replyTargets[firstScheduledTurn] = {
+      automationUser: defaultUser,
+      automationIdentitySource: 'bot_default',
+      automationIdentityTools: ['lark-cli'],
+    };
+    larkHomes.set(defaultUser.openId, '/homes/default-c');
+    byteCloudJwts.set(defaultUser.openId, { cn: 'default-c-cloud' });
+
+    await h.run(firstScheduledTurn);
+
+    expect(identityBody('lark-cli', firstScheduledTurn)).toContain('/homes/default-c');
+    const cloudBody = identityBody('bytedcli', firstScheduledTurn);
+    expect(cloudBody).toContain("BOTMUX_IDENTITY_MODE='denied'");
+    expect(cloudBody).not.toContain('default-c-cloud');
+    expect(h.scopeValues.noteScheduledIdentityRestored).not.toHaveBeenCalled();
+  });
+
+  it('lets an out-of-scope tool use its independent fixed user beside a scoped bot default', async () => {
+    const h = await targetHarness();
+    const defaultUser = { larkAppId: APP, openId: 'ou_default', unionId: 'on_default' };
+    const fixedUser = { larkAppId: APP, openId: 'ou_fixed', unionId: 'on_fixed' };
+    directSchedule(h);
+    h.scopeValues.getBot = () => ({ config: {
+      ...botConfig({ enabled: true, tools: ['lark-cli'], fallback: 'none' }),
+      automationIdentity: { user: defaultUser, tools: ['lark-cli'], credentialSource: 'local' },
+      toolIdentity: { user: fixedUser, tools: ['bytedcli'], credentialSource: 'local' },
+    } });
+    h.ds.session.replyTargets[firstScheduledTurn] = {
+      automationUser: defaultUser,
+      automationIdentitySource: 'bot_default',
+      automationIdentityTools: ['lark-cli'],
+    };
+    larkHomes.set(defaultUser.openId, '/homes/default-c');
+    byteCloudJwts.set(fixedUser.openId, { cn: 'fixed-b-cloud' });
+    byteCloudJwts.set(ALICE, { cn: 'creator-cloud' });
+
+    await h.run(firstScheduledTurn);
+
+    expect(identityBody('lark-cli', firstScheduledTurn)).toContain('/homes/default-c');
+    const cloudBody = identityBody('bytedcli', firstScheduledTurn);
+    expect(cloudBody).toContain('fixed-b-cloud');
+    expect(cloudBody).not.toContain('creator-cloud');
+  });
+
+  it('evaluates every governed tool on its independent baseline for an explicit empty scope', async () => {
+    const h = await targetHarness();
+    const defaultUser = { larkAppId: APP, openId: 'ou_default', unionId: 'on_default' };
+    directSchedule(h);
+    h.scopeValues.getBot = () => ({ config: {
+      ...botConfig({ enabled: true, tools: ['lark-cli', 'bytedcli'], fallback: 'none' }),
+      automationIdentity: { user: defaultUser, tools: [], credentialSource: 'local' },
+    } });
+    h.ds.session.replyTargets[firstScheduledTurn] = {
+      automationUser: defaultUser,
+      automationIdentitySource: 'bot_default',
+      automationIdentityTools: [],
+    };
+    larkHomes.set(defaultUser.openId, '/homes/default-c');
+    larkHomes.set(ALICE, '/homes/creator-alice');
+    byteCloudJwts.set(defaultUser.openId, { cn: 'default-c-cloud' });
+    byteCloudJwts.set(ALICE, { cn: 'creator-cloud' });
+
+    await h.run(firstScheduledTurn);
+
+    expect(identityBody('lark-cli', firstScheduledTurn)).toContain('/homes/creator-alice');
+    expect(identityBody('lark-cli', firstScheduledTurn)).not.toContain('/homes/default-c');
+    const cloudBody = identityBody('bytedcli', firstScheduledTurn);
+    expect(cloudBody).toContain('creator-cloud');
+    expect(cloudBody).not.toContain('default-c-cloud');
+  });
+
+  it.each([
+    ['bot_default', { source: 'bot_default' }],
+    ['automatic_default', { source: 'automatic_default' }],
+    ['a frozen fixed bot user', { source: 'none', baseline: {
+      perTurnTools: ['bytedcli'], perTurnCredentialSource: 'local' as const,
+      fixedBotUser: { user: { larkAppId: APP, openId: 'ou_fixed', unionId: 'on_fixed' },
+        tools: ['bytedcli'], credentialSource: 'local' as const },
+    } }],
+  ] as const)('refuses a scheduled turn whose missing snapshot expected %s even after the live default was cleared', async (_label, decisionPatch) => {
+    const h = await targetHarness();
+    directSchedule(h, { ownerOpenId: undefined, ownerUnionId: undefined });
+    h.scopeValues.getBot = () => ({ config: botConfig({ enabled: true, tools: ['bytedcli'] }) });
+    h.ds.session.replyTargets[firstScheduledTurn] = {
+      toolIdentityDecision: {
+        v: 1, authority: 'automatic', mode: 'host', tools: ['bytedcli'],
+        frozenAt: new Date(0).toISOString(), ...decisionPatch,
+      },
+    };
+    const publish = vi.fn();
+    h.scopeValues.publishTurnCliIdentity = publish;
+    await expect(h.run(firstScheduledTurn)).rejects.toThrow('schedule_execution_identity_snapshot_missing');
+    expect(publish).not.toHaveBeenCalled();
+  });
+
   it('runs an ownerless scheduled turn as the bot owner, never the talk-only session principal', async () => {
     const h = await targetHarness();
     h.scopeValues.getOwnerOpenId.mockReturnValue(ALICE);
@@ -2201,6 +2339,39 @@ describe('target daemon consumes signed message authority', () => {
       { ok: true, openId: 'ou_alice_target', unionId: 'on_alice', source: 'creator' });
     // The administrator path must not be consulted for a talker task.
     expect(h.scopeValues.canOperate).not.toHaveBeenCalled();
+  });
+
+  it('runs a talker task as its creator even when the bot has an automatic default user', async () => {
+    const h = await targetHarness();
+    const defaultUser = { larkAppId: APP, openId: 'ou_default', unionId: 'on_default' };
+    h.scopeValues.getBot = () => ({
+      config: {
+        ...botConfig({ enabled: true, tools: ['bytedcli'], fallback: 'none' }),
+        scheduleCreateByTalkers: true,
+        automationIdentity: { user: defaultUser, tools: ['bytedcli'], credentialSource: 'local' },
+      },
+    });
+    talkerSchedule(h);
+    byteCloudJwts.set('ou_alice_target', { cn: 'talker-cloud' });
+    byteCloudJwts.set(defaultUser.openId, { cn: 'default-c-cloud' });
+    await h.run(firstScheduledTurn);
+    const env = identityBody('bytedcli', firstScheduledTurn);
+    expect(env).toContain('talker-cloud');
+    expect(env).not.toContain('default-c-cloud');
+    expect(h.scopeValues.noteScheduledIdentityRestored).toHaveBeenCalledWith(h.ds,
+      expect.objectContaining({ id: 'a1b2c3d4' }), firstScheduledTurn,
+      { ok: true, openId: 'ou_alice_target', unionId: 'on_alice', source: 'creator' });
+  });
+
+  it('still refuses a talker task carrying an explicit execution user', async () => {
+    const h = await targetHarness();
+    enableTalkerPolicy(h);
+    const { task } = talkerSchedule(h);
+    task.runAsUser = { larkAppId: APP, openId: 'ou_default', unionId: 'on_default' };
+    const publish = vi.fn();
+    h.scopeValues.publishTurnCliIdentity = publish;
+    await expect(h.run(firstScheduledTurn)).rejects.toThrow(/not a selected execution user/);
+    expect(publish).not.toHaveBeenCalled();
   });
 
   it('publishes a talker task for a creator whose talk source is platform team membership', async () => {

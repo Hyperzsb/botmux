@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { resolveRunAs, resolveWebhookUserIdentity, type RunAsDeps } from '../src/core/run-as.js';
+import { resolveRunAs, resolveWebhookUserIdentity, runAsConflictsWithExecutionUser, type RunAsDeps } from '../src/core/run-as.js';
 
 function dependencies() {
   return {
@@ -42,5 +42,24 @@ describe('connector-authorized webhook identity mapping', () => {
     expect(await resolveWebhookUserIdentity('cli_bot', 'person@example.com', deps))
       .toEqual({ ok: false, reason: 'unresolved' });
     expect(deps.canOperate).not.toHaveBeenCalled();
+  });
+});
+
+describe('runAs vs connector execution user', () => {
+  const alice = { openId: 'ou_alice', unionId: 'on_alice' };
+  const bob = { openId: 'ou_bob', unionId: 'on_bob' };
+
+  it('accepts the same app-scoped person even when only one side carries a union id', () => {
+    expect(runAsConflictsWithExecutionUser(alice, { openId: 'ou_alice' })).toBe(false);
+    expect(runAsConflictsWithExecutionUser({ openId: 'ou_alice' }, alice)).toBe(false);
+    expect(runAsConflictsWithExecutionUser(alice, alice)).toBe(false);
+  });
+
+  it('rejects a different open id', () => {
+    expect(runAsConflictsWithExecutionUser(alice, bob)).toBe(true);
+  });
+
+  it('rejects the same open id with a conflicting union id', () => {
+    expect(runAsConflictsWithExecutionUser(alice, { openId: 'ou_alice', unionId: 'on_other' })).toBe(true);
   });
 });

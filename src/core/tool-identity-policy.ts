@@ -74,7 +74,7 @@ export type ToolCredentialDecision =
   | { mode: 'host'; source: 'native_default' }
   | {
       mode: 'managed_user';
-      source: 'sender' | 'task' | 'connector' | 'bot_default' | 'automatic_default' | 'provenance';
+      source: 'sender' | 'task' | 'connector' | 'run_as' | 'bot_default' | 'automatic_default' | 'provenance';
       user: ToolExecutionPrincipal;
       credentialSource: TriggerUserAuthCredentialSource;
     }
@@ -88,7 +88,7 @@ export type ToolCredentialDecision =
  *  is reserved for the broader fixed-bot assignment introduced by the Phase 4
  *  migration (plan §4.1: do not silently broaden `automationIdentity`). */
 export type TurnExecutionUserSource =
-  | 'task' | 'connector' | 'bot_default' | 'automatic_default' | 'provenance' | 'none';
+  | 'task' | 'connector' | 'run_as' | 'bot_default' | 'automatic_default' | 'provenance' | 'none';
 
 /** The turn-level selection consumed by admission and frozen per turn. */
 export interface TurnExecutionUserSelection {
@@ -106,7 +106,7 @@ export interface TurnExecutionUserInput {
    *  a lower-priority default is broken, and is validated against the
    *  per-turn-derived scope, never the default's narrower list (plan §3.3). */
   explicit?: ToolExecutionPrincipal | null;
-  explicitSource?: 'task' | 'connector';
+  explicitSource?: 'task' | 'connector' | 'run_as';
   /** Host-verified provenance: a schedule creator or verified group-entry
    *  operator. Provenance is not a sender and never substitutes for one; the
    *  unified contract (§3.3 class 5) admits it only while the per-turn

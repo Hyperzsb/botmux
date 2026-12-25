@@ -447,6 +447,17 @@ export function serializeToolIdentityConfig(value: ToolIdentityDefaultUserConfig
   return { defaultUser: { ...user }, ...rest };
 }
 
+/** Whether the bot configures per-tool sender policy or a fixed bot user that
+ * a trusted explicit `runAs` must override and freeze in the same turn
+ * decision. An automatic-only default is resolved by the admission path's own
+ * precedence (and is skipped for `runAs`), so it must not force a fold that
+ * would reject the trusted person as an unsupported capability. */
+export function toolIdentityPolicyActive(
+  policy: Pick<NormalizedToolIdentityPolicy, 'perTurnTools' | 'fixedBotUser'>,
+): boolean {
+  return policy.perTurnTools.length > 0 || policy.fixedBotUser !== null;
+}
+
 /** No await boundary for bots with no managed personal-tool policy. */
 export function toolIdentityPublicationEnabled(config: ToolIdentityPolicyConfig): boolean {
   const policy = normalizeToolIdentityPolicy(config);

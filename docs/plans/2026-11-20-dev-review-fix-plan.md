@@ -2,7 +2,7 @@
 
 - **Date**: 2026-11-20
 - **Reviewed Baseline**: `master` (`2c41ebe61`) → `feat/byte_approval/dev` (`bb64bf932`, 13 commits) + uncommitted ordinary-IM contract admission patch (`src/core/worker-pool.ts`, `src/types.ts`, `src/worker.ts`, `test/ordinary-im-contract-admission.test.ts`).
-- **Live Validation Source**: `preview` (`2605:340:cd52:700:bf87:dee0:bd61:d0ef`) runtime stores (`schedule-authority.sqlite`, `sessions.db`, `bots.json`, `connectors.json`), daemon logs (`daemon-0-out.log`, `daemon-0-err.log`), and Nov 17–20 TRAE rollouts.
+- **Live Validation Source**: `preview` runtime stores (`schedule-authority.sqlite`, `sessions.db`, `bots.json`, `connectors.json`), daemon logs (`daemon-0-out.log`, `daemon-0-err.log`), and Nov 17–20 TRAE rollouts.
 - **Scope**: Concrete fix specifications, regression-impact checks, and test/verification plan for **every** finding (10 High, 9 Medium, 6 Low, 3 Design-Doc Gaps).
 
 ---
