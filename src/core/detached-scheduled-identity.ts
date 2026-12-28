@@ -450,13 +450,42 @@ export async function resolveDetachedScheduledExecutionIdentity(input: {
         },
       }
     : ctx.botConfig;
-  const routePolicy = (config: BotConfig): NormalizedToolIdentityPolicy => strict()
-    ? withDecisionBaseline(normalizeToolIdentityPolicy(config), ctx.frozenDecision?.baseline)
-    : ctx.publicationPolicy;
+  const routePolicy = (config: BotConfig): NormalizedToolIdentityPolicy => {
+    if (!strict()) return ctx.publicationPolicy;
+    const policy = withDecisionBaseline(normalizeToolIdentityPolicy(config), ctx.frozenDecision?.baseline);
+    // Strict mode serves only lark-cli. Its forced per-turn governance must
+    // survive an admission baseline frozen before lark-cli was enabled;
+    // otherwise the route decides host while publication refuses to write a
+    // host record outside the frozen scope and fails closed.
+    const forced = normalizeToolIdentityPolicy(config);
+    return {
+      ...policy,
+      perTurnTools: [...new Set([...policy.perTurnTools, ...forced.perTurnTools])],
+      perTurnCapabilities: new Set([...policy.perTurnCapabilities, ...forced.perTurnCapabilities]),
+    };
+  };
+  // publishTurnCliIdentity re-applies the decision baseline on top of the
+  // supplied policy. Carry the strict-mode union on the decision record too,
+  // otherwise that second overlay drops forced lark-cli governance again.
+  const effectiveDecision = ((): ToolIdentityDecisionRecord | undefined => {
+    const decision = ctx.frozenDecision;
+    if (!decision || !strict() || !decision.baseline) return decision;
+    const merged = routePolicy(safeConfig());
+    return {
+      ...decision,
+      baseline: {
+        ...decision.baseline,
+        perTurnTools: merged.perTurnTools,
+        perTurnCapabilities: [...merged.perTurnCapabilities],
+        perTurnCredentialSource: merged.perTurnCredentialSource,
+        perTurnCredentialSources: merged.perTurnCredentialSources,
+      },
+    };
+  })();
   const expectedFor = (tool: DetachedIdentityRouteTool): ToolCredentialDecision => {
     const config = safeConfig();
     const policy = routePolicy(config);
-    const decision = ctx.frozenDecision;
+    const decision = effectiveDecision;
     const senderOpenId = routeSenderOpenId();
     return platformToolCredentialDecision({
       larkAppId: ctx.larkAppId,
@@ -514,13 +543,15 @@ export async function resolveDetachedScheduledExecutionIdentity(input: {
     if (!pending) {
       pending = (async () => {
         if (!backgroundContextStillValid(input, ctx)) return;
-        noteSenderUnionId(ctx.larkAppId, ctx.job.openId, ctx.job.unionId);
+        const senderOpenId = routeSenderOpenId();
+        if (senderOpenId === ctx.job.openId) {
+          noteSenderUnionId(ctx.larkAppId, ctx.job.openId, ctx.job.unionId);
+        }
         try {
           const config = safeConfig();
           if (input.tool !== 'lark-cli' && strict()) return;
           const policy = routePolicy(config);
-          const decision = ctx.frozenDecision;
-          const senderOpenId = routeSenderOpenId();
+          const decision = effectiveDecision;
           const outcomes = await publishTurnCliIdentity({
             currentPolicy: () => getBot(ctx.larkAppId).config.triggerUserAuth,
             botConfig: config,
@@ -541,7 +572,24 @@ export async function resolveDetachedScheduledExecutionIdentity(input: {
                 && backgroundContextStillValid(input, ctx),
             } : {}),
           });
-          clearRestoredLapses({ appId: ctx.larkAppId, taskId: ctx.taskId, openId: ctx.job.openId, outcomes });
+          // Clear each restored tool's lapse under the principal that actually
+          // published it, not the job's whole-turn execution user.
+          const restored = new Map<string, typeof outcomes>();
+          for (const outcome of outcomes) {
+            if (outcome.state !== 'user') continue;
+            const expected = expectedFor(outcome.tool);
+            const openId = expected.mode === 'managed_user'
+              ? expected.user.openId
+              : (routeSenderOpenId() ?? ctx.job.openId);
+            const list = restored.get(openId) ?? [];
+            list.push(outcome);
+            restored.set(openId, list);
+          }
+          for (const [openId, toolOutcomes] of restored) {
+            clearRestoredLapses({
+              appId: ctx.larkAppId, taskId: ctx.taskId, openId, outcomes: toolOutcomes,
+            });
+          }
         } finally {
           // This cache is disposable, never an admitted ordinary message turn.
           releaseActiveIdentityTurn(input.sessionDataDir, input.sessionId, turnId);
